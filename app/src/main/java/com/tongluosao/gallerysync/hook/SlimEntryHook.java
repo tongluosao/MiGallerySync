@@ -82,6 +82,12 @@ final class SlimEntryHook {
             Logger.d("event=slim_takeover_skipped reason=config_not_ready");
             return;
         }
+        if (!config.isSlimEnabled()) {
+            // 模块空间优化关掉：老老实实留在相册自己的页面。安全闸门（SlimHook）仍然在，
+            // 不会因为"关掉模块优化"就让宿主把模块登记过的原图删掉
+            Logger.i("event=slim_takeover_skipped reason=module_slim_disabled");
+            return;
+        }
         Intent intent = host.getIntent();
         if (intent != null && intent.getBooleanExtra(EXTRA_NATIVE_SLIM, false)) {
             Logger.i("event=slim_takeover_skipped reason=user_requested_native");

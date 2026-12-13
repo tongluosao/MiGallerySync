@@ -78,6 +78,46 @@ public final class Config {
      */
     public static final String KEY_LOCAL_FLAG_MODE = "local_flag_mode";
 
+    /**
+     * 备份总开关：模块自己说了算，与系统相册的"自动备份 / 云同步"开关**完全无关**。
+     *
+     * <p>OS1/OS3 的后端原先读宿主的 {@code GalleryPreferences$Sync.isAutoDownload()} /
+     * {@code getDownloadType()} 与 {@code BatchDownloadManager.checkCondition()}，于是用户在
+     * 相册里关掉小米云同步之后，WebDAV 上传 / 下载 / 瘦身 / 回收站会跟着一起停 —— 那不是模块的
+     * 意图。本开关（连同 {@link #KEY_SLIM_ENABLED} 与 {@link #KEY_TRASH_SYNC_ENABLED}）是模块
+     * 自己的主开关，默认全开，升级后行为不变。
+     *
+     * <p>关掉之后模块不再做任何上传 / 下载 / 瘦身 / 回收站动作，但**仍然**在替换模式下拦住
+     * 原链路："只传 WebDAV、不回退小米云"是模式级承诺，不该被一个功能开关悄悄推翻。
+     */
+    public static final String KEY_BACKUP_ENABLED = "backup_enabled";
+    /** 空间优化总开关：关掉之后模块不再改写本地原图（宿主自己的清理仍会被安全闸门拦住）。 */
+    public static final String KEY_SLIM_ENABLED = "slim_enabled";
+    /**
+     * 删除同步开关：关掉之后"仅删本地"的删除不进模块回收站（与相册原来的语义一致）；
+     * 打开时**即使系统里勾了"仅删本地"**也仍然排回收站 —— 回收站是模块自己的能力，
+     * 不该被系统的"删除同步云端"开关关掉。
+     */
+    public static final String KEY_TRASH_SYNC_ENABLED = "trash_sync_enabled";
+    /**
+     * 云端预览镜像开关（默认开）：原地瘦身成功之后，把那张带完整 EXIF/ICC 的高清预览图
+     * 额外 PUT 到 {@code <remote_root>/.mgs-previews/<rel>}。
+     *
+     * <p>这是与设置页「上传预览图」同名同义的键（{@code SettingsModel.KEY_SLIM_UPLOAD_PREVIEW}），
+     * 也是 OS4 Native 引擎 {@code preview_guard.h::kPreviewDirName} 的同一个隐藏目录：
+     * 平板上优化的图，换机后的 OS4 只下这张小图就能直接打开；反之亦然。
+     * 文件夹以 "." 开头，宿主相册扫描不到，上传失败也只记日志。
+     */
+    public static final String KEY_SLIM_UPLOAD_PREVIEW = "slim_upload_preview";
+    /**
+     * 换机仅下预览图（默认关）：打开后补齐下载优先 GET
+     * {@code <remote_root>/.mgs-previews/<rel>}，只有云端没有预览图（404/410）时才回退原图。
+     *
+     * <p>与主界面「换机仅下预览图」同一个键；OS4 侧对应 {@code config.json}
+     * 的 {@code restore.preview_only}。默认关，老用户升级后补齐下载行为逐字不变。
+     */
+    public static final String KEY_RESTORE_PREVIEW_ONLY = "restore_preview_only";
+
     /** 替换：拦截原链路，只上传 WebDAV */
     public static final String MODE_REPLACE = "replace";
     /** 双写：原链路保留，额外镜像一份到 WebDAV */
@@ -177,6 +217,25 @@ public final class Config {
      */
     public static final boolean DEFAULT_AUTO_DOWNLOAD = true;
     /**
+     * 三个模块主开关的默认值：全开，保证升级后行为与改造前逐字一致。
+     *
+     * <p>默认值必须是"开"：这几个键是**新键**，老用户的 SharedPreferences 里没有它们，
+     * 缺失时若走 {@code false}，升级之后备份会突然一动不动 —— 那是比多传一遍严重得多的回归。
+     */
+    public static final boolean DEFAULT_BACKUP_ENABLED = true;
+    public static final boolean DEFAULT_SLIM_ENABLED = true;
+    public static final boolean DEFAULT_TRASH_SYNC_ENABLED = true;
+    /**
+     * 云端预览镜像默认开：只多传一张**已经生成好**的小图（不重复编码、不重读原图），
+     * 换来的是换机/其它设备只下预览图就够 —— 省流量是净收益。失败只记日志，不影响瘦身。
+     */
+    public static final boolean DEFAULT_SLIM_UPLOAD_PREVIEW = true;
+    /**
+     * 换机仅下预览图默认关：这是新键，缺失时若走 {@code true}，老用户升级后的一次补齐
+     * 下载会悄悄变成"只下预览图"，画质下降且不可逆 —— 必须由用户显式打开。
+     */
+    public static final boolean DEFAULT_RESTORE_PREVIEW_ONLY = false;
+    /**
      * 自动下载默认 8 路（2026-11 由 6 上调）。
      *
      * <p>下载的瓶颈是"每对象一次握手"的等待（PROPFIND/GET 各一个往返），不是带宽，
@@ -220,6 +279,13 @@ public final class Config {
     private final boolean preserveMetadata;
     private final boolean preserveHeicFormat;
     private final boolean autoDownload;
+    /** 模块自己的三个主开关，与系统云同步开关无关，见 {@link #KEY_BACKUP_ENABLED} */
+    private final boolean backupEnabled;
+    private final boolean slimEnabled;
+    private final boolean trashSyncEnabled;
+    /** 云端预览镜像与换机仅下预览图，见 {@link #KEY_SLIM_UPLOAD_PREVIEW} / {@link #KEY_RESTORE_PREVIEW_ONLY} */
+    private final boolean slimUploadPreview;
+    private final boolean restorePreviewOnly;
     private final String localFlagMode;
     /** 自动下载并行路数，见 {@link #KEY_DOWNLOAD_CONCURRENCY} */
     private final int downloadConcurrency;
@@ -243,6 +309,11 @@ public final class Config {
             preserveMetadata = DEFAULT_PRESERVE_METADATA;
             preserveHeicFormat = DEFAULT_PRESERVE_HEIC_FORMAT;
             autoDownload = DEFAULT_AUTO_DOWNLOAD;
+            backupEnabled = DEFAULT_BACKUP_ENABLED;
+            slimEnabled = DEFAULT_SLIM_ENABLED;
+            trashSyncEnabled = DEFAULT_TRASH_SYNC_ENABLED;
+            slimUploadPreview = DEFAULT_SLIM_UPLOAD_PREVIEW;
+            restorePreviewOnly = DEFAULT_RESTORE_PREVIEW_ONLY;
             localFlagMode = DEFAULT_LOCAL_FLAG_MODE;
             downloadConcurrency = DEFAULT_DOWNLOAD_CONCURRENCY;
         } else {
@@ -266,6 +337,14 @@ public final class Config {
             preserveHeicFormat = prefs.getBoolean(
                     KEY_PRESERVE_HEIC_FORMAT, DEFAULT_PRESERVE_HEIC_FORMAT);
             autoDownload = prefs.getBoolean(KEY_AUTO_DOWNLOAD, DEFAULT_AUTO_DOWNLOAD);
+            backupEnabled = prefs.getBoolean(KEY_BACKUP_ENABLED, DEFAULT_BACKUP_ENABLED);
+            slimEnabled = prefs.getBoolean(KEY_SLIM_ENABLED, DEFAULT_SLIM_ENABLED);
+            trashSyncEnabled = prefs.getBoolean(
+                    KEY_TRASH_SYNC_ENABLED, DEFAULT_TRASH_SYNC_ENABLED);
+            slimUploadPreview = prefs.getBoolean(
+                    KEY_SLIM_UPLOAD_PREVIEW, DEFAULT_SLIM_UPLOAD_PREVIEW);
+            restorePreviewOnly = prefs.getBoolean(
+                    KEY_RESTORE_PREVIEW_ONLY, DEFAULT_RESTORE_PREVIEW_ONLY);
             localFlagMode = readFlagMode(prefs);
             downloadConcurrency = clampDownloadConcurrency(readDownloadConcurrency(prefs));
         }
@@ -460,6 +539,46 @@ public final class Config {
         return autoDownload;
     }
 
+    /**
+     * 模块备份总开关（默认开）。见 {@link #KEY_BACKUP_ENABLED}。
+     *
+     * <p>这是上传 / 下载 / 回收站的**唯一**主开关：宿主相册的"自动备份 / 云同步"开关、
+     * {@code GalleryPreferences$Sync.isAutoDownload()}、{@code DownloadType} 一律不再参与判定
+     * —— 那些都是 OS1/OS3 上的历史绑定，系统里关掉小米云同步不该把 WebDAV 一起停掉。
+     */
+    public boolean isBackupEnabled() {
+        return backupEnabled;
+    }
+
+    /** 模块空间优化总开关（默认开）。见 {@link #KEY_SLIM_ENABLED}。 */
+    public boolean isSlimEnabled() {
+        return slimEnabled;
+    }
+
+    /** 模块回收站开关（默认开）。见 {@link #KEY_TRASH_SYNC_ENABLED}。 */
+    public boolean isTrashSyncEnabled() {
+        return trashSyncEnabled;
+    }
+
+    /**
+     * 云端预览镜像开关（默认开）。见 {@link #KEY_SLIM_UPLOAD_PREVIEW}。
+     *
+     * <p>原地瘦身成功后把预览图 best-effort 传到 {@code .mgs-previews/<rel>}；
+     * 关掉之后 java 侧不再往云端写预览图（OS4 Native 侧的同名开关见 guard.h:151）。
+     */
+    public boolean isSlimUploadPreview() {
+        return slimUploadPreview;
+    }
+
+    /**
+     * 换机仅下预览图（默认关）。见 {@link #KEY_RESTORE_PREVIEW_ONLY}。
+     *
+     * <p>打开后补齐下载优先从 {@code .mgs-previews/<rel>} 直下预览图，云端没有时才回退原图。
+     */
+    public boolean isRestorePreviewOnly() {
+        return restorePreviewOnly;
+    }
+
     /** true 表示不写相册的 localFlag，改用模块自己按目标分开的记录 */
     public boolean isLocalFlagPerTarget() {
         return FLAG_MODE_PER_TARGET.equals(localFlagMode);
@@ -487,6 +606,11 @@ public final class Config {
                 + ", verifyAsync=" + verifyAsync
                 + ", skipRemote=" + skipExistingRemote
                 + ", autoDownload=" + autoDownload
+                + ", backupEnabled=" + backupEnabled
+                + ", slimEnabled=" + slimEnabled
+                + ", trashSync=" + trashSyncEnabled
+                + ", uploadPreview=" + slimUploadPreview
+                + ", previewOnly=" + restorePreviewOnly
                 + ", flagMode=" + localFlagMode
                 + ", maxUpload=" + describeBytes(maxUploadBytes)
                 + "}";

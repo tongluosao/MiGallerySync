@@ -108,6 +108,16 @@ public final class GalleryHooks {
     /** 上一次确实把这一批交给队列了；没交成功时不许合并，否则会把上传饿死 */
     private boolean mLastBatchEnqueued;
 
+    /**
+     * 自驱扫描的最小间隔。相册的 {@code invokeList} 事件在系统同步关掉后彻底消失，模块只能
+     * 自己查 cloud 表；但队列见底、前台切换、周期重扫都会触发它，不节流的话一次空闲能连扫
+     * 十几遍。30 秒足够让"刚扫进来的那批"先传起来。
+     */
+    private static final long SELF_DRIVE_MIN_INTERVAL_MS = 30_000L;
+    /** 上一次自驱扫描的时刻（epoch ms）；0 表示这一代还没扫过。 */
+    private final java.util.concurrent.atomic.AtomicLong mSelfDriveLastAt =
+            new java.util.concurrent.atomic.AtomicLong();
+
     private GalleryHooks(XposedInterface xposed, ClassLoader classLoader) {
         this.mXposed = xposed;
         this.mClassLoader = classLoader;
@@ -207,6 +217,10 @@ public final class GalleryHooks {
         TrashQueue trash = mTrash;
         if (trash != null) {
             trash.setConfig(config);
+        }
+        if (mAppStarted) {
+            // 用户在设置页拨开关 → 立刻按新配置扫一轮（关掉时 selfDriveScan 自己会拒绝）
+            selfDriveScan("config_changed");
         }
     }
 
@@ -348,6 +362,8 @@ public final class GalleryHooks {
                         try {
                             mAppStarted = true;
                             ensureQueue();
+                            // 系统云同步关着时相册不会再来 invokeList：进程一起来就自己扫一轮脏行
+                            selfDriveScan("app_start");
                             NativeDownloadHook nativeDownload = mNativeDownloadHook;
                             if (nativeDownload != null) nativeDownload.resume();
                             OriginalRestoreHook restoreHook = mOriginalRestoreHook;
@@ -402,14 +418,21 @@ public final class GalleryHooks {
     }
 
     private void installNativeDownloadHook() {
+        // 配置随 hook 一起传进去：下载判据只认模块自己的开关（见 NativeDownloadHook.policyAllows），
+        // 不再读宿主的 isAutoDownload / DownloadType / checkCondition
         NativeDownloadHook hook = new NativeDownloadHook(mXposed, mClassLoader,
-                this::onNativeDownloadRequested);
+                this::onNativeDownloadRequested, this::currentConfig);
         mNativeDownloadHook = hook;
         hook.install();
     }
 
+    /**
+     * 宿主事件 / 模块周期重扫 / 回到前台都走这里：建队列、下发策略、请求一轮计划，
+     * 顺手让上传侧也扫一眼脏行（系统云同步关掉后没有 {@code invokeList} 可等）。
+     */
     private void onNativeDownloadRequested() {
         ensureDownloadQueue();
+        selfDriveScan("native_tick");
         DownloadQueue queue = mDownload;
         NativeDownloadHook hook = mNativeDownloadHook;
         if (queue != null && hook != null) {
@@ -896,6 +919,65 @@ public final class GalleryHooks {
                 Logger.w("event=trash_drain_failed detail=" + t);
             }
         }
+        // 队列见底：如果还有脏行（系统同步关掉后相册不会再交下来），自己补一批进去
+        selfDriveScan("upload_idle");
+    }
+
+    /**
+     * 模块自驱扫描：直接查相册的 cloud 表，把 {@code localFlag IN (7,8)} 的行交给上传队列。
+     *
+     * <p>这条链路是 OS1/OS3 解绑的核心 —— 相册的 {@code UpDownloadManager.invokeList} 是挂在
+     * 小米云同步排期上的，系统里关掉云同步之后它不会再来，模块如果只等那个事件，
+     * WebDAV 备份就会"一动不动"。扫描本身不判安全（体积上限、保护名单、账本去重在
+     * {@code UploadQueue.enqueue} 里），这里只管"要不要扫、扫完交给谁"。
+     *
+     * <p>线程：调用点有相册主线程（{@code GalleryApp.onCreate}）、上传队列的收尾线程
+     * （{@code onUploadIdle}）与 hook 回调（宿主事件）。查询本身是只读的 provider 查询，
+     * 队列的 {@code enqueue} 自己带锁，因此不加额外线程约束；节流用 CAS 保证同一时刻只有
+     * 一个调用真的去扫。
+     */
+    private void selfDriveScan(String reason) {
+        Config config = mConfig;
+        UploadQueue queue = mQueue;
+        if (config == null || queue == null) {
+            Logger.d("event=self_drive_scan_skipped reason=" + reason
+                    + " detail=" + (config == null ? "no_config" : "no_queue"));
+            return;
+        }
+        if (!config.isReady() || !config.isBackupEnabled()) {
+            // 备份总开关关掉时连表都不查：用户的意图就是"模块别动"
+            Logger.d("event=self_drive_scan_skipped reason=" + reason + " detail=backup_disabled");
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long last = mSelfDriveLastAt.get();
+        if (last != 0L && now - last < SELF_DRIVE_MIN_INTERVAL_MS) {
+            return;
+        }
+        if (!mSelfDriveLastAt.compareAndSet(last, now)) {
+            return;
+        }
+        Context context = HostContext.get(mClassLoader);
+        if (context == null) {
+            Logger.w("event=self_drive_scan_skipped reason=no_host_context");
+            return;
+        }
+        List<CloudItemReader.Item> items;
+        try {
+            items = BackupSelfDrive.scan(context, config);
+        } catch (Throwable t) {
+            Logger.w("event=self_drive_scan_failed reason=" + reason, t);
+            return;
+        }
+        if (items.isEmpty()) {
+            return;
+        }
+        Logger.i("event=self_drive_scan_enqueue reason=" + reason + " rows=" + items.size());
+        try {
+            queue.enqueue(items);
+        } catch (Throwable t) {
+            Logger.w("event=self_drive_enqueue_failed reason=" + reason, t);
+        }
     }
 
     /**
@@ -1025,6 +1107,11 @@ public final class GalleryHooks {
         Config config = mConfig;
         if (context == null || config == null || !config.isReady()) {
             Logger.w("event=slim_start_skipped reason=no_ready_context");
+            return;
+        }
+        if (!config.isSlimEnabled()) {
+            // 空间优化总开关关掉：命令照收，活不干（与 NativeDownloadHook 的下载判据同口径）
+            Logger.i("event=slim_start_skipped reason=module_slim_disabled");
             return;
         }
         List<Long> candidates;
