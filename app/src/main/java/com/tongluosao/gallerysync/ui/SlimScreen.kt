@@ -29,6 +29,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.tongluosao.gallerysync.R
 import kotlinx.coroutines.delay
+import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
@@ -40,9 +41,11 @@ import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.basic.SmallTopAppBar
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Back
+import top.yukonga.miuix.kmp.icon.symbol.Back
+import top.yukonga.miuix.kmp.icon.symbol.Photos
+import top.yukonga.miuix.kmp.preference.ArrowPreference
+import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 
@@ -75,7 +78,8 @@ fun SlimScreen(
     state: SlimState,
     onStart: (Int) -> Unit,
     onStop: () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    staging: SlimStagingModel.State = SlimStagingModel.State.Idle
 ) {
     val scrollBehavior = MiuixScrollBehavior()
     Scaffold(
@@ -87,7 +91,7 @@ fun SlimScreen(
                     // 与主界面二级页用同一个 Miuix IconButton：热区、按压反馈一致
                     IconButton(onClick = onBack) {
                         Icon(
-                            imageVector = MiuixIcons.Back,
+                            painter = rememberSymbolPainter(MiuixIcons.Symbol.Back),
                             contentDescription = stringResource(R.string.action_back)
                         )
                     }
@@ -100,7 +104,8 @@ fun SlimScreen(
             innerPadding = innerPadding,
             scrollBehavior = scrollBehavior,
             onStart = onStart,
-            onStop = onStop
+            onStop = onStop,
+            staging = staging
         )
     }
 }
@@ -121,7 +126,8 @@ fun SlimContent(
     innerPadding: PaddingValues,
     scrollBehavior: ScrollBehavior,
     onStart: (Int) -> Unit,
-    onStop: () -> Unit
+    onStop: () -> Unit,
+    staging: SlimStagingModel.State = SlimStagingModel.State.Idle
 ) {
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
@@ -146,17 +152,31 @@ fun SlimContent(
         ),
         verticalArrangement = Arrangement.spacedBy(BlockGap)
     ) {
+        val idle = !state.running && state.total == 0 && state.items.isEmpty()
         item(key = "summary") {
             Box(Modifier.padding(top = SectionGap)) {
-                SlimSummaryCard(state = state, now = now, stale = stale)
+                if (idle) {
+                    Card(modifier = Modifier.padding(horizontal = ScreenMargin)) {
+                        BasicComponent(
+                            title = stringResource(R.string.slim_intro_title),
+                            summary = stringResource(R.string.slim_idle_summary),
+                            startAction = { FeatureIcon(MiuixIcons.Symbol.Photos) },
+                            insideMargin = PaddingValues(horizontal = 16.dp, vertical = 20.dp)
+                        )
+                    }
+                } else {
+                    SlimSummaryCard(state = state, now = now, stale = stale)
+                }
             }
         }
         item(key = "actions") {
-            SlimActionRow(state = state, onStart = onStart, onStop = onStop)
+            Column(verticalArrangement = Arrangement.spacedBy(HintGap)) {
+                SlimActionRow(state = state, onStart = onStart, onStop = onStop)
+                StagingLine(staging)
+            }
         }
         if (state.items.isEmpty()) {
-            // 一帧都没收到时上面那张卡已经写了"等待相册进程上报…"，这里再来一遍是重复
-            if (state.received) {
+            if (!idle && state.received) {
                 item(key = "items_empty") {
                     Box(Modifier.padding(horizontal = HintMargin)) {
                         Text(
@@ -313,6 +333,40 @@ private fun SlimSummaryCard(state: SlimState, now: Long, stale: Boolean) {
  *
  * <p>不放进底栏：主界面已经有自己的底栏，再把这一页的按钮塞进 Scaffold 会变成两层底栏。
  */
+/**
+ * 自动压图的一行状态。
+ *
+ * <p>为什么要显示：这一步在发优化命令之前跑，几百张照片时会有可感知的停顿。没有这行，
+ * 用户点了"开始优化"只会看到按钮没反应，容易连点。
+ */
+@Composable
+private fun StagingLine(staging: SlimStagingModel.State) {
+    val text = when (staging) {
+        SlimStagingModel.State.Idle -> stringResource(R.string.slim_staging_idle)
+        SlimStagingModel.State.Running -> stringResource(R.string.slim_staging_running)
+        SlimStagingModel.State.Unsupported -> stringResource(R.string.native_only_summary)
+        is SlimStagingModel.State.Done -> buildString {
+            append(stringResource(R.string.slim_staging_done, staging.staged))
+            if (staging.skipped > 0) {
+                append(" · ")
+                append(stringResource(R.string.slim_staging_skipped, staging.skipped))
+            }
+            if (staging.failed > 0) {
+                append(" · ")
+                append(stringResource(R.string.slim_staging_failed, staging.failed))
+            }
+        }
+        is SlimStagingModel.State.Failed ->
+            stringResource(R.string.slim_staging_reason, staging.reason)
+    }
+    Text(
+        text = text,
+        modifier = Modifier.padding(horizontal = HintMargin),
+        style = MiuixTheme.textStyles.footnote1,
+        color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+    )
+}
+
 @Composable
 private fun SlimActionRow(state: SlimState, onStart: (Int) -> Unit, onStop: () -> Unit) {
     val context = LocalContext.current
@@ -348,26 +402,14 @@ private fun SlimActionRow(state: SlimState, onStart: (Int) -> Unit, onStop: () -
                 Text(text = stringResource(R.string.slim_action_start))
             }
         }
-        // 逃生口：相册被禁用/卸载时返回 false，就地提示，不弹对话框打断
-        TextButton(
-            text = stringResource(R.string.slim_action_native),
-            onClick = { nativeUnavailable = !openNativeSlim(context) },
-            modifier = Modifier.fillMaxWidth()
-        )
-        if (nativeUnavailable) {
-            Text(
-                text = stringResource(R.string.slim_native_unavailable),
-                style = MiuixTheme.textStyles.footnote1,
-                color = MiuixTheme.colorScheme.error
-            )
-        }
         if (!state.running) {
-            // 空闲时解释这一页会做什么：光一个按钮，用户不知道点下去要等多久、会改哪些照片
-            Text(
-                text = stringResource(R.string.slim_idle_summary),
-                style = MiuixTheme.textStyles.footnote1,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-            )
+            Card(modifier = Modifier.padding(top = SectionGap)) {
+                ArrowPreference(
+                    title = stringResource(R.string.slim_action_native),
+                    onClick = { nativeUnavailable = !openNativeSlim(context) },
+                    summary = if (nativeUnavailable) stringResource(R.string.slim_native_unavailable) else null
+                )
+            }
         }
     }
 }

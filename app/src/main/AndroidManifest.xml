@@ -15,9 +15,19 @@
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
-    <!-- 不声明 usesCleartextTraffic：http 目标走 WebDavClient 的原生 socket 出口，
-         不碰平台 HTTP 栈，也就绕开了 targetSdk 28+ 的明文拦截。
-         平台栈只用于 https，那条本来就不需要明文权限 -->
+    <!-- P1d 的云同步深链要跳到相册的 exported 界面。Android 11 起包可见性默认关闭：
+         不声明 <queries> 的话 getPackageInfo("com.miui.gallery") 会抛 NameNotFound，
+         按钮就会永远提示"没装相册"，隐式 action 也解析不到。
+         只声明这一个包，不用 QUERY_ALL_PACKAGES -->
+    <queries>
+        <package android:name="com.miui.gallery" />
+    </queries>
+
+    <!-- 明文流量策略：App 内部没有任何平台 HTTP 栈流量 —— 本机引擎探测
+         （NativeStatusClient / NativeControl）走 LoopbackHttp 的裸 socket，
+         WebDAV 走 WebDavClient 的原生 socket。这份 network-security-config
+         只作纵深防御：base-config 禁止明文，仅给 127.0.0.1 / localhost 留例外
+         （Android 17 上 IP 字面量不匹配该例外，所以业务代码不依赖它）。 -->
     <application
         android:name=".App"
         android:allowBackup="true"
@@ -27,6 +37,7 @@
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.Gallerysync">
@@ -51,6 +62,28 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- P2.9：模块自己的 CloudMediaProvider（PoC，仅 API 33+ 生效，见 provider 类的 onCreate）。
+             为什么要有它：OS4 把"云端库"收进了系统 Photo Picker 的 cloud provider 模型，相册内部的
+             hook 一旦随实现变化消失，这里是唯一一条不依赖相册实现的对外接口。
+
+             readPermission 是系统 MediaProvider 才持有的签名级权限 —— 也就是说只有 Picker 的后端
+             能查进来，第三方应用查不了，我们不需要在 provider 里再判调用方。
+
+             exported 必须为 true：调用方是另一个进程（系统的 MediaProvider），
+             这也是 AOSP 对 cloud provider 的既有要求。
+             这个 provider 跑在模块自己的进程里，读不到相册的 remote prefs，数据来源是
+             files/cloudmedia/index.jsonl + 一个内置演示项，真机实验步骤见类注释。 -->
+        <provider
+            android:name=".provider.WebDavCloudMediaProvider"
+            android:authorities="com.tongluosao.gallerysync.cloudmedia"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:readPermission="com.android.providers.media.permission.MANAGE_CLOUD_MEDIA_PROVIDERS">
+            <intent-filter>
+                <action android:name="android.content.action.CLOUD_MEDIA_PROVIDER" />
+            </intent-filter>
+        </provider>
     </application>
 
 </manifest>

@@ -10,40 +10,39 @@ import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusDirection
-import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.tongluosao.gallerysync.R
 import com.tongluosao.gallerysync.core.Config
+import com.tongluosao.gallerysync.core.NativeControlAction
+import com.tongluosao.gallerysync.core.NativeStatusRepository
+import com.tongluosao.gallerysync.core.RootSelfCheck
 import com.tongluosao.gallerysync.ui.SettingsModel.ResetState
-import kotlin.math.roundToInt
 import com.tongluosao.gallerysync.ui.SettingsModel.TestState
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.BasicComponentDefaults
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
@@ -51,175 +50,417 @@ import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.ScrollBehavior
+import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.basic.TextField
-import top.yukonga.miuix.kmp.basic.TextFieldDefaults
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.CloudFill
-import top.yukonga.miuix.kmp.icon.extended.Delete
-import top.yukonga.miuix.kmp.icon.extended.Info
-import top.yukonga.miuix.kmp.icon.extended.Refresh
+import top.yukonga.miuix.kmp.icon.symbol.CloudFill
+import top.yukonga.miuix.kmp.icon.symbol.DigitalStatistics
+import top.yukonga.miuix.kmp.icon.symbol.Download
+import top.yukonga.miuix.kmp.icon.symbol.Info
+import top.yukonga.miuix.kmp.icon.symbol.Photos
+import top.yukonga.miuix.kmp.icon.symbol.Processor
+import top.yukonga.miuix.kmp.icon.symbol.Refresh
+import top.yukonga.miuix.kmp.icon.symbol.Tune
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SliderPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
+import top.yukonga.miuix.kmp.symbol.VariableSymbol
+import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.theme.LocalDismissState
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 import top.yukonga.miuix.kmp.window.WindowDialog
 
-/** 摘要里主机名最多显示几个字符，再长就截断 —— 右端还要放下状态词 */
-private const val HOST_MAX_CHARS = 11
-
-/** 导航行左侧图标的边长，与 Miuix 图标自身的 24dp 画布一致 */
-private val NavIconSize = 24.dp
-
-/**
- * 设置页的滚动区。主题控制器、顶栏与底栏都由 [MainScreen] 持有，
- * 本页只负责列表本身，切页时才不会连底栏一起重建。
- *
- * <p>两级结构：[page] 为空时是导航主页（四个条目，右侧一行摘要），否则是二级页，
- * 里面才是真正的开关、输入框与文字链接。哪一条属于哪一页全部来自 [PAGES]
- * （见 SettingsSections.kt），这里只按数据渲染。
- */
 @Composable
-fun SettingsContent(
+internal fun SettingsContent(
     model: SettingsModel,
     innerPadding: PaddingValues,
     scrollBehavior: ScrollBehavior,
-    page: SettingsPage?,
-    onOpenPage: (SettingsPage) -> Unit
+    screen: Screen,
+    repository: NativeStatusRepository,
+    control: NativeControlModel,
+    restore: RestoreModel,
+    engine: EngineConfigModel,
+    mirror: NativeMirrorModel,
+    backend: DeviceBackend,
+    onOpen: (Screen) -> Unit
 ) {
-    // 首次进设置页在后台补跑一次接管（同一进程只一次，失败不重试）。
-    // 挂在 ready 上：框架没连上时先不消耗那次机会，连上后再来。
     LaunchedEffect(model.ready) {
-        if (model.ready) {
-            model.autoTakeoverOnce()
-        }
+        if (model.ready) model.autoTakeoverOnce()
     }
-    // 横屏与挖屏下左右也要让开，否则卡片会压进系统栏
     val direction = LocalLayoutDirection.current
     LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .overScrollVertical()
+        modifier = Modifier.fillMaxSize().imePadding().overScrollVertical()
             .nestedScroll(scrollBehavior.nestedScrollConnection),
         contentPadding = PaddingValues(
             start = innerPadding.calculateStartPadding(direction),
             end = innerPadding.calculateEndPadding(direction),
-            top = innerPadding.calculateTopPadding(),
+            top = innerPadding.calculateTopPadding() + SectionGap,
             bottom = innerPadding.calculateBottomPadding() + BottomSpace
         ),
-        verticalArrangement = Arrangement.spacedBy(SectionGap)
+        verticalArrangement = Arrangement.spacedBy(BlockGap)
     ) {
-        // 两条横幅是条件出现的，不给 key 的话它们消失时后面的项整体前移一格，
-        // 正在输入的框会把焦点让给别的框
-        if (!model.ready) {
-            item(key = "banner_service") {
+        if (screen == Screen.HOME || screen.settings != null) {
+            if (!model.ready) item(key = "service") {
                 StatusBanner(stringResource(R.string.msg_service_unavailable))
             }
-        }
-        if (model.writeFailed) {
-            item(key = "banner_write") {
+            if (model.writeFailed) item(key = "write") {
                 StatusBanner(stringResource(R.string.msg_write_failed))
             }
         }
-
-        if (page == null) {
-            item(key = "nav_home") {
-                SettingsHome(model, onOpenPage)
+        when (screen) {
+            Screen.HOME -> item(key = "home") { SettingsHome(model, mirror, backend, onOpen) }
+            Screen.ADVANCED -> item {
+                AdvancedSettings(mirror, backend, repository, onOpen)
             }
-        } else {
-            item(key = "page_" + page.name) {
-                PageContent(page, model)
+            Screen.ENGINE -> item { EngineConfigCard(engine) }
+            Screen.RESTORE -> item { RestoreCard(restore, repository.state.collectAsState().value) }
+            Screen.DIAGNOSTICS -> {
+                item {
+                    Card(modifier = Modifier.padding(horizontal = ScreenMargin)) {
+                        BasicComponent(
+                            title = stringResource(R.string.framework_title),
+                            summary = if (model.frameworkName.isBlank()) {
+                                stringResource(R.string.framework_status_unknown)
+                            } else {
+                                stringResource(R.string.framework_status_connected,
+                                    model.frameworkName, model.frameworkVersion, model.frameworkApi)
+                            }
+                        )
+                    }
+                }
+                item {
+                    Card(modifier = Modifier.padding(horizontal = ScreenMargin)) {
+                        BasicComponent(
+                            title = stringResource(R.string.page_advanced),
+                            summary = stringResource(
+                                if (backend.isNative) R.string.backend_native else R.string.backend_legacy
+                            )
+                        )
+                    }
+                }
+                item(key = "selfcheck") { RootSelfCheckCard() }
             }
+            Screen.QUEUE, Screen.TRANSFER_QUEUE -> item {
+                NativeDownloadsCard(repository.state.collectAsState().value,
+                    control.state.collectAsState().value, control::send)
+            }
+            Screen.NATIVE_SLIM -> item {
+                NativeSlimCard(repository.state.collectAsState().value,
+                    control.state.collectAsState().value, control::send) { path ->
+                    control.send(NativeControlAction.RESTORE_ORIGINAL, path = path)
+                }
+            }
+            // 服务器页有自己的骨架（连接概况卡 + 两张分组表单卡 + 整宽主按钮），
+            // 不再走 PageContent 的通用分段渲染
+            Screen.SERVER -> item(key = "server") { ServerPage(model) }
+            Screen.SPACE -> item(key = "space") {
+                Column(verticalArrangement = Arrangement.spacedBy(BlockGap)) {
+                    PageContent(SettingsPage.SPACE, model)
+                    // 空间优化与小米云自动备份是互斥取舍，引导就地放在这一页，
+                    // 不必让用户自己摸到"高级与调试"里去找那个入口
+                    CloudSyncCard()
+                }
+            }
+            Screen.TRANSFERS, Screen.SLIM -> error("Unexpected settings destination: $screen")
+            else -> item(key = screen.name) { PageContent(requireNotNull(screen.settings), model) }
         }
     }
 }
 
 /**
- * 导航主页：四条入口，一条一行，右侧是当前值摘要。
+ * 首页 = 四块白话分区，不再有"原生 xxx"专属卡片。
  *
- * <p>摘要只写“现在是什么”，不写怎么改 —— 二级页里才有说明。
+ * <p>为什么把引擎特有的开关留在原位而不是隐藏：同一份 APK 会被装到 OS1/OS3（Java 版相册）
+ * 和 OS4（原生引擎）上。后端不同就少几行，用户会以为"我的手机功能更少"；把这些行显示成
+ * 灰掉的开关 + 一句"本机由相册自带流程处理"，两种机器的设置项才对得上，也不会假装能拨。
  */
 @Composable
-private fun SettingsHome(model: SettingsModel, onOpenPage: (SettingsPage) -> Unit) {
-    Card(modifier = Modifier.padding(horizontal = ScreenMargin)) {
-        NavRow(MiuixIcons.CloudFill, R.string.page_server, serverSummary(model)) {
-            onOpenPage(SettingsPage.SERVER)
+private fun SettingsHome(
+    model: SettingsModel,
+    mirror: NativeMirrorModel,
+    backend: DeviceBackend,
+    onOpen: (Screen) -> Unit
+) {
+    val native = backend.isNative
+    Column(verticalArrangement = Arrangement.spacedBy(SectionGap)) {
+        SmallTitle(text = stringResource(R.string.group_cloud))
+        Card(modifier = Modifier.padding(horizontal = ScreenMargin)) {
+            ArrowPreference(
+                title = stringResource(R.string.page_server),
+                summary = serverSummary(model),
+                startAction = { FeatureIcon(MiuixIcons.Symbol.CloudFill) },
+                onClick = { onOpen(Screen.SERVER) },
+                insideMargin = PaddingValues(horizontal = 16.dp, vertical = 20.dp)
+            )
         }
-        NavRow(MiuixIcons.Refresh, R.string.page_sync, syncSummary(model)) {
-            onOpenPage(SettingsPage.SYNC)
+        SettingsGroup(R.string.group_backup) {
+            SwitchPreference(
+                checked = model.backupEnabled,
+                onCheckedChange = { enabled ->
+                    model.onBackupEnabledChange(enabled)
+                    mirrorAfterPrefs(mirror, model, backend)
+                },
+                title = stringResource(R.string.label_backup_enabled),
+                summary = stringResource(R.string.summary_backup_enabled)
+            )
+            // 替换模式的后果比一般开关重（云端查看与释放空间会失效），提示贴着这个主开关
+            if (model.backupEnabled && model.isReplaceMode) {
+                HintLine(stringResource(R.string.warn_replace_mode), error = true)
+            }
+            SwitchPreference(
+                checked = model.autoDownload,
+                onCheckedChange = { enabled ->
+                    model.onAutoDownloadChange(enabled)
+                    mirrorAfterPrefs(mirror, model, backend)
+                },
+                title = stringResource(R.string.label_auto_fill),
+                summary = stringResource(R.string.summary_auto_fill)
+            )
+            // t2 解绑之后这两行是模块自己的开关：写 SharedPreferences 的模块总开关
+            // （OS1/OS3 与 OS4 都生效），OS4 上再镜像进 config.json，后端不再看相册的系统开关。
+            SwitchPreference(
+                checked = model.trashSyncEnabled,
+                onCheckedChange = { enabled ->
+                    model.onTrashSyncEnabledChange(enabled)
+                    mirrorAfterPrefs(mirror, model, backend)
+                },
+                title = stringResource(R.string.label_trash_sync),
+                summary = stringResource(R.string.summary_trash_sync)
+            )
+            MirroredSwitch(
+                mirror = mirror,
+                section = SettingsMirror.SECTION_RESTORE,
+                key = SettingsMirror.KEY_PREVIEW_ONLY,
+                title = R.string.label_preview_only,
+                summary = R.string.summary_preview_only,
+                enabled = native
+            )
+            MirrorStatusHint(mirror)
+            NavRow(MiuixIcons.Symbol.Refresh, Screen.SYNC, syncSummary(model), onOpen)
+            NavRow(
+                MiuixIcons.Symbol.Download, Screen.TRANSFERS,
+                stringResource(R.string.nav_backup_progress_summary), onOpen
+            )
         }
-        NavRow(MiuixIcons.Delete, R.string.page_space, spaceSummary(model)) {
-            onOpenPage(SettingsPage.SPACE)
+        SettingsGroup(R.string.group_space) {
+            SwitchPreference(
+                checked = model.slimEnabled,
+                onCheckedChange = { enabled ->
+                    model.onSlimEnabledChange(enabled)
+                    mirrorAfterPrefs(mirror, model, backend)
+                },
+                title = stringResource(R.string.label_slim_local),
+                summary = stringResource(R.string.summary_slim_local)
+            )
+            // 与上面那个总开关贴在一起：一个决定"本机能不能换掉原图"，一个决定
+            // "换掉时云端有没有留高清备份"，分开两页就会有人只开一半
+            SwitchPreference(
+                checked = model.slimUploadPreview,
+                onCheckedChange = { enabled ->
+                    model.onSlimUploadPreviewChange(enabled)
+                    mirrorAfterPrefs(mirror, model, backend)
+                },
+                title = stringResource(R.string.label_slim_upload_preview),
+                summary = stringResource(R.string.summary_slim_upload_preview)
+            )
+            NavRow(
+                MiuixIcons.Symbol.Photos, Screen.SLIM,
+                stringResource(R.string.nav_space_manage_summary), onOpen
+            )
+            NavRow(
+                MiuixIcons.Symbol.Processor, Screen.NATIVE_SLIM,
+                stringResource(R.string.nav_native_slim), onOpen
+            )
+            NavRow(MiuixIcons.Symbol.Tune, Screen.SPACE, spaceSummary(model), onOpen)
+            NavRow(
+                MiuixIcons.Symbol.Download, Screen.RESTORE,
+                stringResource(R.string.nav_restore_summary), onOpen
+            )
         }
-        NavRow(MiuixIcons.Info, R.string.page_maintenance, maintenanceSummary(model)) {
-            onOpenPage(SettingsPage.MAINTENANCE)
+        SettingsGroup(R.string.group_advanced) {
+            NavRow(
+                MiuixIcons.Symbol.Info, Screen.ADVANCED,
+                stringResource(if (native) R.string.backend_native else R.string.backend_legacy), onOpen
+            )
         }
     }
 }
 
 /**
- * 一条导航入口：左图标、标题、右摘要、最右箭头（箭头由 ArrowPreference 自己画）。
+ * 高级与调试：引擎状态与能力、四个二级入口、P2.5/P2.6/P3 调试开关、小米云入口。
  *
- * <p>图标只做定位用（服务器/同步/空间/关于），所以不写 contentDescription ——
- * 读屏时念标题就够了，图标再念一遍是重复。
+ * <p>这里只放"排障与试跑"的东西：日常要拨的开关都在首页三块里，重复出现会让人不确定
+ * 到底该信哪一处。
  */
 @Composable
-private fun NavRow(icon: ImageVector, title: Int, summary: String, onClick: () -> Unit) {
-    ArrowPreference(
+private fun AdvancedSettings(
+    mirror: NativeMirrorModel,
+    backend: DeviceBackend,
+    repository: NativeStatusRepository,
+    onOpen: (Screen) -> Unit
+) {
+    val native = backend.isNative
+    Column(verticalArrangement = Arrangement.spacedBy(SectionGap)) {
+        NativeEngineCard(repository)
+        CapabilityCard(repository.state.collectAsState().value)
+        SettingsGroup(R.string.group_advanced) {
+            NavRow(MiuixIcons.Symbol.Processor, Screen.ENGINE, stringResource(R.string.nav_engine), onOpen)
+            NavRow(MiuixIcons.Symbol.Download, Screen.QUEUE, stringResource(R.string.nav_queue), onOpen)
+            NavRow(
+                MiuixIcons.Symbol.Photos, Screen.NATIVE_SLIM,
+                stringResource(R.string.nav_native_slim), onOpen
+            )
+            NavRow(
+                MiuixIcons.Symbol.DigitalStatistics, Screen.DIAGNOSTICS,
+                stringResource(R.string.nav_diagnostics), onOpen
+            )
+            NavRow(
+                MiuixIcons.Symbol.Tune, Screen.MAINTENANCE,
+                stringResource(R.string.page_maintenance), onOpen
+            )
+        }
+        SettingsGroup(R.string.group_debug) {
+            MirroredSwitch(
+                mirror = mirror,
+                section = SettingsMirror.SECTION_PATCH,
+                key = SettingsMirror.KEY_ENABLED,
+                title = R.string.label_text_rewrite,
+                summary = R.string.summary_text_rewrite,
+                enabled = native
+            )
+            MirroredSwitch(
+                mirror = mirror,
+                section = SettingsMirror.SECTION_PROBE,
+                key = SettingsMirror.KEY_ENABLED,
+                title = R.string.label_probe,
+                summary = R.string.summary_probe,
+                enabled = native
+            )
+            MirroredSwitch(
+                mirror = mirror,
+                section = SettingsMirror.SECTION_P31,
+                key = SettingsMirror.KEY_ENABLED,
+                title = R.string.label_p3_openat,
+                summary = R.string.summary_p3_openat,
+                enabled = native
+            )
+            MirroredSwitch(
+                mirror = mirror,
+                section = SettingsMirror.SECTION_P31,
+                key = SettingsMirror.KEY_DRY_RUN,
+                title = R.string.label_p3_dry_run,
+                summary = R.string.summary_p3_dry_run,
+                enabled = native
+            )
+            MirroredSwitch(
+                mirror = mirror,
+                section = SettingsMirror.SECTION_P33,
+                key = SettingsMirror.KEY_ENABLED,
+                title = R.string.label_p3_video,
+                summary = R.string.summary_p3_video,
+                enabled = native
+            )
+            MirrorStatusHint(mirror)
+            HintLine(
+                stringResource(
+                    if (native) R.string.adv_debug_hint else R.string.adv_debug_native_only
+                )
+            )
+        }
+        CloudSyncCard()
+    }
+}
+
+/**
+ * 直接落在 config.json 里的开关（删除同步、换机仅下预览图、空间优化、P2.5/P2.6/P3）。
+ *
+ * <p>值从 [NativeMirrorModel] 的文档快照读，拨动后"读整份 → 改这个键 → 写回"。LEGACY 下
+ * 不隐藏：开关灰着 + 一句本机由相册自带流程处理，比"这行凭空消失"诚实。
+ */
+@Composable
+private fun MirroredSwitch(
+    mirror: NativeMirrorModel,
+    section: String,
+    key: String,
+    title: Int,
+    summary: Int,
+    enabled: Boolean
+) {
+    SwitchPreference(
+        checked = mirror.bool(section, key),
+        onCheckedChange = { if (enabled) mirror.setBool(section, key, it) },
         title = stringResource(title),
-        onClick = onClick,
+        summary = stringResource(if (enabled) summary else R.string.native_only_summary),
+        enabled = enabled
+    )
+}
+
+/**
+ * 镜像失败必须露出来：读不到/写不进时开关仍会跟着手指动（Compose 的视觉状态），
+ * 但 config.json 一个字都没变。这行就是"它其实没存进去"的唯一提示。
+ */
+@Composable
+private fun MirrorStatusHint(mirror: NativeMirrorModel) {
+    val state = mirror.saveState
+    val reason = (state as? NativeMirrorModel.SaveState.Failed)?.reason ?: mirror.reason
+    if (reason != null) {
+        HintLine(stringResource(R.string.mirror_save_failed, reason), error = true)
+    }
+}
+
+/** 写 SharedPreferences 的开关改完之后，OS4 上顺手把整份设置镜像进 config.json */
+private fun mirrorAfterPrefs(mirror: NativeMirrorModel, model: SettingsModel, backend: DeviceBackend) {
+    if (backend.isNative) mirror.sync(model.snapshot())
+}
+
+@Composable
+private fun NavRow(icon: VariableSymbol, target: Screen, summary: String, onOpen: (Screen) -> Unit) {
+    ArrowPreference(
+        title = stringResource(target.title),
+        summary = summary,
+        onClick = { onOpen(target) },
         startAction = {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = MiuixTheme.colorScheme.primary,
-                modifier = Modifier.size(NavIconSize)
-            )
-        },
-        endActions = {
-            Text(
-                text = summary,
-                style = MiuixTheme.textStyles.body2,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Icon(painter = rememberSymbolPainter(icon), contentDescription = null,
+                tint = MiuixTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
         }
     )
 }
 
-/** 服务器摘要：主机名 · 连接状态（未通过测试时只报“已配置”，不谎称已连接） */
+/** 只显示主机，不展示账号、密码和目录。 */
 @Composable
 private fun serverSummary(model: SettingsModel): String {
     val url = model.baseUrl.trim()
-    if (url.isEmpty()) {
-        return stringResource(R.string.nav_value_unset)
-    }
-    val host = Config.safeHost(url).let { raw ->
-        if (raw.length > HOST_MAX_CHARS) raw.take(HOST_MAX_CHARS) + "…" else raw
-    }
+    if (url.isEmpty()) return stringResource(R.string.nav_value_unset)
     val state = when (model.testState) {
         TestState.Success -> R.string.nav_status_connected
         TestState.Running -> R.string.nav_status_testing
+        TestState.AuthFailed, is TestState.NotWritable, is TestState.Failure -> R.string.nav_status_failed
         else -> R.string.nav_status_configured
     }
-    return stringResource(R.string.nav_server_summary, host, stringResource(state))
+    return stringResource(R.string.nav_server_summary, Config.safeHost(url), stringResource(state))
 }
 
-/** 同步摘要：仅 Wi-Fi · 并行 N 路 · 自动下载开/关 */
 @Composable
-private fun syncSummary(model: SettingsModel): String = stringResource(
-    R.string.nav_sync_summary,
-    stringResource(if (model.wifiOnly) R.string.nav_wifi_only else R.string.nav_any_network),
-    model.concurrencyIndex + 1,
-    stringResource(if (model.autoDownload) R.string.nav_state_on else R.string.nav_state_off)
-)
+private fun syncSummary(model: SettingsModel): String {
+    if (!model.backupEnabled) return stringResource(R.string.mode_off)
+    // 首页已经有主开关，这里只说"怎么传"：网络条件 + 目录分法
+    return stringResource(
+        R.string.nav_sync_summary,
+        stringResource(if (model.wifiOnly) R.string.nav_wifi_only else R.string.nav_any_network),
+        stringResource(
+            when (model.layoutIndex) {
+                0 -> R.string.layout_album
+                1 -> R.string.layout_date
+                else -> R.string.layout_flat
+            }
+        )
+    )
+}
 
-/** 空间优化摘要：保留元数据 · 保持 HEIC · 并行 N 路 */
+/** 空间优化摘要：保留元数据 · 保持 HEIC */
 @Composable
 private fun spaceSummary(model: SettingsModel): String = stringResource(
     R.string.nav_space_summary,
@@ -228,11 +469,10 @@ private fun spaceSummary(model: SettingsModel): String = stringResource(
     ),
     stringResource(
         if (model.preserveHeicFormat) R.string.nav_keep_heic else R.string.nav_to_jpeg
-    ),
-    model.downloadConcurrencyIndex + 1
+    )
 )
 
-/** 维护与关于摘要：标记记录方式 · 主题 */
+/** 外观与维护摘要：标记记录方式 · 主题 */
 @Composable
 private fun maintenanceSummary(model: SettingsModel): String = stringResource(
     R.string.nav_maintenance_summary,
@@ -248,174 +488,54 @@ private fun maintenanceSummary(model: SettingsModel): String = stringResource(
     )
 )
 
-/**
- * 一页的正文。顺序完全按 [SettingsPage.items] 走（见 [runsOf]），相邻的卡片项并成一张卡：
- * 想让某个开关排在链接前面，改数据就行，不必改这里。
- */
+/** 长设置页按用途拆卡，仍由 SettingsPage 统一声明配置归属和顺序。 */
 @Composable
 private fun PageContent(page: SettingsPage, model: SettingsModel) {
     val focusManager = LocalFocusManager.current
     Column(verticalArrangement = Arrangement.spacedBy(BlockGap)) {
-        runsOf(page.items).forEach { run ->
+        for (run in runsOf(page.items)) {
             when (run.kind) {
-                ItemKind.FIELD -> run.ids.forEach { FieldItem(it, model, focusManager) }
-                ItemKind.ACTION -> run.ids.forEach { ActionItem(it, model) }
-                ItemKind.PREFERENCE -> PreferenceCard(run.ids, model)
+                // 目前没有哪一页还留着裸输入框（服务器页自己排卡），保留这条通路只是
+                // 为了让"以后往某页加一个输入框"不必再动渲染代码：照样进一张分组卡
+                ItemKind.FIELD -> SettingsGroup(R.string.server_section_account) {
+                    run.ids.forEach { FormField(it, model, focusManager) }
+                }
+                ItemKind.ACTION -> Column(verticalArrangement = Arrangement.spacedBy(HintGap)) {
+                    SmallTitle(text = stringResource(R.string.section_maintenance))
+                    run.ids.forEach { ActionItem(it, model) }
+                }
+                ItemKind.PREFERENCE -> {
+                    val groups = run.ids.groupBy { id ->
+                        when (id) {
+                            SettingId.UPLOAD_CONCURRENCY, SettingId.MAX_UPLOAD_BYTES -> R.string.group_limits
+                            SettingId.REMOTE_LAYOUT, SettingId.VERIFY_ASYNC, SettingId.SKIP_EXISTING_REMOTE,
+                            SettingId.WEBDAV_TAKEOVER -> R.string.group_files
+                            SettingId.DOWNLOAD_CONCURRENCY -> R.string.progress_download_section
+                            SettingId.UI_MASK, SettingId.THEME_MODE -> R.string.section_appearance
+                            SettingId.LOCAL_FLAG_MODE, SettingId.VERBOSE_LOG -> R.string.group_records
+                            SettingId.PRESERVE_METADATA, SettingId.PRESERVE_HEIC_FORMAT -> R.string.group_format
+                            else -> R.string.group_backup
+                        }
+                    }
+                    groups.forEach { (title, ids) ->
+                        SettingsGroup(title) { ids.forEach { PrefItem(it, model) } }
+                    }
+                }
             }
         }
     }
-}
-
-/** 一页里相邻的 Preference 共用一张卡片，与分组前的观感一致 */
-@Composable
-private fun PreferenceCard(ids: List<String>, model: SettingsModel) {
-    Card(modifier = Modifier.padding(horizontal = ScreenMargin)) {
-        ids.forEach { PrefItem(it, model) }
-    }
-}
-
-/** 一个输入项的全部参数：值、回调、标签、提示语与键盘行为 */
-private class FieldSpec(
-    val value: String,
-    val onChange: (String) -> Unit,
-    val label: Int,
-    val hint: Int?,
-    val keyboardType: KeyboardType,
-    val imeAction: ImeAction,
-    val masked: Boolean = false
-)
-
-private fun fieldSpec(id: String, model: SettingsModel): FieldSpec = when (id) {
-    SettingId.BASE_URL -> FieldSpec(
-        value = model.baseUrl,
-        onChange = model::onBaseUrlChange,
-        label = R.string.hint_base_url,
-        // 示例地址属于“怎么填”，二级页里不再重复一行
-        hint = null,
-        keyboardType = KeyboardType.Uri,
-        imeAction = ImeAction.Next
-    )
-
-    SettingId.USERNAME -> FieldSpec(
-        value = model.username,
-        onChange = model::onUsernameChange,
-        label = R.string.hint_username,
-        hint = null,
-        keyboardType = KeyboardType.Text,
-        imeAction = ImeAction.Next
-    )
-
-    SettingId.PASSWORD -> FieldSpec(
-        value = model.password,
-        onChange = model::onPasswordChange,
-        label = R.string.hint_password,
-        hint = R.string.summary_password,
-        keyboardType = KeyboardType.Password,
-        imeAction = ImeAction.Next,
-        masked = true
-    )
-
-    SettingId.REMOTE_ROOT -> FieldSpec(
-        value = model.remoteRoot,
-        onChange = model::onRemoteRootChange,
-        label = R.string.hint_remote_root,
-        hint = R.string.summary_remote_root,
-        keyboardType = KeyboardType.Text,
-        imeAction = ImeAction.Done
-    )
-
-    else -> error("没有为 $id 定义输入框")
 }
 
 /**
- * 一个输入框。挂在 [INLINE_LINK_IDS] 里的行右侧还有一个文字链接（测试连接），
- * 链接不单独占行 —— 它只对那一行有意义。
+ * 卡片里的一个下拉框或开关。默认值、落盘键与回调全部来自 [SettingsModel]，这里只管文案。
+ *
+ * <p>对服务器页可见：目录结构那一行要和远端根目录同处一张卡，因此由 [ServerPage] 直接调用。
  */
 @Composable
-private fun FieldItem(id: String, model: SettingsModel, focusManager: FocusManager) {
-    val spec = fieldSpec(id, model)
-    val link = INLINE_LINK_IDS[id]
-    // 提示语紧贴它说明的那个框（HintGap），与别的输入项之间才用 BlockGap
-    Column(verticalArrangement = Arrangement.spacedBy(HintGap)) {
-        if (link == null) {
-            SettingsField(
-                value = spec.value,
-                onValueChange = spec.onChange,
-                label = stringResource(spec.label),
-                keyboardType = spec.keyboardType,
-                imeAction = spec.imeAction,
-                focusManager = focusManager,
-                masked = spec.masked,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = ScreenMargin)
-            )
-        } else {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = ScreenMargin),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                SettingsField(
-                    value = spec.value,
-                    onValueChange = spec.onChange,
-                    label = stringResource(spec.label),
-                    keyboardType = spec.keyboardType,
-                    imeAction = spec.imeAction,
-                    focusManager = focusManager,
-                    masked = spec.masked,
-                    modifier = Modifier.weight(1f)
-                )
-                // Miuix 的次级按钮：比输入框矮一档的胶囊，右侧留 8dp 只做视觉分隔，
-                // 不再是一条"看着像说明文字、其实能点"的链接
-                TextButton(
-                    text = stringResource(R.string.action_test),
-                    onClick = {
-                        // 先收键盘再测，否则"连接成功/失败"那行结果会被输入法盖住
-                        focusManager.clearFocus()
-                        model.testConnection()
-                    },
-                    enabled = model.testState !is TestState.Running,
-                    minWidth = 0.dp,
-                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    modifier = Modifier.padding(start = HintGap)
-                )
-            }
-            TestResultText(model.testState)
-        }
-        spec.hint?.let { HintLine(stringResource(it)) }
-    }
-}
-
-/** 卡片里的一个下拉框或开关。默认值、落盘键与回调全部来自 [SettingsModel]，这里只管文案 */
-@Composable
-private fun PrefItem(id: String, model: SettingsModel) {
+internal fun PrefItem(id: String, model: SettingsModel) {
     when (id) {
-        // 替换模式的后果比其它开关重（云端查看与释放空间会失效），提示挂在这一行自己的
-        // bottomAction 上：贴着它，又不会被当成卡片里下一行无害的说明
-        SettingId.REPLACE_MODE -> OverlayDropdownPreference(
-            items = listOf(
-                stringResource(R.string.mode_replace),
-                stringResource(R.string.mode_mirror),
-                stringResource(R.string.mode_off)
-            ),
-            selectedIndex = model.replaceModeIndex,
-            title = stringResource(R.string.label_replace_mode),
-            bottomAction = if (model.isReplaceMode) {
-                {
-                    Text(
-                        text = stringResource(R.string.warn_replace_mode),
-                        style = MiuixTheme.textStyles.body2,
-                        color = MiuixTheme.colorScheme.error
-                    )
-                }
-            } else {
-                null
-            },
-            onSelectedIndexChange = model::onReplaceModeChange
-        )
-
+        // 备份模式不再有独立下拉：首页的"自动备份到云端"就是它（开 = replace、关 = off）。
+        // 保留原有落盘值，所以历史上选过"双写"的机器仍然按双写跑。
         SettingId.WIFI_ONLY -> SwitchPreference(
             checked = model.wifiOnly,
             onCheckedChange = model::onWifiOnlyChange,
@@ -438,6 +558,11 @@ private fun PrefItem(id: String, model: SettingsModel) {
             ),
             selectedIndex = model.layoutIndex,
             title = stringResource(R.string.label_remote_layout),
+            summary = stringResource(when (model.layoutIndex) {
+                0 -> R.string.layout_album_example
+                1 -> R.string.layout_date_example
+                else -> R.string.layout_flat_example
+            }),
             onSelectedIndexChange = model::onLayoutChange
         )
 
@@ -506,6 +631,13 @@ private fun PrefItem(id: String, model: SettingsModel) {
             summary = stringResource(R.string.summary_preserve_heic_format)
         )
 
+        SettingId.VERBOSE_LOG -> SwitchPreference(
+            checked = model.verboseLog,
+            onCheckedChange = model::onVerboseLogChange,
+            title = stringResource(R.string.label_verbose_log),
+            summary = stringResource(R.string.summary_verbose_log)
+        )
+
         SettingId.LOCAL_FLAG_MODE -> OverlayDropdownPreference(
             items = listOf(
                 stringResource(R.string.flag_mode_shared),
@@ -513,7 +645,8 @@ private fun PrefItem(id: String, model: SettingsModel) {
             ),
             selectedIndex = model.localFlagModeIndex,
             title = stringResource(R.string.label_local_flag_mode),
-            summary = stringResource(R.string.summary_local_flag_mode),
+            summary = stringResource(if (model.localFlagModeIndex == 0) R.string.summary_local_flag_mode
+                else R.string.summary_flag_per_target),
             onSelectedIndexChange = model::onLocalFlagModeChange
         )
 
@@ -643,7 +776,7 @@ private fun ResetUploadedAction(model: SettingsModel) {
                     color = MiuixTheme.colorScheme.error
                 ),
                 summary = stringResource(R.string.summary_reset_uploaded),
-                enabled = model.ready && model.resetState !is ResetState.Running,
+                enabled = model.ready && model.isReplaceMode && model.resetState !is ResetState.Running,
                 onClick = { confirming = true },
                 bottomAction = result
             )
@@ -687,7 +820,7 @@ private fun ResetUploadedAction(model: SettingsModel) {
 private class ResultSpec(val text: String, val color: Color)
 
 @Composable
-private fun TestResultText(state: TestState) {
+internal fun TestResultText(state: TestState) {
     val text = when (state) {
         TestState.Idle -> null
         TestState.Running -> stringResource(R.string.msg_testing)
@@ -765,78 +898,70 @@ private fun InlineResultLine(text: String, color: Color, onDismiss: () -> Unit) 
 }
 
 /**
- * 表单输入框。标签走 Miuix 的浮起标签而不是占位符：占位符一旦输入就消失，
- * 四个外观相近的框会分不清哪个是哪个。
+ * 自检卡片：点一次才跑，结果一步一行。
+ *
+ * <p>放在"运行诊断"里而不是首页：它要起 su、往引擎目录写探测文件，属于排障动作，
+ * 不该出现在日常设置流里。
  */
 @Composable
-private fun SettingsField(
-    value: String,
-    onValueChange: (String) -> Unit,
-    label: String,
-    keyboardType: KeyboardType,
-    imeAction: ImeAction,
-    focusManager: FocusManager,
-    masked: Boolean = false,
-    modifier: Modifier = Modifier
-) {
-    var revealed by remember { mutableStateOf(false) }
-    val colors = fieldColors()
-    val trailingIcon: (@Composable () -> Unit)? = if (masked) {
-        {
-            Text(
-                text = if (revealed) {
-                    stringResource(R.string.action_hide)
-                } else {
-                    stringResource(R.string.action_show)
+private fun RootSelfCheckCard() {
+    var lines by remember { mutableStateOf<List<RootSelfCheck.Line>>(emptyList()) }
+    var running by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    Card(modifier = Modifier.padding(horizontal = ScreenMargin)) {
+        Column {
+            BasicComponent(
+                title = stringResource(R.string.diag_selfcheck_title),
+                summary = stringResource(R.string.diag_selfcheck_summary)
+            )
+            lines.forEach { line ->
+                BasicComponent(title = line.label, summary = line.value)
+            }
+            TextButton(
+                // 运行中换掉按钮文案：自检要起 su，慢的时候用户得看到自己在等什么
+                text = if (running) "自检中…" else stringResource(R.string.diag_selfcheck_run),
+                onClick = {
+                    if (!running) {
+                        running = true
+                        lines = emptyList()
+                        scope.launch {
+                            // root 调用是阻塞 IO，放在 IO 线程；每算出一行就推进 Channel，
+                            // 主线程边收边重组——不能等整轮跑完才赋值，否则前面几步的结论永远看不到
+                            val events = Channel<RootSelfCheck.Line>(Channel.UNLIMITED)
+                            val worker = launch(Dispatchers.IO) {
+                                try {
+                                    RootSelfCheck().run { line -> events.trySend(line) }
+                                } catch (failure: Exception) {
+                                    events.trySend(
+                                        RootSelfCheck.Line(
+                                            "自检异常",
+                                            failure.message ?: failure.javaClass.simpleName
+                                        )
+                                    )
+                                } finally {
+                                    events.close()
+                                }
+                            }
+                            try {
+                                for (line in events) {
+                                    lines = lines + line
+                                }
+                            } finally {
+                                worker.cancel()
+                                running = false
+                            }
+                        }
+                    }
                 },
-                color = MiuixTheme.colorScheme.primary,
-                style = MiuixTheme.textStyles.footnote1,
-                modifier = Modifier
-                    .clickable { revealed = !revealed }
-                    .padding(horizontal = 16.dp, vertical = 16.dp)
+                enabled = !running,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
             )
         }
-    } else {
-        null
     }
-    TextField(
-        value = value,
-        onValueChange = onValueChange,
-        label = label,
-        singleLine = true,
-        modifier = modifier,
-        keyboardOptions = KeyboardOptions(keyboardType = keyboardType, imeAction = imeAction),
-        // 不接这些回调时键盘的下一步/完成没有任何反应，输入完还得手动退键盘
-        keyboardActions = KeyboardActions(
-            onNext = { focusManager.moveFocus(FocusDirection.Down) },
-            onDone = { focusManager.clearFocus() }
-        ),
-        visualTransformation = if (masked && !revealed) {
-            PasswordVisualTransformation()
-        } else {
-            VisualTransformation.None
-        },
-        colors = colors,
-        trailingIcon = trailingIcon
-    )
 }
 
-/**
- * 输入框配色不走 Miuix 默认值，两个默认值在本页都不成立：
- * - 背景默认 `secondaryContainer`（浅色 #F0F0F0）与页面底色 `surface`（#F7F7F7）只差 3%，
- *   输入框几乎看不出边界；改用 `surfaceContainer`（浅色纯白）才有白底输入框的层次。
- * - 标签默认 `onSecondaryContainer`（浅色 #A9A9A9）对比度约 2:1，浮起后只有 10sp，基本读不清；
- *   改用与 Preference 副标题同一档的 `onSurfaceVariantSummary`（浅色下合成约 #666）。
- */
 @Composable
-private fun fieldColors() = TextFieldDefaults.textFieldColors(
-    backgroundColor = MiuixTheme.colorScheme.surfaceContainer,
-    labelColor = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-    borderColor = MiuixTheme.colorScheme.primary
-)
-
-@Composable
-private fun HintLine(text: String, error: Boolean = false) {
+internal fun HintLine(text: String, error: Boolean = false) {
     Text(
         text = text,
         modifier = Modifier.padding(horizontal = HintMargin),

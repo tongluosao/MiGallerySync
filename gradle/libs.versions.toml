@@ -1,14 +1,15 @@
 [versions]
 agp = "9.1.1"
-# Miuix 0.9.4 由 Kotlin 2.4.20 编译，类元数据要求编译器不低于 2.4.x；
-# AGP 9.1.1 的内置 Kotlin 是 2.2.10，读不了，因此关闭内置支持并显式锁版本。
-kotlin = "2.4.20"
+# Miuix 0.9.5-rc06 由 Kotlin 2.5.0 编译（POM 依赖 kotlin-stdlib 2.5.0），类元数据要求
+# 编译器不低于 2.5.x；AGP 9.1.1 的内置 Kotlin 只有 2.2.10，读不了，因此关闭内置支持并显式锁版本。
+# compose compiler 插件与 Kotlin 同版本发布，故两者共用此 ref。
+kotlin = "2.5.0"
 coreKtx = "1.19.0"
 junit = "4.13.2"
 junitVersion = "1.3.0"
 espressoCore = "3.7.0"
 libxposed = "102.0.0"
-miuix = "0.9.4"
+miuix = "0.9.5-rc06"
 activityCompose = "1.13.0"
 heifWriter = "1.1.0"
 exifInterface = "1.4.2"
@@ -24,8 +25,10 @@ libxposed-service = { group = "io.github.libxposed", name = "service", version.r
 miuix-ui = { group = "top.yukonga.miuix.kmp", name = "miuix-ui-android", version.ref = "miuix" }
 miuix-preference = { group = "top.yukonga.miuix.kmp", name = "miuix-preference-android", version.ref = "miuix" }
 # 图标单独一个模块：MiuixIcons 这个 object 在 miuix-core 里，具体图标是它的扩展属性，
-# 只有引了这个才有（miuix-ui 自带的 icon/basic 只有返回箭头之类几个）
-miuix-icons = { group = "top.yukonga.miuix.kmp", name = "miuix-icons-android", version.ref = "miuix" }
+# 只有引了这个才有（miuix-ui 自带的 icon/basic 只有返回箭头之类几个）。
+# 0.9.5 起图标换成可变字重的 symbol 家族：旧 miuix-icons-android 停在 0.9.5-rc02 不再发版，
+# 新坐标是 miuix-icons-symbol-android，图标属性挂在 MiuixIcons.Symbol 上，类型为 VariableSymbol。
+miuix-icons = { group = "top.yukonga.miuix.kmp", name = "miuix-icons-symbol-android", version.ref = "miuix" }
 androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
 androidx-heifwriter = { group = "androidx.heifwriter", name = "heifwriter", version.ref = "heifWriter" }
 androidx-exifinterface = { group = "androidx.exifinterface", name = "exifinterface", version.ref = "exifInterface" }

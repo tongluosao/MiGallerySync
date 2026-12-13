@@ -152,6 +152,11 @@ public final class SlimWorker {
             Logger.w("event=slim_worker_rejected reason=config_not_ready");
             return false;
         }
+        if (!config.isSlimEnabled()) {
+            // 模块空间优化总开关关掉：候选查好了也不开工（与 SlimHook 逐项闸门同口径）
+            Logger.w("event=slim_worker_rejected reason=slim_disabled");
+            return false;
+        }
         SlimHook hook = sHook;
         ClassLoader classLoader = sClassLoader;
         if (hook == null || classLoader == null) {

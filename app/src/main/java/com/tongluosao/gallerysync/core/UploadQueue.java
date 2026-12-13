@@ -27,7 +27,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -69,18 +69,18 @@ public final class UploadQueue {
      * 改成按"连续失败了几次"算一个共用的冷却，成功即清零：一次抖动最多停几秒到几分钟，
      * 而且失败项会各自按顺序轮回来，不会被队头那一个坏项把整队挡住。
      */
-    private static final long COOLDOWN_BASE = 15_000L;
-    private static final long COOLDOWN_MAX = 3 * 60_000L;
+    private static final long COOLDOWN_BASE = UploadRetryPolicy.COOLDOWN_BASE;
+    private static final long COOLDOWN_MAX = UploadRetryPolicy.COOLDOWN_MAX;
     /** 重试次数用尽后的长间隔：只针对这一项，不再拖累整队 */
-    private static final long RETRY_GIVE_UP = 30 * 60_000L;
+    private static final long RETRY_GIVE_UP = UploadRetryPolicy.RETRY_GIVE_UP;
     /**
      * 放弃之后的间隔上限。
      *
-     * <p>见 {@link #giveUpDelay(int)}：每再失败一轮就翻一倍，最后停在这个上限。
+     * <p>见 {@link UploadRetryPolicy#giveUpDelay(int)}：每再失败一轮就翻一倍，最后停在这个上限。
      * 封顶 6 小时是"既不放弃这项、也不再拿它换流量"之间的折中 —— 服务器换了、限流解了、
      * 大文件被放行了，半天之内一定会被再试一次；而每 6 小时最多只付一个请求体。
      */
-    private static final long RETRY_GIVE_UP_MAX = 6 * 60 * 60_000L;
+    private static final long RETRY_GIVE_UP_MAX = UploadRetryPolicy.RETRY_GIVE_UP_MAX;
 
     /**
      * 撞上"远端路径写锁"（HTTP 423）之后的首次退避。
@@ -91,9 +91,9 @@ public final class UploadQueue {
      * 真机实测：605MB 的视频在 11 分钟里被普通退避推着重试 5 次，白烧 3.0GB 上行，
      * 远端一个字节都没多。5 分钟起手，就是让"锁还占着"这种情况不再被反复试探。
      */
-    private static final long PATH_LOCK_FIRST_DELAY = 5 * 60_000L;
+    private static final long PATH_LOCK_FIRST_DELAY = UploadRetryPolicy.PATH_LOCK_FIRST_DELAY;
     /** 同一条路径反复撞锁时的间隔上限，与 {@link #RETRY_GIVE_UP_MAX} 一致（6 小时） */
-    private static final long PATH_LOCK_MAX_DELAY = 6 * 60 * 60_000L;
+    private static final long PATH_LOCK_MAX_DELAY = UploadRetryPolicy.PATH_LOCK_MAX_DELAY;
     /**
      * 估"这条锁大概还要攥多久"时用的速率：**0.4MB/s，取实测最坏那一档**。
      *
@@ -102,13 +102,13 @@ public final class UploadQueue {
      * （≈0.42MB/s）；只有 1GB 以下的文件才量到 3.9MB/s。
      * 取最坏档 = 宁可多等，绝不再白烧一份上行。
      */
-    private static final long PATH_LOCK_RATE_BYTES_PER_SEC = 400L * 1024L;
+    private static final long PATH_LOCK_RATE_BYTES_PER_SEC = UploadRetryPolicy.PATH_LOCK_RATE_BYTES_PER_SEC;
     /**
      * 按大小估出来的等待上限。取 60 分钟而不是 30：实测 1.32GB 那笔锁了 56m30s，
      * 卡在 30 分钟会让它下一次仍然撞在锁上 —— 而那一撞的代价是一整份 1.32GB。
      * 60 分钟能盖住实测最大的那一档，再大的文件靠后面的翻倍档继续拉开。
      */
-    private static final long PATH_LOCK_GUESS_MAX = 60 * 60_000L;
+    private static final long PATH_LOCK_GUESS_MAX = UploadRetryPolicy.PATH_LOCK_GUESS_MAX;
     /**
      * 多大的文件值得在发送前先花几百字节探一次锁。
      *
@@ -116,34 +116,9 @@ public final class UploadQueue {
      * 就多一次往返。取 4MB：这个量级以下最坏损失只有几 MB，而它以上一次白烧就是几十
      * 到几百 MB。已经撞过锁的路径**无视**这个门槛（见上传前的 worthProbing）。
      */
-    private static final long PATH_LOCK_PROBE_MIN_BYTES = 4L * 1024 * 1024;
-    /**
-     * 撞锁后至少要等多久才值得再试一次 —— **按这一项的大小算**。
-     *
-     * <p>为什么必须按大小算（2026-10-06 实测的完整机制）：OpenList 判写锁是在**读完请求体
-     * 之后**，然后才把整份文件推给移动云盘 —— 也就是说**锁是在"推给网盘"这段时间里被攥着的**，
-     * 而这段时间与文件大小成正比。实测两个数据点：
-     * <pre>
-     *   605,134,181 字节（605MB）: 一整个请求体发完约 80 秒，但锁要等到网盘收完才放，
-     *                             按实测 0.42MB/s 算约 24 分钟
-     *   1,416,598,318 字节（1.32GB）: 服务器日志记着那笔持锁 **56m30s** 才回 201
-     *   而小的（200MB）只要 41 秒就整个完成
-     * </pre>
-     * 于是出现了最要命的一种自撞：**我们自己的上一次尝试就是锁的持有者**。
-     * 605MB 那项 14:10:30 发完整份后去推网盘（要 20 多分钟），而普通退避 15~30 秒就把
-     * 第二次尝试送上去了 —— 第二次发完 605MB，正好撞上第一次还没放掉的锁，回 423。
-     * 14:10 到 14:20 的 5 次重试就是这么串起来的：**每一次都在撞上一次的自己**，
-     * 白烧 3.0GB，远端一个字节都没多。
-     *
-     * <p>所以这里的速率必须按**最坏**的那档取，而不是平均值（实测 3.9MB/s 那档是 1GB 以下的
-     * 小文件；一旦到 1.3GB 就掉到 0.42MB/s）。取 0.4MB/s 的后果是"有可能多等几分钟"，
-     * 取乐观值的后果是"必然再白烧一整份上行" —— 前者只花时间，后者花时间又占满上行，
-     * 所以取向很明确：宁可多等。
-     */
-    private static long firstPathLockDelay(long size) {
-        long guess = size / PATH_LOCK_RATE_BYTES_PER_SEC;   // 0.4MB/s，实测最坏档
-        return Math.min(Math.max(guess, PATH_LOCK_FIRST_DELAY), PATH_LOCK_GUESS_MAX);
-    }
+    private static final long PATH_LOCK_PROBE_MIN_BYTES = UploadRetryPolicy.PATH_LOCK_PROBE_MIN_BYTES;
+    // 撞锁退避的算法（按大小估、逐级翻倍）与口径全部在 UploadRetryPolicy：
+    // 纯函数、有单测，这里不再留第二份实现。
 
     /**
      * "设备这一层"出问题时的整队退避档位：60s / 2min / 5min / 15min / 30min（封顶）。
@@ -156,8 +131,8 @@ public final class UploadQueue {
      * `attempts` 已经到上限的项各自推向 4~6 小时之后（真机 2026-10-06 11:20 那次就是这样）。
      * 环境恢复后第一项一试就成，冷却立刻清零，整队马上回到正常节奏。
      */
-    private static final long ENV_COOLDOWN_BASE = 60_000L;
-    private static final long ENV_COOLDOWN_MAX = 30 * 60_000L;
+    private static final long ENV_COOLDOWN_BASE = UploadRetryPolicy.ENV_COOLDOWN_BASE;
+    private static final long ENV_COOLDOWN_MAX = UploadRetryPolicy.ENV_COOLDOWN_MAX;
     private static final long WAIT_NO_TASK = 120_000L;
     private static final long WAIT_NO_NETWORK = 300_000L;
     /**
@@ -176,8 +151,6 @@ public final class UploadQueue {
      * 叠起来，又不至于为几张照片再开一堆连接。
      */
     private static final int VERIFY_THREADS = 2;
-    /** 异步复核的总时限：超过就按“长度已确认、字节未回读”记成功，避免慢服务器把复核线程占死。 */
-    private static final long VERIFY_DEADLINE_MS = 30_000L;
     /**
      * 待复核项的积压上限。满了就退回同步复核（发完自己等），宁可这一项慢一点，
      * 也不能让待复核项无上限地堆在内存里。
@@ -221,28 +194,57 @@ public final class UploadQueue {
      * 没 put_start，远端一个字节都没多 —— 探测把主链路拖死了。
      *
      * <p>取 8 秒：正常服务器上这次探测是几十到几百毫秒（命中还能多省一份上行），
-     * 8 秒足够覆盖慢速移动网络上的抖动；再等下去，继续 PUT 的收益永远大于干等 ——
-     * 同路径覆盖写是幂等的，最坏只是白传一份。
+     * 8 秒足够覆盖慢速移动网络上的抖动。
+     *
+     * <p>截止到了之后**不再照传**（2026-12，平板 824d7c6a）：
+     * {@code reason=deadline_proceed} 那种"问不出来就先传了再说"的做法，在
+     * {@code skip_existing_remote=true} 下等于放弃唯一一次判断机会 —— 本地那张被换成的
+     * 低清图会把远端完整原图盖掉，且不可逆。现在超时/异常一律走
+     * {@link ProbeDecision.Action#RETRY_FAIL_CLOSED}：**零字节**、按退避重试
+     * （见 {@link #scheduleProbeFailClosed}）。少传一会儿可以补，传错一份补不回来。
      */
     private static final long PROBE_DEADLINE_MS = 8_000L;
     /**
-     * 探测专用执行器：**单线程、daemon、队列有界（1）**。
+     * 探测专用执行器：**两路、daemon、队列有界（8）**。数字与冷却策略都在
+     * {@link ProbeChannelPolicy} 里（纯函数、可单测），这里只负责把它开起来。
      *
-     * <p>单线程是因为探测只在元数据请求上省一次往返，并行没有收益，反而会和上传抢上行。
+     * <p>为什么不再是"1 线程 + 队列 1 格 + AbortPolicy"（真机 2026-12，平板 824d7c6a）：
+     * 那个组合有两个致命处，一次现场日志里凑出了 <b>1,124 次</b>
+     * {@code upload_probe_rejected} ——
+     * <ol>
+     *   <li><b>一条慢 PROPFIND 就能占死整池</b>。{@code Future.cancel(true)} 打断不了阻塞中的
+     *       socket 读，而元数据请求的读超时是 90 秒、还会换连接重试一次；单线程意味着这
+     *       一百多秒里**每一次**探测都被立刻拒掉。</li>
+     *   <li><b>拒单是"立刻返回"</b>：被拒的 worker 拿到 {@code ERROR} 就零字节 fail-closed、
+     *       3.5 秒后又带着同一项回来（见 {@link #scheduleProbeChannelBusy}）。上千条项轮流撞，
+     *       队列看起来在动，实际只是在原地刷日志。</li>
+     * </ol>
+     *
+     * <p>现在四条一起改：① 两路线程（{@link ProbeChannelPolicy#PROBE_THREADS}），一条慢着
+     * 还有一条能答；② 探测连接自己的读超时从 90 秒压到"硬截止 + 2 秒"
+     * （{@link ProbeChannelPolicy#probeReadTimeoutMs} + {@code WebDavClient#setMetaReadTimeoutMs}），
+     * 一条慢 PROPFIND 最多占住一条线程约十秒，**绝不会**拖成 90~180 秒；③ 同目录的
+     * 并发探测合并成一次
+     * （{@link ProbeCoalescer}），排队里排的是目录而不是项；④ 队列满/通道刚饱和时整队进入
+     * 短冷却，**绝不 0ms 重试**。
+     *
+     * <p>{@link ThreadPoolExecutor.AbortPolicy} 留着只是兜底：真到队列也满的那一刻，
+     * 拒绝仍然必须立刻可见（而不是悄悄排队等下去），调用方据此进入通道冷却。
      * daemon 是因为它绝不能拖住相册进程退出。
-     *
-     * <p>队列只有 1 个位置、满了直接拒绝（{@link ThreadPoolExecutor.AbortPolicy}）：
-     * 上一项探测在巨大目录上还没跑完时，下一项**绝不许排队等它** —— 排队的等待会重新
-     * 变成"上传链路被探测拖死"，只是拖它的从"自己"换成了"队友"。被拒绝按
-     * {@link ProbeDecision.Outcome#ERROR} 处理，立刻照传。
      */
     private static final ExecutorService PROBE_POOL = new ThreadPoolExecutor(
-            1, 1, 30_000L, TimeUnit.MILLISECONDS,
-            new ArrayBlockingQueue<Runnable>(1),
-            r -> {
-                Thread thread = new Thread(r, "upload-probe");
-                thread.setDaemon(true);
-                return thread;
+            ProbeChannelPolicy.PROBE_THREADS, ProbeChannelPolicy.PROBE_THREADS,
+            30_000L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<Runnable>(ProbeChannelPolicy.PROBE_QUEUE_CAPACITY),
+            new java.util.concurrent.ThreadFactory() {
+                private final AtomicInteger mSeq = new AtomicInteger();
+
+                @Override
+                public Thread newThread(Runnable r) {
+                    Thread thread = new Thread(r, "upload-probe-" + mSeq.getAndIncrement());
+                    thread.setDaemon(true);
+                    return thread;
+                }
             },
             new ThreadPoolExecutor.AbortPolicy());
     /**
@@ -280,6 +282,21 @@ public final class UploadQueue {
     private final OriginalStore mOriginalStore;
     /** 用户主动删掉的垃圾副本的远端路径账本，见 {@link RemoteSuppress} */
     private final RemoteSuppress mRemoteSuppress;
+    /**
+     * 被覆盖闸门拒过的项的**长冷却**账本，见 {@link UploadRefusalLedger}。
+     *
+     * <p>没有它，"拒传"等于什么都不做：相册下一轮枚举把同一批脏项原样再交下来，每一项都要
+     * 重新列远端目录、重新探测，才得出与上一轮**完全相同**的结论（平板 824d7c6a 现场
+     * 一轮刷了 1,317 次 {@code upload_refused_remote_original_mismatch}）。而探测通道当时
+     * 只有一条线程（{@link #PROBE_POOL}）—— 这批空转把通道占满之后，真正要传的项反而等不到
+     * 探测结果，于是被 {@code upload_probe_deadline} 判成"问不出来"。两条症状是同一个病根：
+     * 通道被"注定会被拒"的项占着。账本让前者直接跳过、不再进探测（2026-12，见
+     * {@link UploadRefusalLedger}），池子改成两路 + 同目录合并 + 池满短冷却（见
+     * {@link ProbeChannelPolicy}），后者也就不再成立。
+     */
+    private final UploadRefusalLedger mRefusals;
+    /** 拒传冷却命中时"每项只喊一次"的键集合（路径@大小）；只是日志降噪，不影响判定 */
+    private final java.util.Set<String> mRefusalLogged = new java.util.HashSet<>();
     private final Object mLock = new Object();
     private final LinkedHashMap<String, Task> mPending = new LinkedHashMap<>();
     private final LinkedHashMap<String, Long> mDone = new LinkedHashMap<>();
@@ -405,18 +422,31 @@ public final class UploadQueue {
     private final String[] mVerifyTargets = new String[VERIFY_THREADS];
     private final Thread[] mVerifiers = new Thread[VERIFY_THREADS];
     /**
-     * 探测线程自己的一条连接，**必须与上传的 {@link #mClients} 分开**。
+     * 探测线程自己的连接，**必须与上传的 {@link #mClients} 分开**，而且**每个探测线程一条**。
      *
-     * <p>超时之后探测任务允许继续在后台跑完（它的结果只进日志），而那一刻 worker 已经
-     * 接着去 PUT 同一个文件了。共用一条连接的话，两条线程会同时往同一个 socket 里写请求、
-     * 互相把对方的响应读走 —— 轻则探测读到 PUT 的 201，重则 PUT 的收尾响应被探测吞掉，
-     * 于是一个已经落盘的文件被判成失败重传。
+     * <p>为什么要分开：超时之后探测任务允许继续在后台跑完（它的结果只进日志），而那一刻
+     * worker 已经接着去 PUT 同一个文件了。共用一条连接的话，两条线程会同时往同一个 socket
+     * 里写请求、互相把对方的响应读走 —— 轻则探测读到 PUT 的 201，重则 PUT 的收尾响应被探测
+     * 吞掉，于是一个已经落盘的文件被判成失败重传。
      *
-     * <p>只需要一条：探测跑在单线程执行器上，同一时刻最多只有一个探测在飞
-     * （见 {@link #PROBE_POOL}）。
+     * <p>为什么要**每线程一条**（2026-12，探测池从 1 路改成 2 路之后）：一条连接上并行两个
+     * 请求会串包，所以两路并发探测必须各用各的连接。用 {@link ThreadLocal} 而不是数组按下标
+     * 取，是因为 {@link #PROBE_POOL} 是 static 的、而这里是实例字段 —— 热重载换代之后
+     * 新队列的 ThreadLocal 读不到上一代的连接，天然隔离，不必给池线程编号。
+     *
+     * <p>{@link #mProbeTarget} 是同一个 ThreadLocal 的"这条连接是给哪个目标用的"签名；
+     * 换目标时只关自己这一条。
      */
-    private WebDavClient mProbeClient;
-    private String mProbeTarget;
+    private final ThreadLocal<WebDavClient> mProbeClient = new ThreadLocal<>();
+    private final ThreadLocal<String> mProbeTarget = new ThreadLocal<>();
+    /**
+     * 所有现役探测连接的旁路清单。
+     *
+     * <p>ThreadLocal 没法从别人的线程里 clear（{@code shutdown()} 跑在宿主线程上），
+     * 所以停机时按这张表把每条连接都关掉 —— 连接一关，卡在它上面的池线程立刻就出来了。
+     * 受 {@link #mProbeLock} 保护。
+     */
+    private final List<WebDavClient> mProbeClients = new ArrayList<>();
     /** 换目标 / 停机时整理探测连接的锁；与 {@link #mLock} 分开，避免在队列锁里 close */
     private final Object mProbeLock = new Object();
     /**
@@ -480,6 +510,35 @@ public final class UploadQueue {
      */
     private final LinkedHashMap<String, RemoteNames> mRemoteNames = new LinkedHashMap<>();
 
+    /**
+     * 同目录的并发探测合并表（见 {@link ProbeCoalescer}）。
+     *
+     * <p>只受 {@link #mProbeLock} 保护：它的生命周期与探测池线程绑定，与队列锁无关
+     * （队列锁里绝不会去碰它，避免两把锁互相等）。
+     */
+    private final ProbeCoalescer mProbes = new ProbeCoalescer();
+
+    /**
+     * 探测通道冷却到什么时候结束（{@code System.currentTimeMillis()} 域；0 = 不冷却）。
+     *
+     * <p>见 {@link ProbeChannelPolicy}：探测池满被拒、或者连着几次探测都没答上来，就把整队
+     * 按这个时刻歇一下。worker 在 {@code drain()} 里**领取任务之前**看它 —— 这是"绝不 0ms
+     * 把上千条项轮流撞一遍"的闸门（现场 1,124 次 {@code upload_probe_rejected} 就是没有它）。
+     */
+    private volatile long mProbeChannelBusyUntil;
+
+    /** 连续几次探测没答上来（超时 / 异常 / 被取消）。受 {@link #mLock} 保护；一次成功就清零 */
+    private int mProbeChannelStreak;
+
+    /**
+     * 已经通过 {@code progress_task_start} 报给界面的键 —— 也就是**真正在传**的那些。
+     *
+     * <p>受 {@link #mLock} 保护。唯一用途是让 {@link #mInflight} 里那些**还在探测阶段**的项
+     * 继续算在"排队"里：探测阶段零字节收场（fail-closed / 远端已有）时绝不能在界面上
+     * 闪一下再撤回，那正是"数字抽搐"的来源（见 {@link UploadPendingAccounting}）。
+     */
+    private final Set<String> mPublished = new HashSet<>();
+
     /** {@link #mRemoteNames} 里的一条：名字 → 大小（-1 = 未知/目录）+ 取回来的时刻 */
     private static final class RemoteNames {
         final Map<String, Long> sizes;
@@ -504,6 +563,7 @@ public final class UploadQueue {
         mConfig = config;
         mOriginalStore = OriginalStore.get(mContext);
         mRemoteSuppress = RemoteSuppress.get(mContext);
+        mRefusals = UploadRefusalLedger.get(mContext);
         load();
         mPublisher = UploadProgressPublisher.start(mContext);
         mPublisher.addQueueView(new UploadProgressPublisher.QueueView() {
@@ -511,8 +571,18 @@ public final class UploadQueue {
             public int pendingCount() {
                 synchronized (mLock) {
                     // mPending 里含着正在传的、以及正在后台复核的那几项（都刻意不移出，
-                    // 见 mInflight / mVerifying 的注释），对客户端来说"还没轮到"要把它们减掉
-                    return Math.max(mPending.size() - mInflight.size() - mVerifying.size(), 0);
+                    // 见 mInflight / mVerifying 的注释）。**只减"已经报给界面的"那些**：
+                    // 探测阶段的项（已被领走、还没 taskStart）仍然算排队 —— 否则它会先在
+                    // 排队里消失、几秒后零字节 fail-closed 又回来，界面就抽搐一次。
+                    // 规则集中在 UploadPendingAccounting 里，并顺手修掉了
+                    // "在传 ∩ 复核"被减两遍的老问题
+                    int queued = mPending.size();
+                    for (String key : hiddenFromPendingLocked()) {
+                        if (mPending.containsKey(key)) {
+                            queued--;
+                        }
+                    }
+                    return Math.max(queued, 0);
                 }
             }
 
@@ -527,13 +597,7 @@ public final class UploadQueue {
                     for (Task task : mPending.values()) {
                         total += task.size;
                     }
-                    for (String key : mInflight) {
-                        Task task = mPending.get(key);
-                        if (task != null) {
-                            total -= task.size;
-                        }
-                    }
-                    for (String key : mVerifying) {
+                    for (String key : hiddenFromPendingLocked()) {
                         Task task = mPending.get(key);
                         if (task != null) {
                             total -= task.size;
@@ -546,13 +610,13 @@ public final class UploadQueue {
             @Override
             public int pendingPhotos() {
                 synchronized (mLock) {
+                    Set<String> hidden = hiddenFromPendingLocked();
                     int count = 0;
                     for (Task task : mPending.values()) {
                         if (task.video) {
                             continue;
                         }
-                        String key = task.key();
-                        if (mInflight.contains(key) || mVerifying.contains(key)) {
+                        if (hidden.contains(task.key())) {
                             continue;
                         }
                         count++;
@@ -564,13 +628,13 @@ public final class UploadQueue {
             @Override
             public int pendingVideos() {
                 synchronized (mLock) {
+                    Set<String> hidden = hiddenFromPendingLocked();
                     int count = 0;
                     for (Task task : mPending.values()) {
                         if (!task.video) {
                             continue;
                         }
-                        String key = task.key();
-                        if (mInflight.contains(key) || mVerifying.contains(key)) {
+                        if (hidden.contains(task.key())) {
                             continue;
                         }
                         count++;
@@ -626,6 +690,49 @@ public final class UploadQueue {
     }
 
     /**
+     * 不该再算进"排队"的键。**调用方必须持 {@link #mLock}**（它要读三个同锁集合）。
+     *
+     * <p>规则在 {@link UploadPendingAccounting} 里（纯函数、有单测），这里只负责把当前
+     * 这三个集合递过去。
+     */
+    private Set<String> hiddenFromPendingLocked() {
+        return UploadPendingAccounting.hiddenFromPending(mInflight, mPublished, mVerifying);
+    }
+
+    /**
+     * 告诉进度页"这一项**真的开始传了**"，并把宿主切到"正在上传"。
+     *
+     * <p>必须与 {@link #endItemProgress} 严格配对（宿主那边是引用计数，多一次 begin 就会让
+     * "正在上传"永远挂着）。调用点只有两处：真正要发字节之前；以及"远端已有一模一样"那种
+     * **要计入完成数**的跳过（那里同样走 taskStart → taskEnd(ok=true)，好让
+     * "已完成 + 在传 + 排队"这个总数不变）。
+     *
+     * <p>为什么不在 prepare 段就报（真机 2026-12，平板 824d7c6a）：探测阶段可能**零字节**
+     * 收场（超时 fail-closed）或直接跳过，那时在界面上闪一下"在传 +1 / 排队 -1"再撤回，
+     * 就是用户看到的数字抽搐 —— 上千条项逐个撞一遍就成了剧烈跳动。
+     */
+    private void announceItemProgress(HostSyncState progress, Task task, String taskKey, File file) {
+        if (progress != null) {
+            progress.beginUpload();
+        }
+        mPublisher.taskStart(taskKey, file.getName(), task.path, task.size, task.video);
+        synchronized (mLock) {
+            mPublished.add(taskKey);
+        }
+    }
+
+    /** 与 {@link #announceItemProgress} 配对：撤掉界面上的在传项，并按结果记账 */
+    private void endItemProgress(HostSyncState progress, String taskKey, boolean ok) {
+        if (progress != null) {
+            progress.endUpload();
+        }
+        mPublisher.taskEnd(taskKey, ok);
+        synchronized (mLock) {
+            mPublished.remove(taskKey);
+        }
+    }
+
+    /**
      * 停掉上传线程。热重载交接时旧 generation 必须调用：否则新旧两套队列同时在跑，
      * 两边都会把各自的视图写回 state.json。
      */
@@ -657,22 +764,27 @@ public final class UploadQueue {
             if (droppedChecks > 0) {
                 Logger.i("event=queue_shutdown_ledger_dropped count=" + droppedChecks);
             }
+            // 界面账清零：这一代已经不在了，新一代从 state.json 自己重建
+            mPublished.clear();
+            // 探测通道的冷却与档位都是"这一代"的观测，换代后从零开始 —— 否则新一代刚起来
+            // 就背着上一代的一档冷却，白白静默几秒
+            mProbeChannelBusyUntil = 0L;
+            mProbeChannelStreak = 0;
             mLock.notifyAll();
         }
-        // 这些项已经 taskStart 过、也 beginUpload 过，得自己把账还回去
+        // 这些项已经 taskStart 过、也 beginUpload 过，得自己把账还回去。
+        // 走 endItemProgress 而不是裸的 taskEnd：它同时把 key 从 mPublished 里摘掉，
+        // 否则新一代的队列会以为这一项"还在传"，界面上永远少一条排队
+        HostSyncState progress = mProgress;
         for (Verify job : cancelled) {
-            mPublisher.taskEnd(job.key, false);
+            endItemProgress(progress, job.key, false);
         }
         if (!cancelled.isEmpty()) {
             Logger.i("event=queue_shutdown_verify_dropped count=" + cancelled.size());
         }
         // 别让相册的界面一直挂在"正在上传"上。用 endAll 而不是 endUpload：多路并发下
         // "谁最后结束"不确定，endUpload 只是减引用，收不了尾
-        HostSyncState progress = mProgress;
         if (progress != null) {
-            for (Verify ignored : cancelled) {
-                progress.endUpload();
-            }
             progress.endAll();
         }
         releaseClient();
@@ -738,15 +850,27 @@ public final class UploadQueue {
         }
     }
 
-    /** 关掉探测那条连接。后台可能还有探测在用它，关掉的后果只是那次探测白跑（结果本来就只进日志） */
+    /**
+     * 关掉**所有**探测连接。后台可能还有探测在用它，关掉的后果只是那次探测白跑
+     * （结果本来就只进日志）。
+     *
+     * <p>按 {@link #mProbeClients} 关而不是按 ThreadLocal 关：ThreadLocal 没法从宿主线程
+     * clear 别人的值。连接一关，卡在 socket 读上的池线程立刻就出来了 —— 停机换代时这一条
+     * 尤其重要，否则上一代的探测会一直占着 static 池里那两路。
+     *
+     * <p>池线程上的 ThreadLocal 值留在这儿不删：它们只是几个已关闭的对象，而下一代队列
+     * 有自己的 ThreadLocal（实例字段），读不到它们；下一次 {@code set} 时 ThreadLocalMap
+     * 也会顺手把过期条目清掉。
+     */
     private void releaseProbeClient() {
-        WebDavClient client;
+        List<WebDavClient> closing;
         synchronized (mProbeLock) {
-            client = mProbeClient;
-            mProbeClient = null;
-            mProbeTarget = null;
+            closing = new ArrayList<>(mProbeClients);
+            mProbeClients.clear();
+            // 登记表里残留的探测也一并作废：它们属于这一代，结果没人要了
+            mProbes.clear();
         }
-        if (client != null) {
+        for (WebDavClient client : closing) {
             client.close();
         }
     }
@@ -863,6 +987,10 @@ public final class UploadQueue {
                 // 待自检的项算出来的远端路径也是旧目标的，一并作废（新目标下的项会重新交下来）
                 mLedgerChecks.clear();
                 mLedgerChecking.clear();
+                // 拒传冷却按目标分区存在账本里（键前缀就是目标），换目标时这条日志降噪表也该清
+                mRefusalLogged.clear();
+                // 探测失败的连续次数是"对着旧目标那条探测通道"记的，换目标后重新从第一档起
+                mProbeFailClosedStrikes.clear();
             }
         }
         applyConcurrency(config.getUploadConcurrency());
@@ -1051,10 +1179,19 @@ public final class UploadQueue {
         if (items == null || items.isEmpty()) {
             return;
         }
+        Config gate = mConfig;
+        if (gate != null && !gate.isBackupEnabled()) {
+            // 模块备份总开关关掉：一个字节都不传、也不记账。打开之后相册重枚举或
+            // GalleryHooks.selfDriveScan 会把同一批脏行再交回来（localFlag 仍是 7/8）
+            Logger.i("event=enqueue_skip_backup_disabled count=" + items.size());
+            return;
+        }
         int added = 0;
         int skipped = 0;
         int tooLarge = 0;
         int ledgerCheck = 0;
+        // 被拒传冷却挡下的条数：它们既不进 pending、也不再花探测通道
+        int refused = 0;
         int pendingCount;
         int doneCount;
         Config config = mConfig;
@@ -1136,6 +1273,21 @@ public final class UploadQueue {
                     }
                     continue;
                 }
+                // 拒传冷却：这一份（路径 + 长度 + mtime 都没变）刚被覆盖闸门拒过。
+                // 拒传的收尾是"摘出队列、不重试、不记账"，相册下一次枚举当然会把它再交下来；
+                // 不在这里挡住的话，每一轮都要重新列目录 + 重新探测才得到同一个结论，
+                // 而结论是"还是不能传" —— 那几趟请求纯属白烧（现场 1,317 次）。
+                // 账本键含长度与 mtime：文件一旦被改动（用户换回原图），键就变了，冷却不继承
+                if (mRefusals.isSuppressed(config, key)) {
+                    skipped++;
+                    refused++;
+                    if (mRefusalLogged.add(item.path + "@" + size)) {
+                        Logger.w("event=enqueue_skip_refused path=" + item.path
+                                + " size=" + size
+                                + " reason=refusal_cooldown");
+                    }
+                    continue;
+                }
                 mPending.put(key, task);
                 added++;
             }
@@ -1161,6 +1313,7 @@ public final class UploadQueue {
         // ledger_check 是"账本命中、已排进后台确认"的条数（不是"确认通过"的条数）
         Logger.i("event=enqueue added=" + added + " skipped=" + skipped
                 + " too_large=" + tooLarge
+                + " refused=" + refused
                 + " ledger_check=" + ledgerCheck
                 + " pending=" + pendingCount + " done=" + doneCount);
     }
@@ -1262,10 +1415,33 @@ public final class UploadQueue {
                 sleepQuietly(WAIT_NO_TASK);
                 continue;
             }
+            if (!config.isBackupEnabled()) {
+                // 备份总开关关掉：worker 空转（任务留在 mPending 里，不丢、也不发）
+                Logger.d("event=upload_wait reason=backup_disabled");
+                sleepQuietly(WAIT_NO_TASK);
+                continue;
+            }
             if (!NetGuard.canUpload(mContext, config.isWifiOnly())) {
                 Logger.d("event=upload_wait reason=network_condition");
                 sleepQuietly(WAIT_NO_NETWORK);
                 continue;
+            }
+            // **探测通道冷却闸门**（真机 2026-12，平板 824d7c6a）：探测池确认饱和时，
+            // 整队先歇一下再回到队列。没有这一条的话，被拒的 worker 立刻返回、立刻再领，
+            // 上千条项在毫秒级里轮番撞同一堵墙 —— 现场日志里 1,124 次
+            // upload_probe_rejected 就是这么来的，队列"看起来在动"，其实只是在刷日志。
+            // 只对需要探测的配置生效（skip_existing_remote=false 时根本不探测）。
+            if (config.isSkipExistingRemote()) {
+                long busyUntil = mProbeChannelBusyUntil;
+                long nowWall = System.currentTimeMillis();
+                if (ProbeChannelPolicy.cooling(nowWall, busyUntil)) {
+                    // Math.max(..., 1) 是这一条的全部意义：**绝不 0ms 重试**
+                    long nap = Math.max(busyUntil - nowWall, 1L);
+                    Logger.d("event=upload_wait_probe_channel worker=" + index
+                            + " ms=" + nap);
+                    sleepQuietly(nap);
+                    continue;
+                }
             }
 
             Task task = null;
@@ -1485,12 +1661,11 @@ public final class UploadQueue {
                 return;
             }
             HostSyncState progress = mProgress;
-            if (progress != null) {
-                progress.beginUpload();
-            }
-            // 进度页靠这一条把卡片放上去。放在"本地文件还在不在"的检查之后：
-            // 文件没了的项会被直接从队列里删掉，不该在界面上闪一下
-            mPublisher.taskStart(taskKey, file.getName(), task.path, task.size, task.video);
+            // "这一项已经报给界面了吗"。**不在这里就报**：下面几段（探测 / 覆盖闸门 /
+            // 载荷闸门）都可能**零字节**收场，那时 taskStart 再 taskEnd 等于让界面上的
+            // "在传 +1 / 排队 -1"闪一下又撤回 —— 上千条项逐个撞一遍就是数字抽搐。
+            // 真正的 taskStart 挪到"确认要发字节"那一刻（见 announceItemProgress）
+            boolean announced = false;
             boolean ok = false;
             // 提到 try 外面：finally 里要用它清掉进度回调
             WebDavClient client = null;
@@ -1570,16 +1745,33 @@ public final class UploadQueue {
                         }
                     }
                     if (ProbeDecision.isUnknown(probeOutcome, probeWaitedMs)) {
-                        // 到期 / 问不出来都照传：同路径覆盖写是幂等的，多传一份的代价
-                        // 远小于"一个字节都不发地干等"。
-                        // 幂等不靠这一条日志：这条路径的占用在**领任务时**就登记进
-                        // mInflightRemotePaths 了（worker 循环里，早于 upload()），
-                        // 而释放只在 upload() 的 finally 里 —— 超时分支既没提前领、也没提前放，
-                        // 所以照传仍然落在"同路径同时只有一条 PUT"的保护内
-                        Logger.w("event=upload_probe_deadline key=" + taskKey
-                                + " remote=" + remotePath + " ms=" + probeWaitedMs
-                                + " probe=" + ProbeDecision.describe(probeOutcome)
-                                + " reason=deadline_proceed");
+                        // **fail-closed**：探测没答上来（超时 / 抛异常 / 连等待时长都量不出），
+                        // 这一项就**一个字节都不发**，按退避放回队列（见 scheduleProbeFailClosed）。
+                        //
+                        // 老行为是 `reason=deadline_proceed`：截止一到就当"问不出来"，直接照传。
+                        // 它防住了"干等"，代价却是拿一次未经确认的 PUT 去赌远端没有同名原图 ——
+                        // 而 skip_existing_remote=true 的全部意义就是"远端已有就不覆盖"。答不上来时
+                        // 照传，等于在**唯一一次该做判断的机会**上放弃判断：本地那张被系统/云相册
+                        // 换成的低清图，就会把远端完整原图盖掉，且没有第二份副本可还原。
+                        //
+                        // 代价是这类项晚一点传（探通道恢复即放行，最多 30 分钟一档，见
+                        // UploadRetryPolicy#probeFailClosedDelay）。少传一会儿是"还没备份完"，
+                        // 传错一份是"把备份毁了" —— 后者不可逆，所以只能选前者
+                        if (probe.channelBusy) {
+                            // 通道忙：这一项**根本没问出去**（池满拒单 / 全队冷却中）。
+                            // 与"问了但没答上来"分开记账 —— 后者要按路径涨 strikes、退避
+                            // 30 秒起；这一种只是等两三秒再回来（见 scheduleProbeChannelBusy）
+                            Logger.d("event=upload_probe_channel_busy key=" + taskKey
+                                    + " remote=" + remotePath + " ms=" + probeWaitedMs
+                                    + " reason=channel_busy_retry_fail_closed"
+                                    + " body_sent=0");
+                        } else {
+                            Logger.w("event=upload_probe_deadline key=" + taskKey
+                                    + " remote=" + remotePath + " ms=" + probeWaitedMs
+                                    + " probe=" + ProbeDecision.describe(probeOutcome)
+                                    + " reason=deadline_retry_fail_closed"
+                                    + " body_sent=0");
+                        }
                     }
                 }
                 phaseAt = phaseDone("probe_done", index, task, phaseAt,
@@ -1590,15 +1782,40 @@ public final class UploadQueue {
                 // 判定收在纯函数里（见 ProbeDecision）：只有"远端确认有 + 字节一致"才跳过，
                 // 超时/异常/不存在/大小对不上全部照传。与老代码的 `if (sameBytes)` 等价 ——
                 // sameBytes 只可能在 remoteHit 为真时被置真 —— 抽出来是为了把这条规则钉进单测
-                if (ProbeDecision.decide(probeOutcome, sameBytes, probeWaitedMs)
-                        == ProbeDecision.Action.SKIP) {
+                ProbeDecision.Action probeAction = ProbeDecision.decide(probeOutcome, sameBytes,
+                        probeWaitedMs);
+                if (probeAction == ProbeDecision.Action.SKIP) {
                     Logger.i("event=upload_skip_remote_exists path=" + task.path
                             + " remote=" + remotePath + " size=" + uploadedLength
                             + " verified=sha256");
                     // Keep the success progress accounting consistent with a completed PUT.
+                    // 这一项**要计入完成数**，所以先正式报一次"在传"再结束：直接 taskEnd 的话
+                    // publisher 找不到 active 项，done 不会加一，而它已经从 pending 里摘掉了
+                    // —— "已完成 + 在传 + 排队"会凭空少一个
+                    announceItemProgress(progress, task, taskKey, file);
+                    announced = true;
                     mPublisher.taskBytes(taskKey, uploadedLength);
                     ok = finalizeOk(task, config, remotePath, "remote_exists",
                             uploadedSha256, uploadedLength, uploadedMtime, true, true);
+                    return;
+                }
+                if (probeAction == ProbeDecision.Action.RETRY_FAIL_CLOSED) {
+                    // 探测没答上来：远端"有没有同名原图"这个问题还没有答案，而 PUT 一旦发生，
+                    // 覆盖就是不可逆的。所以这里**零字节**收场，把这一项按退避放回队列
+                    // （不涨 attempts：一个字节都没发，不是"这一项传不动"）
+                    //
+                    // 两种"没答上来"要分开（真机 2026-12：混在一起记成了 1,124 次
+                    // upload_probe_rejected → 每一次都白等一整档 30 秒）：
+                    //   · 通道忙（池满被拒 / 全队冷却中）：这一项根本没问出去，
+                    //     等两三秒整队一起重试就够，绝不涨 per-path strikes；
+                    //   · 通道通、但这个目录没答上来（超时 / 异常）：才是这一项的账，
+                    //     按 probeFailClosedDelay 逐档退避（30 秒起，封顶 30 分钟）。
+                    if (probe != null && probe.channelBusy) {
+                        scheduleProbeChannelBusy(task, taskKey, remotePath, probeWaitedMs);
+                    } else {
+                        scheduleProbeFailClosed(task, taskKey, remotePath, probeOutcome,
+                                probeWaitedMs);
+                    }
                     return;
                 }
                 if (remoteHit) {
@@ -1620,13 +1837,18 @@ public final class UploadQueue {
                 // 只对**大文件**或**已经撞过锁的路径**做：小文件最坏也只是白烧几百 KB，
                 // 不值得为每一项都加一次往返。探测自身失败按普通失败处理（抛出去走重试），
                 // 绝不把"问不出来"当成"被锁"，否则一次网络抖动就会让这一项无故等上几分钟。
-                boolean worthProbing = task.size >= PATH_LOCK_PROBE_MIN_BYTES
-                        || mPathLockStrikes.containsKey(task.path);
+                // **走到这里就确定要发字节了**：探测已答上来（或没开跳过）、覆盖闸门在前面的
+                // 探测里已经拿到观测。现在才在界面上把这一项放到"在传"里，并从此刻起算它
+                // 不排队（见 UploadPendingAccounting）
+                announceItemProgress(progress, task, taskKey, file);
+                announced = true;
+                boolean worthProbing = UploadRetryPolicy.worthZeroByteProbe(task.size,
+                        mPathLockStrikes.containsKey(task.path));
                 if (worthProbing && client.probeLocked(remotePath)) {
                     Logger.w("event=upload_path_locked_probe path=" + task.path
                             + " remote=" + remotePath + " size=" + task.size
                             + " note=body_not_sent");
-                    throw new PathLockedException("PUT " + remotePath
+                    throw new UploadRetryPolicy.PathLockedException("PUT " + remotePath
                             + " failed code=423 server=Locked (zero-byte probe)");
                 }
                 // Recheck after directory and lock probes. A quality hook persists its derived-path
@@ -1695,7 +1917,8 @@ public final class UploadQueue {
                 // 大文件这一段能等到十几分钟，而这段时间原来是完全静默的
                 phaseAt = phase("put_start", index, task, "remote=" + remotePath
                         + " size=" + uploadedLength);
-                remotePath = client.putSendResolved(remotePath, file);
+                remotePath = client.putSendResolved(remotePath, file, uploadedMtime);
+                logUploadMtimeAdoption(client, remotePath, uploadedMtime, taskKey);
                 int remoteSlash = remotePath.lastIndexOf('/');
                 if (remoteSlash >= 0) {
                     remoteDir = remotePath.substring(0, remoteSlash);
@@ -1755,12 +1978,10 @@ public final class UploadQueue {
                 if (client != null) {
                     client.setProgressListener(null);
                 }
-                if (!handedOff) {
-                    // 与上面的 beginUpload 严格配对（内部是引用计数，只有归零才告诉宿主"传完了"）
-                    if (progress != null) {
-                        progress.endUpload();
-                    }
-                    mPublisher.taskEnd(taskKey, ok);
+                if (!handedOff && announced) {
+                    // 与 announceItemProgress 严格配对（宿主那边是引用计数，只有归零才
+                    // 告诉宿主"传完了"）；没报过的项（探测阶段就零字节收场）什么都不用撤
+                    endItemProgress(progress, taskKey, ok);
                 }
             }
         } finally {
@@ -1923,7 +2144,7 @@ public final class UploadQueue {
                 // 就是累计深睡时长 —— 设备只要深睡过 30 秒，这个判断就永远为真，异步复核会
                 // 绕开字节回读、直接记 bytesVerified=false 成功。见 upload_verify_deadline 日志。
                 long verifyElapsed = nowMs() - phaseAt;
-                if (verifyElapsed > VERIFY_DEADLINE_MS) {
+                if (UploadVerifyPolicy.deadlineExceeded(verifyElapsed)) {
                     // 服务器慢（冷对象 PROPFIND 可达数十秒）时不能无限占住复核线程：长度已确认就把
                     // 该项记成功、但不写旁车（摘要必须由字节回读证明，超时不算证明）。
                     Logger.w("event=upload_verify_deadline key=" + job.key
@@ -1952,11 +2173,9 @@ public final class UploadQueue {
             } catch (Throwable t) {
                 finalizeUnexpected(job.task, t);
             } finally {
-                HostSyncState progress = mProgress;
-                if (progress != null) {
-                    progress.endUpload();
-                }
-                mPublisher.taskEnd(job.key, ok);
+                // 与 upload() 里那次 announceItemProgress 严格配对：撤掉界面上的在传项、
+                // 按结果记账，并把 key 从 mPublished 摘掉（复核是"已经报给界面"的最后一段）
+                endItemProgress(mProgress, job.key, ok);
                 synchronized (mLock) {
                     mVerifying.remove(job.key);
                     mLock.notifyAll();
@@ -2146,9 +2365,9 @@ public final class UploadQueue {
         // **只在这份字节被回读核对过之后才写**（bytesVerified）：旁车的摘要是发送前对
         // 本地文件算的，它只证明“我们发了什么”。没核对就写，等于让一次损坏的上传
         // 拿到"合格"证明 —— 而空间优化随后会删掉本地原图，那时就没有第二份可比对了。
-        if (bytesVerified) {
+        if (UploadVerifyPolicy.mayWriteRemoteHash(bytesVerified)) {
             writeRemoteHash(config, remotePath, new File(task.path), uploadedSha256,
-                    uploadedLength);
+                    uploadedLength, uploadedMtime, task.date);
         } else {
             Logger.d("event=remote_hash_skipped reason=bytes_not_verified remote=" + remotePath);
         }
@@ -2160,8 +2379,14 @@ public final class UploadQueue {
             // 这一项总算传上去了，说明那条路径的写锁已经不是问题：把撞击计数清掉，
             // 否则下次它再撞一次就会被当成"第 N 次撞"直接退到几小时
             mPathLockStrikes.remove(task.path);
+            // 同一份文件既然传上去了，"这条路径老是探测不出来"与"这份文件被拒过"两条记录
+            // 都该作废：留着只会让下一次同样的路径白等一档退避
+            mProbeFailClosedStrikes.remove(task.path);
+            mRefusalLogged.remove(task.path + "@" + task.size);
             saveThrottledLocked();
         }
+        // 账本落盘另有一把锁，放在 mLock 之外；绝大多数项根本没有记录，是一次 map 查表
+        mRefusals.clear(config, taskKey);
         int failures = mConsecutiveFailures.getAndSet(0);
         if (failures != 0) {
             Logger.i("event=queue_recovered failures_reset=" + failures);
@@ -2224,7 +2449,7 @@ public final class UploadQueue {
      * 上传结果（已经登记、已经 markSynced）不受任何影响。
      */
     private void writeRemoteHash(Config config, String remotePath, File file, String sha256,
-            long length) {
+            long length, long uploadedMtime, long galleryDate) {
         if (config == null || remotePath == null || remotePath.isEmpty()
                 || sha256 == null || sha256.length() != 64 || length <= 0L) {
             return;
@@ -2245,6 +2470,8 @@ public final class UploadQueue {
             } else {
                 hashes.tryWrite(remotePath, sha256, length);
             }
+            writeRemoteMeta(client, config, remotePath, file, sha256, length, uploadedMtime,
+                    galleryDate);
         } catch (Throwable t) {
             // 走到这里只剩“客户端根本没建起来/关闭前就抛了”这一种情况：
             // tryWrite 自己吞掉了写失败并记过日志，所以这里不重复展开原因
@@ -2253,6 +2480,79 @@ public final class UploadQueue {
             if (client != null) {
                 client.close();
             }
+        }
+    }
+
+    /**
+     * 把"这份文件原本属于何时"写到远端旁车（{@code .mgs-meta}）。
+     *
+     * <p>与哈希旁车同一个调用点、同一条连接：两者都是"这次上传留下的附加证据"，
+     * 都只在字节被回读核对过之后写，写失败都只记日志。</p>
+     *
+     * <p>时间的来源顺序与下载侧一致：相册行给的 date（{@code task.date}，宿主认为的拍摄时间）
+     * → 文件内嵌 EXIF/mvhd → 文件名 → 文件系统 mtime。最后一项只是"我们看到的这份字节属于
+     * 何时"，所以来源如实记成 fs，而不是 any 内嵌元数据。</p>
+     */
+    private void writeRemoteMeta(WebDavClient client, Config config, String remotePath, File file,
+            String sha256, long length, long uploadedMtime, long galleryDate) {
+        try {
+            long takenMs = 0L;
+            String takenSource = null;
+            if (CaptureTimePriority.plausible(galleryDate)) {
+                takenMs = galleryDate;
+                takenSource = CaptureTime.Source.CLOUD_ROW.wire;
+            }
+            CaptureTime local = CaptureTimePriority.resolveLocal(file, file.getName(),
+                    java.util.TimeZone.getDefault());
+            if (takenMs <= 0L && local.takenMs > 0L) {
+                takenMs = local.takenMs;
+                takenSource = local.takenSource.wire;
+            }
+            String mtimeSource = local.mtimeMs > 0L && local.mtimeMs == uploadedMtime
+                    ? local.mtimeSource.wire : "fs";
+            RemoteMeta.Entry entry = new RemoteMeta.Entry(length, sha256, uploadedMtime,
+                    mtimeSource, takenMs, takenSource, java.util.TimeZone.getDefault()
+                    .getOffset(uploadedMtime) / 60000, isVideoName(file.getName()));
+            if (RemoteMeta.tryWrite(client, config.getRemoteRoot(), remotePath, entry)) {
+                Logger.d("event=remote_meta_written remote=" + remotePath + " mtime="
+                        + uploadedMtime + "/" + mtimeSource + " taken=" + takenMs + "/"
+                        + takenSource);
+            }
+        } catch (Throwable t) {
+            // tryWrite 自己吞掉写失败；这里兜住构造 Entry 时的意外，绝不影响上传结论
+            Logger.d("event=remote_meta_skipped reason=" + t);
+        }
+    }
+
+    private static boolean isVideoName(String name) {
+        String lower = name == null ? "" : name.toLowerCase(java.util.Locale.ROOT);
+        return lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".m4v")
+                || lower.endsWith(".3gp") || lower.endsWith(".mkv");
+    }
+
+    /**
+     * 上传后回读 getlastmodified，记录服务器有没有采纳我们发的时间头。
+     *
+     * <p>这只是证据、不是判据：服务器不采纳（返回上传时刻）在 OpenList/CloudDrive2 上是常态，
+     * 旁车因此才是时间还原的主路径。日志里两种结果分开打，真机复盘时一眼能看出哪台服务器认。
+     */
+    private void logUploadMtimeAdoption(WebDavClient client, String remotePath, long expectedMs,
+            String taskKey) {
+        if (expectedMs <= 0L) {
+            return;
+        }
+        try {
+            long actual = client.lastModifiedOf(remotePath);
+            if (actual > 0L && Math.abs(actual - expectedMs) <= 2000L) {
+                Logger.i("event=upload_mtime_effective key=" + taskKey + " remote=" + remotePath
+                        + " mtime=" + expectedMs);
+            } else {
+                Logger.i("event=upload_mtime_server_ignored key=" + taskKey + " remote="
+                        + remotePath + " expected=" + expectedMs + " actual=" + actual);
+            }
+        } catch (Throwable t) {
+            Logger.d("event=upload_mtime_probe_failed remote=" + remotePath
+                    + " reason=" + t.getMessage());
         }
     }
 
@@ -2269,8 +2569,150 @@ public final class UploadQueue {
      * 才说明是整台服务器不可用 —— 大文件更容易被边缘节点单独掐掉（实测 3MB 回 554
      * 而小文件全过），把它们算进去会让熔断被单个大文件误触发。
      */
+    /**
+     * 同一条本地路径连续"探测没答上来"的次数。只影响这一项自己的退避间隔
+     * （见 {@link UploadRetryPolicy#probeFailClosedDelay}），传成功一次就清掉。
+     *
+     * <p>受 {@link #mLock} 保护。按本地路径而不是按任务键：文件被改动之后（键变了）仍然
+     * 是同一条路径、同一条探测通道，"这条路径老问不出来"这个事实不该因为改了一次 mtime 就重置。
+     */
+    private final java.util.Map<String, Integer> mProbeFailClosedStrikes = new java.util.HashMap<>();
+
+    /**
+     * 探测没答上来 → **fail-closed**：一个字节都不发，把这一项按退避放回队列。
+     *
+     * <p>为什么不走 {@link #scheduleRetry}：
+     * <ul>
+     *   <li>这一项**什么都没发出去**，谈不上"这一项传不动"，不该涨 {@code attempts} ——
+     *       涨满之后它会掉进放弃档（30 分钟起、最高 6 小时），比这里的 30 秒起慢得多，
+     *       等于把一条"探测通道暂时堵住"的问题升级成"半天不动"；</li>
+     *   <li>也不该计入熔断（{@code mConsecutiveFailures}）：那会把整队按服务器故障处理，
+     *       而真正发生的事是"我们没敢发"。</li>
+     * </ul>
+     *
+     * <p>停机/换代时直接返回、什么都不改（与 {@link #scheduleRetry} 同一处理）：这一项留在
+     * mPending 里，新一代 worker 立刻会领走它。若在这里写 {@code nextAttemptAt}，热重载之后
+     * 它反而要白等一档退避。
+     *
+     * @param outcome 这一次的探测观测（TIMEOUT / ERROR），只进日志
+     * @param waitedMs 这一次在探测上等了多久，只进日志
+     */
+    private void scheduleProbeFailClosed(Task task, String taskKey, String remotePath,
+                                         ProbeDecision.Outcome outcome, long waitedMs) {
+        if (!mRunning) {
+            Logger.i("event=upload_probe_fail_closed_abort path=" + task.path
+                    + " reason=shutting_down");
+            return;
+        }
+        long delay;
+        int strikes;
+        synchronized (mLock) {
+            Integer seen = mProbeFailClosedStrikes.get(task.path);
+            strikes = (seen == null ? 0 : seen) + 1;
+            mProbeFailClosedStrikes.put(task.path, strikes);
+            delay = UploadRetryPolicy.probeFailClosedDelay(strikes);
+            task.nextAttemptAt = System.currentTimeMillis() + delay;
+            saveThrottledLocked();
+        }
+        Logger.w("event=upload_wait_probe_fail_closed path=" + task.path
+                + " remote=" + remotePath
+                + " key=" + taskKey
+                + " probe=" + ProbeDecision.describe(outcome)
+                + " probe_ms=" + waitedMs
+                + " strikes=" + strikes + " delay=" + delay
+                + " attempts_kept=" + task.attempts
+                + " body_sent=0"
+                + " note=remote_unknown_never_overwrite");
+    }
+
+    /**
+     * 探测通道**忙**（池满被拒 / 整队正在冷却）→ 这一项**零字节**放回队列，只等两三秒。
+     *
+     * <p>为什么必须与 {@link #scheduleProbeFailClosed} 分开（真机 2026-12，平板 824d7c6a）：
+     * 修复前两者走同一个出口，于是"池子当时被一条慢 PROPFIND 占着"这种**整队的环境问题**
+     * 被记成了**每一条项自己的问题** —— 上千条项各背一档 30 秒起、封顶 30 分钟的长退避，
+     * 而通道其实三秒后就空了。现场的 1,124 次 {@code upload_probe_rejected} 全部落在这条
+     * 路径上。
+     *
+     * <p>所以这里：① 不涨 per-path strikes（那是"这一项在远端问不出来"的账）；
+     * ② 延时取 {@link ProbeChannelPolicy#channelBusyDelayMs}，**一定大于 0**；
+     * ③ 另加按路径的确定性抖动，避免同目录之外的项在同一毫秒一起回来再撞一次。
+     */
+    private void scheduleProbeChannelBusy(Task task, String taskKey, String remotePath,
+                                          long probeWaitedMs) {
+        if (!mRunning) {
+            Logger.i("event=upload_probe_channel_busy_abort path=" + task.path
+                    + " reason=shutting_down");
+            return;
+        }
+        long delay;
+        int streak;
+        synchronized (mLock) {
+            streak = mProbeChannelStreak;
+            delay = ProbeChannelPolicy.channelBusyDelayMs(streak, task.path);
+            task.nextAttemptAt = System.currentTimeMillis() + delay;
+            saveThrottledLocked();
+        }
+        Logger.i("event=upload_wait_probe_channel_busy path=" + task.path
+                + " remote=" + remotePath + " key=" + taskKey
+                + " probe_ms=" + probeWaitedMs + " streak=" + streak + " delay=" + delay
+                + " body_sent=0 note=remote_unknown_never_overwrite");
+    }
+
+    /**
+     * 一次探测**没答上来**（池满被拒 / 超时 / 异常 / 被取消）→ 记一笔通道账。
+     *
+     * <p>连着 {@link ProbeChannelPolicy#FAIL_CLOSED_STREAK_FOR_COOLDOWN} 笔就判定通道饱和，
+     * 让整队进入短冷却：这时不该让每一路继续各自撞，而该一起歇一下再回来。
+     * 一次成功就把这个计数清零（通道恢复要以"真的答上来了"为准，不能靠时间猜）。
+     */
+    private void noteProbeChannelFailure(String reason) {
+        int streak;
+        synchronized (mLock) {
+            mProbeChannelStreak++;
+            streak = mProbeChannelStreak;
+        }
+        if (ProbeChannelPolicy.shouldCoolDown(streak)) {
+            enterProbeChannelCooldown(reason + " streak=" + streak);
+        }
+    }
+
+    /** 一次探测答上来了 → 通道恢复正常，档位清零 */
+    private void noteProbeChannelSuccess() {
+        synchronized (mLock) {
+            mProbeChannelStreak = 0;
+        }
+    }
+
+    /**
+     * 让**整队**进入一段短冷却（见 {@link ProbeChannelPolicy}）。
+     *
+     * <p>只在探测通道确认饱和时调用。冷却本身不做任何网络动作，只是让 worker 在
+     * {@code drain()} 领取任务之前停一下 —— 队列、账本、退避时间一概不动，
+     * 所以它绝不改变"哪些项会被传"，只改变"多久之后再试"。
+     */
+    private void enterProbeChannelCooldown(String reason) {
+        if (!mRunning) {
+            return;
+        }
+        int streak;
+        synchronized (mLock) {
+            streak = Math.max(mProbeChannelStreak, 1);
+        }
+        long delay = ProbeChannelPolicy.channelCooldownMs(streak);
+        long until = System.currentTimeMillis() + delay;
+        if (until <= mProbeChannelBusyUntil) {
+            // 已经有一档更长的冷却在生效：不要把它缩短
+            return;
+        }
+        mProbeChannelBusyUntil = until;
+        Logger.w("event=upload_probe_channel_cool_down reason=" + reason
+                + " streak=" + streak + " delay=" + delay
+                + " note=workers_pause_before_claim");
+    }
+
     private void finalizeFail(Task task, Config config, IOException error) {
-        if (isPathLocked(error)) {
+        if (UploadRetryPolicy.isPathLocked(error)) {
             // 423 是**服务器侧那条路径被别人攥着**，不是这一项传不动，更不是服务器挂了。
             // 它必须单独走一条退避，理由见 schedulePathLocked：每试一次就白烧一整个请求体
             schedulePathLocked(task, config, error.getMessage());
@@ -2278,58 +2720,10 @@ public final class UploadQueue {
         }
         boolean counts = !(error instanceof WebDavClient.TransportFailure)
                 && task.size <= BREAKER_PROBE_MAX;
-        scheduleRetry(task, config, error.getMessage(), counts, isEnvironmentFailure(error));
+        scheduleRetry(task, config, error.getMessage(), counts, UploadRetryPolicy.isEnvironmentFailure(error));
     }
 
-    /**
-     * "这条路径被锁着"——由**零字节探针**判出来的，一个字节的正文都没发。
-     *
-     * <p>单独一个类型是为了让日志与统计能把它和"真的发了整份文件才收到 423"分开：
-     * 后者白烧了一整份上行，前者只花了一个空请求。两者都进
-     * {@link #schedulePathLocked}，但只有前者是"没有代价的等待"。
-     */
-    private static final class PathLockedException extends IOException {
-        PathLockedException(String message) {
-            super(message);
-        }
-    }
 
-    /**
-     * 这次失败是不是"远端那条路径正被别人写"（HTTP 423 Locked）。
-     *
-     * <p>为什么不按普通失败重试（2026-10-06 真机实测，代价很大）：OpenList 的 WebDAV 是
-     * **读完整个请求体之后**才判写锁的（`handlePut` 先 `io.Copy` 再 `confirmLocks`），
-     * 所以 423 回来的时候**那一整份上行已经烧掉了**。实测一个 605,134,181 字节的视频：
-     * <pre>
-     *   14:10:30 第 1 次 sent=605134181 → 423
-     *   14:12:17 第 2 次 sent=605134181 → 423
-     *   14:15:39 第 3 次 sent=605134181 → 423
-     *   14:17:48 第 4 次 sent=605134181 → 423
-     *   14:19:58 第 5 次 sent=605134181 → 423 → give_up
-     * </pre>
-     * 十一分钟里烧掉 **3.0GB 上行**，远端仓库一个字节都没多。普通退避（15s/30s…）会把这种
-     * 失败当"重试就好了"，正是它把 5 次机会在 11 分钟内全部用光。
-     */
-    private static boolean isPathLocked(Throwable error) {
-        if (error instanceof PathLockedException) {
-            // 探针判出来的，确定无疑，不必再走字符串匹配
-            return true;
-        }        Throwable cursor = error;
-        for (int depth = 0; cursor != null && depth < 8; depth++) {
-            String msg = cursor.getMessage();
-            if (msg != null) {
-                // 状态码是硬判据；`server=Locked` 是 OpenList 回的短语，作补充
-                if (msg.contains("code=423") || msg.contains("server=Locked")) {
-                    return true;
-                }
-            }
-            if (cursor.getCause() == cursor) {
-                break;
-            }
-            cursor = cursor.getCause();
-        }
-        return false;
-    }
 
     /** 同一条远端路径连续撞锁的次数。撞得越多，退得越远（见 {@link #schedulePathLocked}）。 */
     private final java.util.Map<String, Integer> mPathLockStrikes = new java.util.HashMap<>();
@@ -2366,14 +2760,7 @@ public final class UploadQueue {
             // 而它显然还没被任何人解决。所以直接接上放弃档（30min 起、逐级到 6h）
             boolean alreadyGivenUp = task.attempts >= config.getMaxRetry();
             task.attempts = Math.max(task.attempts, config.getMaxRetry());
-            if (alreadyGivenUp) {
-                delay = Math.min(giveUpDelay(strikes - 1), PATH_LOCK_MAX_DELAY);
-            } else {
-                delay = strikes == 1
-                        ? firstPathLockDelay(task.size)
-                        : Math.min(firstPathLockDelay(task.size) << Math.min(strikes - 1, 5),
-                                   PATH_LOCK_MAX_DELAY);
-            }
+            delay = UploadRetryPolicy.pathLockDelay(strikes, alreadyGivenUp, task.size);
             task.nextAttemptAt = System.currentTimeMillis() + delay;
             saveThrottledLocked();
         }
@@ -2383,27 +2770,6 @@ public final class UploadQueue {
                 + " note=body_already_burned");
     }
 
-    /**
-     * 这个失败是不是"设备/环境这一层"的问题，而不是"这一项传不动"。
-     *
-     * <p>判据只有一个：**地址没解析出来**（{@code UnknownHostException} 在因果链上）。
-     * 它意味着请求连发都没发出去，跟文件大小、跟服务器状态都无关；把它算成这一项的失败，
-     * 就是在环境故障期间替用户把整个备份队列往后推。
-     * 明确**不含**读超时与连接中断 —— 那些可能真的是这一项（尤其是大文件）传不动。
-     */
-    private static boolean isEnvironmentFailure(Throwable error) {
-        Throwable cursor = error;
-        for (int depth = 0; cursor != null && depth < 8; depth++) {
-            if (cursor instanceof java.net.UnknownHostException) {
-                return true;
-            }
-            if (cursor.getCause() == cursor) {
-                break;
-            }
-            cursor = cursor.getCause();
-        }
-        return false;
-    }
 
     /**
      * 抬升一档"环境退避"，返回这一档的间隔。
@@ -2418,11 +2784,7 @@ public final class UploadQueue {
                 mLastEnvBumpAt = now;
                 mEnvFailures.updateAndGet(v -> Math.min(v + 1, 8));
             }
-            int level = Math.max(mEnvFailures.get(), 1);
-            // 60s,2m,5m,15m,30m… 用倍率而不是纯位移：环境故障好得慢，前几档要够快才算"还在试"
-            long[] ladder = {ENV_COOLDOWN_BASE, 2 * 60_000L, 5 * 60_000L, 15 * 60_000L, ENV_COOLDOWN_MAX};
-            int index = Math.min(level - 1, ladder.length - 1);
-            return ladder[index];
+            return UploadRetryPolicy.envCooldownDelay(Math.max(mEnvFailures.get(), 1));
         }
     }
 
@@ -2461,22 +2823,33 @@ public final class UploadQueue {
     }
 
     /**
-     * 取探测线程的客户端。规则同 {@link #clientFor}，只是**独立一条**：
-     * 探测会在 worker 接着 PUT 的时候还在后台跑（超时之后允许它跑完），共用连接会串包。
+     * 取**当前探测线程**自己的客户端。规则同 {@link #clientFor}，但连接是**每线程一条**：
+     * 探测会在 worker 接着 PUT 的时候还在后台跑（超时之后允许它跑完），共用连接会串包；
+     * 而两路并发探测共用一条连彼此也会串包。
+     *
+     * <p>顺带把这条连接的元数据读超时从 90 秒压到"探测硬截止 + 2 秒"
+     * （{@link ProbeChannelPolicy#probeReadTimeoutMs}）：这样一条慢 PROPFIND 最多占住池线程
+     * 约十秒，worker 放弃之后一两秒内线程一定被放回来。{@code Future.cancel(true)} 打断不了
+     * 阻塞中的 socket 读，压不下读超时的话"某条慢 PROPFIND 长期占住池线程"会原样回来。
      */
     private WebDavClient probeClientFor(Config config) {
         String signature = Config.safeHost(config.getBaseUrl()) + "|" + config.getUsername();
-        WebDavClient stale;
-        WebDavClient client;
+        WebDavClient current = mProbeClient.get();
+        if (current != null && signature.equals(mProbeTarget.get())) {
+            return current;
+        }
+        WebDavClient stale = current;
+        WebDavClient client = new WebDavClient(config.getBaseUrl(), config.getUsername(),
+                config.getPassword());
+        // 只覆盖元数据请求（PROPFIND/HEAD）；这条连接本来也只发这两种
+        client.setMetaReadTimeoutMs(ProbeChannelPolicy.probeReadTimeoutMs(PROBE_DEADLINE_MS));
+        mProbeClient.set(client);
+        mProbeTarget.set(signature);
         synchronized (mProbeLock) {
-            if (mProbeClient != null && signature.equals(mProbeTarget)) {
-                return mProbeClient;
+            if (stale != null) {
+                mProbeClients.remove(stale);
             }
-            stale = mProbeClient;
-            client = new WebDavClient(config.getBaseUrl(), config.getUsername(),
-                    config.getPassword());
-            mProbeClient = client;
-            mProbeTarget = signature;
+            mProbeClients.add(client);
         }
         // close 放到锁外：它要等对应的连接真的关掉，不该把别的探测卡在这儿
         if (stale != null) {
@@ -2530,15 +2903,6 @@ public final class UploadQueue {
         }
     }
 
-    /**
-     * 已放弃的项再失败一次，该等多久。
-     *
-     * @param rounds 这是第几次"放弃"（0 = {@code max_retry} 刚好用尽的那一次）
-     */
-    private static long giveUpDelay(int rounds) {
-        int shift = Math.min(Math.max(rounds, 0), 5);
-        return Math.min(RETRY_GIVE_UP << shift, RETRY_GIVE_UP_MAX);
-    }
 
     /**
      * 安排下一次重试。
@@ -2587,7 +2951,7 @@ public final class UploadQueue {
             // 语义上等于"永远每半小时再发一遍**整个请求体**"—— 2026-10-06 那个 1.32GB 的
             // 视频一天下来白烧约 10GB 上行（每次都要 4~8 分钟才失败），而且它每次失败都占着
             // 一条并发槽位。翻倍之后同类项最多一天再碰几次，代价可控且不会丢任务。
-            delay = giveUpDelay(task.attempts - config.getMaxRetry());
+            delay = UploadRetryPolicy.giveUpDelay(task.attempts - config.getMaxRetry());
             Logger.w("event=upload_give_up path=" + task.path
                     + " attempts=" + task.attempts + " delay=" + delay
                     + " reason=" + reason);
@@ -2596,7 +2960,7 @@ public final class UploadQueue {
             // 会让 1400 多项同时睡满 1~30 分钟，队列整段空转（真机实测连续几分钟零请求）。
             // 连续失败次数封顶 8，移位不会溢出；算出来再被 COOLDOWN_MAX 兜住
             int cooldown = bumpCooldown();
-            delay = Math.min(COOLDOWN_BASE << (cooldown - 1), COOLDOWN_MAX);
+            delay = UploadRetryPolicy.cooldownDelay(cooldown);
             Logger.w("event=upload_retry path=" + task.path
                     + " attempts=" + task.attempts + " delay=" + delay
                     + " cooldown=" + cooldown
@@ -2696,34 +3060,39 @@ public final class UploadQueue {
          */
         final RemoteStat stat;
 
+        /**
+         * 这一次**根本没问出去**：探测通道饱和（池满被拒 / 整队在冷却里）。
+         *
+         * <p>必须与"问了但没答上来"分开（{@link #outcome} 都是 {@code ERROR}，但对队列的
+         * 含义完全不同）：那一种要按路径涨 strikes、退避 30 秒起（见
+         * {@link #scheduleProbeFailClosed}），而这一种只是通道忙 —— 整队歇两三秒就该重试，
+         * 绝不该让上千条项各背一档长退避，更不能 0ms 立刻重试
+         * （见 {@link #scheduleProbeChannelBusy}）。
+         */
+        final boolean channelBusy;
+
         ProbeOutcome(ProbeDecision.Outcome outcome, long waitedMs) {
-            this(outcome, waitedMs, null);
+            this(outcome, waitedMs, null, false);
         }
 
         ProbeOutcome(ProbeDecision.Outcome outcome, long waitedMs, RemoteStat stat) {
+            this(outcome, waitedMs, stat, false);
+        }
+
+        private ProbeOutcome(ProbeDecision.Outcome outcome, long waitedMs, RemoteStat stat,
+                             boolean channelBusy) {
             this.outcome = outcome;
             this.waitedMs = waitedMs;
             this.stat = stat;
+            this.channelBusy = channelBusy;
+        }
+
+        /** 通道饱和、这一项根本没问出去：零字节，短冷却之后就回来 */
+        static ProbeOutcome channelBusy() {
+            return new ProbeOutcome(ProbeDecision.Outcome.ERROR, 0L, null, true);
         }
     }
 
-    /**
-     * 一次远端对象观测：这个名字在不在、大小是多少。
-     *
-     * <p>与"跳过"用的布尔结论分开：老判定只回答"名字 + 大小都对上吗"，
-     * 大小对不上时它和"没有这个对象"是同一个 false；覆盖闸门却必须区分这两者。
-     */
-    private static final class RemoteStat {
-        /** 远端目录名单里出现了这个名字（或对象级探测拿到了正的大小） */
-        final boolean present;
-        /** &gt;0 已知大小；0 存在但大小未知；-1 不知道 / 不存在 */
-        final long size;
-
-        RemoteStat(boolean present, long size) {
-            this.present = present;
-            this.size = size;
-        }
-    }
 
     /**
      * 在**硬截止**内做一次远端探测（{@link #PROBE_DEADLINE_MS}），超时就当问不出来。
@@ -2732,16 +3101,51 @@ public final class UploadQueue {
      * 几十秒），而它所在的是上传 worker —— 同一个 worker 干等，就等于整条上传链路干等。
      * 把探测丢出去、自己只等到截止点，链路就永远不会被它拖住。
      *
-     * <p>超时之后任务**不强行杀**：{@link Future#cancel(boolean)} 会打断它，但 HTTP 读不一定
-     * 立刻可中断，它可能在后台继续跑完。这没关系 —— 它的结果只进日志
+     * <p>超时之后任务**不强行杀**：{@link FutureTask#cancel(boolean)} 会打断它，但 HTTP 读
+     * 不一定立刻可中断，它可能在后台继续跑完。这没关系 —— 它的结果只进日志
      * （{@code upload_probe_task_result}），已经不在任何判定里；而且它用的是自己那条连接
      * （{@link #probeClientFor}），碰不到 worker 正在用的那条。
+     *
+     * <p>修复后（真机 2026-12，平板 824d7c6a，现场 1,124 次 {@code upload_probe_rejected}）
+     * 这里的四个先后必须看清：
+     * <ol>
+     *   <li><b>先查目录缓存</b>：一分钟内刚列过这个目录就直接答上来，**根本不进池**。
+     *       修复前这一步只发生在池线程内部（{@code remoteStat} 的第一行），池一满就永远
+     *       走不到 —— "明明刚问过这个目录"的项也照样被拒、照样零字节 fail-closed；</li>
+     *   <li><b>通道冷却中就立刻以"通道忙"收场</b>：不占池、不涨这一项的 strikes，调用方按
+     *       {@link ProbeChannelPolicy#channelBusyDelayMs}（3.5 秒起，**绝不为 0**）整队歇一下；</li>
+     *   <li><b>同目录合并</b>：另一个 worker 已经在这个目录上问着了，就搭同一趟车
+     *       （{@link ProbeCoalescer}）—— 一次往返、几十项共用；</li>
+     *   <li><b>真进池被拒</b>：让整队进入短冷却并返回"通道忙"。这是唯一还允许出现
+     *       {@code upload_probe_rejected} 的地方，而它现在必然伴随一次冷却，
+     *       绝不会退化成 0ms 刷队列。</li>
+     * </ol>
      */
     private ProbeOutcome probeRemoteExists(final Config config, final String remoteDir,
                                            final String name, final long size,
                                            final String remotePath) {
         final long start = nowMs();
-        Callable<RemoteStat> probe = () -> {
+        // ① 目录名单还在缓存里：直接算出来，完全不占池
+        synchronized (mLock) {
+            RemoteNames cached = mRemoteNames.get(remoteDir);
+            if (cached != null
+                    && System.currentTimeMillis() - cached.at < REMOTE_DIR_CACHE_MS) {
+                RemoteStat stat = RemoteStat.of(cached.sizes, name);
+                // 与老判定逐字等价：名字在名单里，且（大小未知 或 大小相同）才算"有"
+                boolean exists = stat.present && (stat.size < 0L || stat.size == size);
+                return new ProbeOutcome(exists ? ProbeDecision.Outcome.PRESENT
+                        : ProbeDecision.Outcome.ABSENT, 0L, stat);
+            }
+        }
+        // ② 通道在冷却里：这一项**根本没问出去**
+        long busyUntil = mProbeChannelBusyUntil;
+        long nowWall = System.currentTimeMillis();
+        if (ProbeChannelPolicy.cooling(nowWall, busyUntil)) {
+            Logger.d("event=upload_probe_channel_busy remote=" + remotePath
+                    + " ms_left=" + (busyUntil - nowWall) + " note=not_submitted");
+            return ProbeOutcome.channelBusy();
+        }
+        final Callable<RemoteStat> probe = () -> {
             long at = nowMs();
             try {
                 RemoteStat stat = remoteStat(probeClientFor(config), remoteDir, name, size);
@@ -2755,38 +3159,76 @@ public final class UploadQueue {
                 return null;
             }
         };
-        Future<RemoteStat> future;
-        try {
-            future = PROBE_POOL.submit(probe);
-        } catch (RejectedExecutionException e) {
-            // 上一项探测还没跑完（执行器单线程、队列只有 1 格）：绝不再排队等它，
-            // 直接按"问不出来"照传 —— 排队等待正是这次要消除的那种"被探测拖死"
-            Logger.d("event=upload_probe_rejected remote=" + remotePath + " action=upload");
-            return new ProbeOutcome(ProbeDecision.Outcome.ERROR, 0L);
+        // ③ 同一个目录已经有一次探测在飞：搭同一趟车（一次往返、几十项共用）。
+        //    登记与提交都在这把锁里，所以"查不到"与"登记"之间不会有第二个线程挤进来
+        final FutureTask<RemoteStat> job;
+        boolean owner = false;
+        boolean rejected = false;
+        synchronized (mProbeLock) {
+            FutureTask<RemoteStat> inflight = mProbes.existing(remoteDir);
+            if (inflight != null) {
+                job = inflight;
+                Logger.d("event=upload_probe_coalesced remote=" + remotePath
+                        + " dir=" + remoteDir);
+            } else {
+                FutureTask<RemoteStat> fresh = new FutureTask<>(probe);
+                mProbes.register(remoteDir, fresh);
+                job = fresh;
+                owner = true;
+                try {
+                    PROBE_POOL.execute(fresh);
+                } catch (RejectedExecutionException e) {
+                    mProbes.finish(remoteDir, fresh);
+                    owner = false;
+                    rejected = true;
+                }
+            }
+        }
+        if (rejected) {
+            // ④ 池子真满了（两路都在跑、队列 8 格也满了）。这一项仍然**零字节**收场，
+            //    但它是"通道忙"而不是"这个目录问不出来"：整队歇一下再来（见
+            //    scheduleProbeChannelBusy / drain 的冷却闸门）
+            Logger.w("event=upload_probe_rejected remote=" + remotePath
+                    + " action=cool_down threads=" + ProbeChannelPolicy.PROBE_THREADS
+                    + " queue=" + ProbeChannelPolicy.PROBE_QUEUE_CAPACITY);
+            noteProbeChannelFailure("rejected");
+            return ProbeOutcome.channelBusy();
         }
         try {
-            RemoteStat stat = future.get(PROBE_DEADLINE_MS, TimeUnit.MILLISECONDS);
+            RemoteStat stat = job.get(PROBE_DEADLINE_MS, TimeUnit.MILLISECONDS);
             long waited = nowMs() - start;
             if (stat == null) {
+                noteProbeChannelFailure("task_error");
                 return new ProbeOutcome(ProbeDecision.Outcome.ERROR, waited);
             }
+            noteProbeChannelSuccess();
             // 与老判定逐字等价：名字在名单里，且（大小未知 或 大小相同）才算"有"。
             // 大小对不上时 stat 仍然把**真实大小**带出去，覆盖闸门要用它
             boolean exists = stat.present && (stat.size < 0L || stat.size == size);
             return new ProbeOutcome(exists ? ProbeDecision.Outcome.PRESENT
                     : ProbeDecision.Outcome.ABSENT, waited, stat);
         } catch (TimeoutException e) {
-            // 打断它只是让它别再占着那条连接；读不出来的结果直接丢掉，判定已经走照传
-            future.cancel(true);
+            // 打断它只是让它别再占着那条连接；读不出来的结果直接丢掉，判定已经走 fail-closed
+            job.cancel(true);
+            noteProbeChannelFailure("timeout");
             return new ProbeOutcome(ProbeDecision.Outcome.TIMEOUT, nowMs() - start);
         } catch (CancellationException | ExecutionException e) {
-            future.cancel(true);
+            job.cancel(true);
+            noteProbeChannelFailure("cancelled");
             return new ProbeOutcome(ProbeDecision.Outcome.ERROR, nowMs() - start);
         } catch (InterruptedException e) {
-            future.cancel(true);
+            job.cancel(true);
             // 队列停机（热重载换代）时被打断：把中断标志还回去，让 worker 循环自己退出
             Thread.currentThread().interrupt();
             return new ProbeOutcome(ProbeDecision.Outcome.ERROR, nowMs() - start);
+        } finally {
+            // 自己起的探测由自己摘登记（搭车的那个不动别人的账）；成功/失败/超时都要摘，
+            // 否则后面同目录的项会一直等一个已经死掉的任务
+            if (owner) {
+                synchronized (mProbeLock) {
+                    mProbes.finish(remoteDir, job);
+                }
+            }
         }
     }
 
@@ -2797,53 +3239,110 @@ public final class UploadQueue {
      * <p>事故背景（2026-11）：本地照片被系统/云相册换成低清高质量图（长度远小于原图），
      * 相册把它标脏重新入队，而老判据只有"同路径"→ 一次普通 PUT 就把远端完整原图盖掉。
      *
-     * <p>判定顺序（每一档先想清楚"不知道"怎么办，一律 fail-open 到照传）：
+     * <p>判定顺序（两条互不依赖的证据链，**先看注册表**）：
      * <ol>
-     *   <li>远端观测：探测跑过（skip_existing 开启）就用它的结果；没跑（skip_existing 关闭）才
-     *       花一次对象级 PROPFIND 问大小 —— 这是本闸门唯一可能新增的请求；探测超时/异常时
-     *       没有观测，按"不知道"照传，绝不再补一次请求把 PUT 拖住；</li>
-     *   <li>远端没有这个名字 / 大小问不出来 / 与本地相同 → 直接放行，<b>连注册表都不查</b>；</li>
-     *   <li>只有"远端存在且长度不同"才查注册表：本地这份是不是那条原图（远端路径 + 长度 +
-     *       摘要）。是 → 放行（原图替换原图，或远端被截断后的修复）；否 → 拒绝。</li>
+     *   <li><b>注册表</b>（{@link OriginalStore#findByRemotePathOnly}）：它记着"远端那个位置本来
+     *       有多大"，且**不依赖任何远端观测**。本地这份比登记的原图小 → 直接拒绝
+     *       （{@link OverwriteGuard#isShrunkOfRegisteredOriginal}），一个字节都不发。
+     *       这一档是 2026-11 事故的正解：事故里远端原图**就是被我们登记过的那份**，
+     *       所以"本地这份比它小"这件事不需要问远端也能确定；</li>
+     *   <li><b>远端观测</b>：探测跑过（skip_existing 开启）就用它的结果；没跑（skip_existing
+     *       关闭）才花一次对象级 PROPFIND 问大小 —— 这是本闸门唯一可能新增的请求。
+     *       （探测超时/异常的那条链路上**走不到这里**：上面已 fail-closed 返回，零字节。）</li>
+     *   <li>远端没有这个名字 / 大小问不出来 / 与本地相同 → 放行；</li>
+     *   <li>本地<b>小于</b>远端 → 无条件拒绝（{@link OverwriteGuard.Decision#REFUSE_LOCAL_SHRUNK}），
+     *       不看 {@code registered}：本地比远端小，怎么解释都是"拿更小的一份盖掉更大的那份"；</li>
+     *   <li>本地大于远端 → 只有"本地这份就是登记过的那条原图"才放行（原图替换原图，或修复
+     *       远端被截断/损坏的那一份），否则拒绝。</li>
      * </ol>
+     *
+     * <p>两条拒绝路径**都要**落一条拒传冷却（{@link UploadRefusalLedger}）：它们都是"摘出队列、
+     * 不重试、不记账"，不落冷却的话相册下一轮枚举会把同一批项原样再交下来，每一轮都要重新
+     * 列目录 + 重新探测才得出同一个结论（平板 824d7c6a 现场一轮 1,317 次）。
      */
     private boolean refuseOverwritingRemoteOriginal(Config config, WebDavClient client,
                                                     String remoteDir, String remotePath,
                                                     String taskKey, File file, long localLength,
                                                     String localSha256, ProbeOutcome probe) {
-        // 探测跑过（skip_existing 开启）就用它的观测；它超时/抛异常时没有观测 —— 那种链路上
-        // 绝不能再补一次元数据请求去拖住 PUT，按"不知道"照传。没探测（skip_existing 关闭）时
+        // ① 注册表证据：**不需要任何远端观测**。探测超时/异常的那条链路上根本走不到这里
+        //（上面已经 fail-closed 零字节返回），所以这一档兜的是"没有观测"的其余情形：
+        // skip_existing 关着、或远端大小问不出来。事故里远端原图就是登记过的那份，
+        // 于是"本地比它小"这件事在注册表里就能判定，不必去问远端
+        OriginalStore.Record record = mOriginalStore == null
+                ? null
+                : mOriginalStore.findByRemotePathOnly(config, remotePath);
+        if (record != null && OverwriteGuard.isShrunkOfRegisteredOriginal(record.originalLength,
+                localLength)) {
+            Logger.i("event=upload_refused_remote_original_mismatch remote=" + remotePath
+                    + " local=" + localLength + " remote_len=" + record.originalLength
+                    + " registered=1 gate=registry reason=local_shrunk");
+            return refuseAndCoolDown(config, taskKey, remotePath, remoteLengthForLog(record),
+                    localLength, UploadRefusalLedger.Reason.LOCAL_SHRUNK);
+        }
+        // ② 远端观测：探测跑过（skip_existing 开启）就用它的观测；没探测（skip_existing 关闭）时
         // 才花那一次对象级 PROPFIND 问大小
         RemoteStat stat = probe == null
                 ? quietRemoteStat(client, remoteDir, file.getName(), remotePath)
                 : probe.stat;
-        if (stat == null) {
-            return false;
-        }
-        if (!stat.present || stat.size <= 0L || stat.size == localLength) {
+        if (stat == null || !stat.present || stat.size <= 0L || stat.size == localLength) {
             // 远端没有这个名字 / 大小问不出来 / 长度相同：都不属于"用另一个长度的文件盖掉
             // 原图"，交给既有逻辑（skip_existing 的字节校验，或直接覆盖写）。
-            // 这一支不查注册表，正常上传路径因此没有任何额外开销
+            // 注意"问不出来"在这里仍然是放行：有注册表证据的已经被 ① 拦下，
+            // 剩下的项没有任何证据表明本地这份是瘦身版 —— 拦下来只会让文件永远传不上去
             return false;
         }
         boolean registeredOriginal = isRegisteredOriginal(config, remotePath, file, localLength,
                 localSha256);
-        if (OverwriteGuard.decide(true, stat.size, localLength, registeredOriginal)
-                != OverwriteGuard.Decision.REFUSE_NOT_REGISTERED_ORIGINAL) {
+        // 判定收在纯函数里（见 OverwriteGuard）：本地小于远端**无条件**拒绝；
+        // 本地大于远端只给"登记过的原图"开口子（原图替换原图 / 修复被截断的远端）
+        OverwriteGuard.Decision decision = OverwriteGuard.decide(true, stat.size, localLength,
+                registeredOriginal);
+        if (!OverwriteGuard.isRefusal(decision)) {
             return false;
         }
         Logger.i("event=upload_refused_remote_original_mismatch remote=" + remotePath
                 + " local=" + localLength + " remote_len=" + stat.size
-                + " registered=" + (registeredOriginal ? 1 : 0));
-        // 与 upload_skip_protected_before_put / upload_rejected 同一条收尾路径：从待传队列
-        // 里摘掉，不重试、不记 done、不打断宿主。绝不走 fail() —— 那不是"传失败"，
-        // 而是"这一次不该传"，退避重试只会把同一份低清图再推一遍
+                + " registered=" + (registeredOriginal ? 1 : 0)
+                + " gate=remote_observed reason=" + OverwriteGuard.describe(decision));
+        return refuseAndCoolDown(config, taskKey, remotePath, stat.size, localLength,
+                decision == OverwriteGuard.Decision.REFUSE_LOCAL_SHRUNK
+                        ? UploadRefusalLedger.Reason.LOCAL_SHRUNK
+                        : UploadRefusalLedger.Reason.REMOTE_ORIGINAL_MISMATCH);
+    }
+
+    /**
+     * 拒传的收尾：摘出待传队列 + 落一条**拒传冷却**。
+     *
+     * <p>摘出队列这一段与 {@code upload_skip_protected_before_put} / {@code upload_rejected}
+     * 完全一致：不重试、不记 done、不打断宿主。绝不走 {@code fail()} —— 那不是"传失败"，
+     * 而是"这一次不该传"，退避重试只会把同一份低清图再推一遍。
+     *
+     * <p>多出来的一件事是冷却（{@link UploadRefusalLedger}）：摘出队列意味着这一项在
+     * mPending 里消失了，而相册下一轮枚举会把它原样再交下来 —— 不收这个尾，"拒传"就会变成
+     * 一个每轮都重放的死循环，每一圈都要付一次列目录 + 探测（现场 1,317 次）。
+     * 冷却只在**文件本身没变**（路径 + 长度 + mtime）时生效，用户换回原图就会立刻重试。
+     */
+    private boolean refuseAndCoolDown(Config config, String taskKey, String remotePath,
+                                      long remoteLength, long localLength,
+                                      UploadRefusalLedger.Reason reason) {
         synchronized (mLock) {
             mPending.remove(taskKey);
             mPendingVersion++;
             saveThrottledLocked();
         }
+        // 账本自己落盘（另一把锁、另一个文件），刻意放在 mLock 之外：写盘不压在队列锁里
+        mRefusals.record(config, taskKey, remoteLength, reason);
+        Logger.i("event=upload_refused_cool_down key=" + taskKey
+                + " remote=" + remotePath
+                + " local=" + localLength + " remote_len=" + remoteLength
+                + " reason=" + (reason == null ? "remote_original_mismatch" : reason.wire())
+                + " note=enqueue_suppressed_until_file_changes");
         return true;
+    }
+
+    /** 注册表里那条原图的长度，只用于日志/账本；旧数据可能没有可靠长度（&lt;= 0）时记 0 */
+    private long remoteLengthForLog(OriginalStore.Record record) {
+        return record == null ? 0L : record.originalLength;
     }
 
     /**
@@ -2861,7 +3360,7 @@ public final class UploadQueue {
         synchronized (mLock) {
             RemoteNames cached = mRemoteNames.get(remoteDir);
             if (cached != null && System.currentTimeMillis() - cached.at < REMOTE_DIR_CACHE_MS) {
-                return statOf(cached.sizes, name);
+                return RemoteStat.of(cached.sizes, name);
             }
         }
         long size;
@@ -2869,18 +3368,15 @@ public final class UploadQueue {
             size = client.propfindSize(remotePath);
         } catch (Throwable t) {
             Logger.d("event=upload_guard_probe_failed remote=" + remotePath + " reason=" + t);
-            return new RemoteStat(false, -1L);
+            return RemoteStat.absent();
         }
         if (size < -1L) {
             // -2 = 问不出来（不支持 PROPFIND / 网络失败）。结论与"没有"相同（照传），
             // 但日志里要能分辨，否则事后看不出这一次闸门到底判没判
             Logger.d("event=upload_guard_probe_unknown remote=" + remotePath);
-            return new RemoteStat(false, -1L);
+            return RemoteStat.absent();
         }
-        if (size == -1L) {
-            return new RemoteStat(false, -1L);
-        }
-        return new RemoteStat(true, size);
+        return RemoteStat.ofObjectProbe(size);
     }
 
     /**
@@ -2897,15 +3393,12 @@ public final class UploadQueue {
             return false;
         }
         OriginalStore.Record record = mOriginalStore.findByRemotePath(config, remotePath, file);
-        if (record == null || record.originalLength != localLength) {
+        if (record == null) {
             return false;
         }
-        if (record.sha256 == null || record.sha256.isEmpty()) {
-            // 接管登记之类的记录没有摘要：长度对上就只能认它是原图（与 isProtectedUpload 的
-            // "缺摘要不等于放行"不同 —— 那是拦本地写，这里是放远端覆盖，方向正好相反）
-            return true;
-        }
-        return localSha256 != null && record.sha256.equalsIgnoreCase(localSha256);
+        // 长度/摘要的比对规则收在 OverwriteGuard（纯函数、有单测）
+        return OverwriteGuard.isRegisteredOriginal(record.originalLength, localLength,
+                record.sha256, localSha256);
     }
 
     /**
@@ -2936,7 +3429,7 @@ public final class UploadQueue {
         synchronized (mLock) {
             RemoteNames cached = mRemoteNames.get(remoteDir);
             if (cached != null && System.currentTimeMillis() - cached.at < REMOTE_DIR_CACHE_MS) {
-                return statOf(cached.sizes, name);
+                return RemoteStat.of(cached.sizes, name);
             }
         }
         try {
@@ -2950,7 +3443,7 @@ public final class UploadQueue {
                 Logger.d("event=remote_object_fallback size=" + directSize
                         + " expected=" + size + " exact=" + exact);
                 // directRemoteSize：>0 已知大小；0 存在但大小未知；-1 两个直问法都说没有
-                return new RemoteStat(directSize != -1L, directSize);
+                return RemoteStat.ofDirectProbe(directSize);
             }
             Map<String, Long> sizes = new HashMap<>();
             for (WebDavClient.RemoteEntry entry : entries) {
@@ -2967,19 +3460,11 @@ public final class UploadQueue {
             // 连接层失败（TransportFailure）与协议层失败一视同仁：这一项照传，
             // 真传不上去会由下面的 putSend 报出来，不该在这里改判定
             Logger.d("event=remote_list_failed dir=" + remoteDir + " reason=" + t);
-            return new RemoteStat(false, -1L);
+            return RemoteStat.absent();
         }
-        return statOf(remote, name);
+        return RemoteStat.of(remote, name);
     }
 
-    /** 名单里这个名字的观测结果；不在名单里就是"没有"，大小 -1 表示未知 */
-    private static RemoteStat statOf(Map<String, Long> remote, String name) {
-        Long remoteSize = remote.get(name);
-        if (remoteSize == null) {
-            return new RemoteStat(false, -1L);
-        }
-        return new RemoteStat(true, remoteSize);
-    }
 
     /**
      * 自己刚传上去的文件名当场记进名单。
@@ -3268,7 +3753,7 @@ public final class UploadQueue {
      *   <li>这些项本来就是"传不动"的（大文件、残包），清掉退避最多白试一轮，
      *       不会把已经传上去的东西弄坏（幂等覆盖写）；</li>
      *   <li>只修一次（{@code debt_fixed} 落盘，且 {@link #load()} 会把它读回 {@code mDebtFixed}），
-     *       之后由 {@link #giveUpDelay} 自己管。</li>
+     *       之后由 {@link UploadRetryPolicy#giveUpDelay(int)} 自己管。</li>
      * </ul>
      *
      * @return 被清掉退避的项数（0 表示没动）

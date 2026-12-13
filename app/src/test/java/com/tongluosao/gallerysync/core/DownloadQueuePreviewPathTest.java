@@ -130,9 +130,10 @@ public class DownloadQueuePreviewPathTest {
     @Test public void dateAndFlatLayoutsStayInTheReservedMirror() {
         String relative = "2026/10/missing.jpg";
 
-        assertEquals(new File("/storage/emulated/0/DCIM/MiGallerySync", relative),
+        // 镜像根必须是点目录：普通可见目录会被 MediaProvider 扫成相册第二行
+        assertEquals(new File("/storage/emulated/0/DCIM/.mgs-mirror", relative),
                 DownloadQueue.destinationFor(Config.LAYOUT_DATE, relative, 123L));
-        assertEquals(new File("/storage/emulated/0/DCIM/MiGallerySync", relative),
+        assertEquals(new File("/storage/emulated/0/DCIM/.mgs-mirror", relative),
                 DownloadQueue.destinationFor(Config.LAYOUT_FLAT, relative, 123L));
     }
 

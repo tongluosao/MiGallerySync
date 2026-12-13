@@ -11,6 +11,7 @@ import com.tongluosao.gallerysync.core.Config
 import com.tongluosao.gallerysync.core.Logger
 import com.tongluosao.gallerysync.core.ProgressProtocol
 import com.tongluosao.gallerysync.core.WebDavClient
+import com.tongluosao.gallerysync.core.WebDavQuota
 import io.github.libxposed.service.XposedService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -106,9 +107,82 @@ class SettingsModel : CoroutineScope {
     var themeModeIndex by mutableStateOf(THEME_SYSTEM)
         private set
 
+    /**
+     * 详细日志：模块与原生引擎把每个动作、每个失败原因写进 logcat。
+     *
+     * <p>默认关闭 —— 开启后每条上传/下载都会多打几十行，长期开着会拖慢相册首屏。
+     * 排障时在"高级与调试"里临时打开即可，这是唯一一处"记录"类开关。
+     */
+    var verboseLog by mutableStateOf(false)
+        private set
+
     /** 界面用它决定是否提示"云端功能失效"，MODE_VALUES 首位即 replace */
     val isReplaceMode: Boolean
         get() = replaceModeIndex == 0
+
+    /**
+     * "自动备份到云端"主开关：备份模式不是 off 就是开。
+     *
+     * <p>界面上只暴露这一个开关，双写/替换的细分挪进二级页 —— 主界面不该让人先理解
+     * "替换 vs 双写"才能决定要不要备份。
+     */
+    val backupEnabled: Boolean
+        get() = replaceModeIndex != MODE_VALUES.lastIndex
+
+    /**
+     * 主开关的写入。
+     *
+     * <p>关 → off；开 → 保留原来的双写设置（原来是 mirror 就还是 mirror），原来是 off 才落
+     * replace。这样来回拨一次开关不会把用户的"双写"选择悄悄改成"替换"。
+     */
+    fun onBackupEnabledChange(enabled: Boolean) {
+        if (enabled) {
+            if (replaceModeIndex == MODE_VALUES.lastIndex) onReplaceModeChange(0)
+        } else {
+            onReplaceModeChange(MODE_VALUES.lastIndex)
+        }
+        // 除了界面自己的模式记忆，还要写 t2 解绑出来的模块总开关：
+        // replace_mode 只决定"怎么传"，backup_enabled 才决定"后备不备份"。
+        writeNow(Config.KEY_BACKUP_ENABLED, enabled)
+    }
+
+    /**
+     * 模块自己的"本地空间优化"开关。
+     *
+     * <p>t2 把空间优化与系统相册的开关解绑之后，判据变成 {@code slim_enabled} 这一个键，
+     * 所以首页的这一行必须真的写它，否则界面上关掉、引擎照旧瘦身。OS4 上再镜像进
+     * config.json 的 {@code slim.enabled}（见 [SettingsMirror]）。
+     */
+    var slimEnabled by mutableStateOf(Config.DEFAULT_SLIM_ENABLED)
+        private set
+
+    /** 模块自己的"删除同步到云端回收站"开关，规则同 [slimEnabled] */
+    var trashSyncEnabled by mutableStateOf(Config.DEFAULT_TRASH_SYNC_ENABLED)
+        private set
+
+    /**
+     * "云端同步保存高清预览图"：空间优化动手前先往云端隐藏目录留一份 2560px 预览图。
+     *
+     * <p>默认开：关掉之后云端只剩原图，换机恢复要把原图整份拉回来，省流量闭环就断了。
+     * OS4 上镜像成 config.json 的 {@code slim.upload_preview}（见 [SettingsMirror]）。
+     */
+    var slimUploadPreview by mutableStateOf(DEFAULT_SLIM_UPLOAD_PREVIEW)
+        private set
+
+    fun onSlimEnabledChange(enabled: Boolean) {
+        slimEnabled = enabled
+        writeNow(Config.KEY_SLIM_ENABLED, enabled)
+    }
+
+    fun onSlimUploadPreviewChange(enabled: Boolean) {
+        slimUploadPreview = enabled
+        writeNow(KEY_SLIM_UPLOAD_PREVIEW, enabled)
+    }
+
+    fun onTrashSyncEnabledChange(enabled: Boolean) {
+        trashSyncEnabled = enabled
+        writeNow(Config.KEY_TRASH_SYNC_ENABLED, enabled)
+    }
 
     /** 全平铺：所有文件直接落在根目录下，不再建任何子目录 */
     val isFlatLayout: Boolean
@@ -116,6 +190,23 @@ class SettingsModel : CoroutineScope {
 
     var testState by mutableStateOf<TestState>(TestState.Idle)
         private set
+
+    /**
+     * 远端 WebDAV 的存储容量（RFC 4331，见 [WebDavClient.quota]），null 表示"还没问到"。
+     *
+     * <p>放在设置模型里而不是进度模型里：凭据（地址/用户名/密码）本来就在这边，
+     * 也让"配置改了就重新问一次"能跟 [applyRemote] 的其它字段放在一起处理。
+     * 进度页只负责显示这一份状态、以及按时催一下 [refreshQuotaIfStale]。
+     */
+    var remoteQuota by mutableStateOf<WebDavQuota.Quota?>(null)
+        private set
+
+    /** 是否已经填了服务器地址：没填时不显示"远端容量：未知"，那只是噪音 */
+    val quotaConfigured: Boolean get() = baseUrl.trim().isNotEmpty()
+
+    /** 上一次真的发出配额请求的时刻（毫秒），节流与"失败也要等满一个周期"都靠它 */
+    private var quotaRequestedAt = 0L
+    private var quotaJob: Job? = null
 
     /** "重置已上传标记"的进行状态；见 [resetUploaded] */
     var resetState by mutableStateOf<ResetState>(ResetState.Idle)
@@ -187,6 +278,35 @@ class SettingsModel : CoroutineScope {
         uiMask = checked
         writeNow(Config.KEY_UI_MASK, checked)
     }
+
+    fun onVerboseLogChange(checked: Boolean) {
+        verboseLog = checked
+        writeNow(KEY_VERBOSE_LOG, checked)
+    }
+
+    /**
+     * 把当前设置打包给 OS4 的 config.json 映射（[SettingsMirror]）。
+     *
+     * <p>只带"引擎也认"的字段：界面自有键（主题、UI 遮蔽、记录方式）不进去，
+     * 免得引擎 schema 里凭空长出一堆没人读的键。
+     */
+    fun snapshot(): SettingsMirror.Snapshot = SettingsMirror.Snapshot(
+        baseUrl = baseUrl,
+        username = username,
+        password = password,
+        remoteRoot = remoteRoot,
+        wifiOnly = wifiOnly,
+        uploadConcurrency = concurrencyIndex + 1,
+        maxUploadBytes = SIZE_CAP_VALUES[maxUploadBytesIndex.coerceIn(0, SIZE_CAP_VALUES.lastIndex)],
+        autoDownload = autoDownload,
+        trashSync = trashSyncEnabled,
+        // preview_only 只有 config.json 里有，界面这一侧拿不到（那是 OS4 专属的镜像开关），
+        // 传 null 表示"这次别动它"，否则每次同步都会把它抹成 false。
+        previewOnly = null,
+        slimEnabled = slimEnabled,
+        uploadPreview = slimUploadPreview,
+        backupEnabled = backupEnabled
+    )
 
     fun onLayoutChange(index: Int) {
         layoutIndex = index.coerceIn(0, LAYOUT_VALUES.lastIndex)
@@ -388,6 +508,64 @@ class SettingsModel : CoroutineScope {
     }
 
     /**
+     * 需要时刷新远端容量。进度页每秒调一次，真正的节流在这里。
+     *
+     * <p>三条纪律：
+     * <ul>
+     *   <li>**失败也等满一个 [WebDavQuota.CACHE_TTL_MS]**：先记账再发请求，
+     *       否则服务器不实现配额（或者地址填错）时，进度页每秒都会打一次 PROPFIND；</li>
+     *   <li>**不并发**：[quotaJob] 还活着就不再发第二个；</li>
+     *   <li>**不阻塞界面**：请求跑在 IO 线程，结果通过 Compose 状态回传；
+     *       异常在这里吞掉，只留一行日志 —— 容量只是参考信息。</li>
+     * </ul>
+     */
+    fun refreshQuotaIfStale(nowMs: Long = System.currentTimeMillis()) {
+        if (!ready) {
+            return
+        }
+        val url = baseUrl.trim()
+        if (url.isEmpty()) {
+            remoteQuota = null
+            return
+        }
+        if (nowMs - quotaRequestedAt < WebDavQuota.CACHE_TTL_MS) {
+            return
+        }
+        if (quotaJob?.isActive == true) {
+            return
+        }
+        // 先记账再发：见上面的第一条，失败路径同样要落到节流里
+        quotaRequestedAt = nowMs
+        val user = username.trim()
+        val secret = password
+        quotaJob = launch(Dispatchers.IO) {
+            val client = WebDavClient(url, user, secret)
+            val quota = try {
+                client.quota().orElse(null)
+            } catch (t: Throwable) {
+                Logger.w("event=ui_quota_failed target=" + Config.safeHost(url), t)
+                null
+            } finally {
+                try {
+                    client.close()
+                } catch (t: Throwable) {
+                    // 关不掉只是留了一条空闲连接，不影响这次结果
+                    Logger.d("event=ui_quota_close_failed detail=" + t.message)
+                }
+            }
+            remoteQuota = quota
+        }
+    }
+
+    /** 凭据变了：旧数字不再属于这台服务器，清掉并允许下一次调用立刻重问 */
+    private fun resetQuota() {
+        quotaRequestedAt = 0L
+        quotaJob?.cancel()
+        quotaJob = null
+        remoteQuota = null
+    }
+
+    /**
      * 真实写入探测。只探可达性会误报"连接成功"：OpenList 挂的夸克能列目录也能建目录，
      * 但 PUT 文件一律 500（Direct put not supported in stateless environment），
      * 于是界面一片绿、相册一个文件都没传上去。按上传时同一条路径写一个文件再删掉，
@@ -516,7 +694,20 @@ class SettingsModel : CoroutineScope {
             readLong(source, Config.KEY_MAX_UPLOAD_BYTES, Config.DEFAULT_MAX_UPLOAD_BYTES)
         )
         replaceModeIndex = modeIndexOf(source.getString(Config.KEY_REPLACE_MODE, Config.DEFAULT_REPLACE_MODE))
+        slimEnabled = source.getBoolean(Config.KEY_SLIM_ENABLED, Config.DEFAULT_SLIM_ENABLED)
+        slimUploadPreview = source.getBoolean(KEY_SLIM_UPLOAD_PREVIEW, DEFAULT_SLIM_UPLOAD_PREVIEW)
+        trashSyncEnabled = source.getBoolean(
+            Config.KEY_TRASH_SYNC_ENABLED, Config.DEFAULT_TRASH_SYNC_ENABLED
+        )
+        // 从老版本升上来时 backup_enabled 还不存在（默认 true，行为不变）；一旦它被关掉，
+        // 界面必须显示"关"，否则会出现"主页说在备份、引擎一个字节都不传"。
+        if (!source.getBoolean(Config.KEY_BACKUP_ENABLED, Config.DEFAULT_BACKUP_ENABLED)) {
+            replaceModeIndex = MODE_VALUES.lastIndex
+        }
         themeModeIndex = source.getInt(KEY_THEME_MODE, THEME_SYSTEM).coerceIn(0, 2)
+        verboseLog = source.getBoolean(KEY_VERBOSE_LOG, false)
+        // 连上框架（或重连）时凭据可能整批换过：旧配额不再代表这台服务器
+        resetQuota()
     }
 
     /** 外部（例如 LSPosed 里手改）变更时同步界面，但不覆盖正在输入中的项 */
@@ -529,12 +720,24 @@ class SettingsModel : CoroutineScope {
             return
         }
         when (key) {
-            Config.KEY_BASE_URL -> baseUrl = source.getString(key, "") ?: ""
-            Config.KEY_USERNAME -> username = source.getString(key, "") ?: ""
-            Config.KEY_PASSWORD -> password = source.getString(key, "") ?: ""
+            Config.KEY_BASE_URL -> {
+                baseUrl = source.getString(key, "") ?: ""
+                resetQuota()
+            }
+
+            Config.KEY_USERNAME -> {
+                username = source.getString(key, "") ?: ""
+                resetQuota()
+            }
+
+            Config.KEY_PASSWORD -> {
+                password = source.getString(key, "") ?: ""
+                resetQuota()
+            }
             Config.KEY_REMOTE_ROOT -> remoteRoot = source.getString(key, Config.DEFAULT_REMOTE_ROOT) ?: ""
             Config.KEY_WIFI_ONLY -> wifiOnly = source.getBoolean(key, true)
             Config.KEY_UI_MASK -> uiMask = source.getBoolean(key, false)
+            KEY_VERBOSE_LOG -> verboseLog = source.getBoolean(key, false)
             Config.KEY_REMOTE_LAYOUT -> layoutIndex = layoutIndexOf(readLayout(source))
             Config.KEY_VERIFY_ASYNC -> verifyAsync =
                 source.getBoolean(key, Config.DEFAULT_VERIFY_ASYNC)
@@ -571,6 +774,21 @@ class SettingsModel : CoroutineScope {
 
             Config.KEY_REPLACE_MODE -> replaceModeIndex =
                 modeIndexOf(source.getString(key, Config.DEFAULT_REPLACE_MODE))
+
+            Config.KEY_SLIM_ENABLED ->
+                slimEnabled = source.getBoolean(key, Config.DEFAULT_SLIM_ENABLED)
+
+            KEY_SLIM_UPLOAD_PREVIEW ->
+                slimUploadPreview = source.getBoolean(key, DEFAULT_SLIM_UPLOAD_PREVIEW)
+
+            Config.KEY_TRASH_SYNC_ENABLED ->
+                trashSyncEnabled = source.getBoolean(key, Config.DEFAULT_TRASH_SYNC_ENABLED)
+
+            Config.KEY_BACKUP_ENABLED -> {
+                if (!source.getBoolean(key, Config.DEFAULT_BACKUP_ENABLED)) {
+                    replaceModeIndex = MODE_VALUES.lastIndex
+                }
+            }
 
             KEY_THEME_MODE -> themeModeIndex = source.getInt(key, THEME_SYSTEM).coerceIn(0, 2)
         }
@@ -663,8 +881,13 @@ class SettingsModel : CoroutineScope {
             Config.KEY_PRESERVE_METADATA,
             Config.KEY_PRESERVE_HEIC_FORMAT,
             Config.KEY_LOCAL_FLAG_MODE,
+            Config.KEY_BACKUP_ENABLED,
+            Config.KEY_SLIM_ENABLED,
+            KEY_SLIM_UPLOAD_PREVIEW,
+            Config.KEY_TRASH_SYNC_ENABLED,
             Config.KEY_UI_MASK,
-            KEY_THEME_MODE
+            KEY_THEME_MODE,
+            KEY_VERBOSE_LOG
         )
 
         /** 备份模式的落盘值，顺序必须与界面选项一致 */
@@ -711,6 +934,20 @@ class SettingsModel : CoroutineScope {
 
         /** 仅界面读取的键，[Config] 不认识它，Hook 侧收到变更事件只会重解析一次 */
         private const val KEY_THEME_MODE = "ui_theme_mode"
+
+        /**
+         * “云端同步保存高清预览图”的落盘键。
+         *
+         * <p>[Config] 不认识它（core 包不在本模块的改动范围），OS4 由 [SettingsMirror] 实时
+         * 镜像成 config.json 的 {@code slim.upload_preview}，引擎读的是那一份。
+         */
+        const val KEY_SLIM_UPLOAD_PREVIEW = "slim_upload_preview"
+
+        /** 默认开：关掉就没有云端高清预览图，换机恢复只能整份拉原图 */
+        const val DEFAULT_SLIM_UPLOAD_PREVIEW = true
+
+        /** 详细日志开关：仅界面与模块日志读取，[Config] 不认识它（引擎侧用 config.json 的日志级别） */
+        const val KEY_VERBOSE_LOG = "verbose_log"
 
         /**
          * “接管相册已有照片”的开关。同样是仅界面/相册侧读的键：[Config] 不认识它，

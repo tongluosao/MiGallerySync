@@ -23,6 +23,22 @@ public final class AutoDownloadPolicy {
     private AutoDownloadPolicy() {
     }
 
+    /**
+     * 模块主开关门控（上传侧）：配置就绪、且备份总开关是开的。
+     *
+     * <p>判据里**没有**宿主的任何状态：相册的"自动备份 / 云同步"开关、{@code DownloadType}、
+     * {@code BatchDownloadManager.checkCondition()} 都不参与（OS1/OS3 解绑，见
+     * {@link Config#KEY_BACKUP_ENABLED}）。宿主那边的开关只影响它自己，不该影响 WebDAV。
+     */
+    public static boolean moduleAllowsUpload(Config config) {
+        return config != null && config.isReady() && config.isBackupEnabled();
+    }
+
+    /** 模块主开关门控（自动下载侧）：上传侧总闸 + 自动下载自己的开关。 */
+    public static boolean moduleAllowsAutoDownload(Config config) {
+        return moduleAllowsUpload(config) && config.isAutoDownload();
+    }
+
     /** 一条 {@code REMOTE_ONLY} 行的结论 */
     public enum Decision {
         /** 排进下载队列 */

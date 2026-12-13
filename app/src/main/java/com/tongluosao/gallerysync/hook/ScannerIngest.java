@@ -5,6 +5,8 @@ import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
 
+import com.tongluosao.gallerysync.core.CaptureTimePriority;
+import com.tongluosao.gallerysync.core.CloudRowDates;
 import com.tongluosao.gallerysync.core.DownloadQueue;
 import com.tongluosao.gallerysync.core.Logger;
 import com.tongluosao.gallerysync.core.OriginalStore;
@@ -232,6 +234,83 @@ public final class ScannerIngest implements DownloadQueue.Ingest {
         } catch (Throwable t) {
             Logger.w("event=download_row_update_failed row=" + rowId, t);
             return false;
+        }
+    }
+
+    /**
+     * 把下载时推导出来的拍摄时间补进既有云行的日期字段。
+     *
+     * <p>为什么必须写这一行：文件 mtime 只影响"以后再扫描"；相册行上的 dateTaken/mixedDateTime
+     * 一旦落成传输时刻，照片就永远排在下载那一天。真机审计里 2872 行 DATE_TAKEN 全是下载时刻，
+     * 就是这么来的。
+     *
+     * <p>只填空（判据见 {@link CloudRowDates#decideWrite}）：行里已有日期说明云端备份或用户
+     * 手工改过，覆盖就是把权威值弄丢。<b>任何失败都返回 false</b>，绝不把下载判失败。
+     */
+    @Override
+    public boolean applyCaptureTime(String localPath, String rowId, long takenMs, long mtimeMs) {
+        if (!CaptureTimePriority.plausible(takenMs)) {
+            return false;
+        }
+        long row;
+        try {
+            row = Long.parseLong(rowId == null ? "" : rowId.trim());
+        } catch (NumberFormatException unreadable) {
+            Logger.d("event=download_capture_time_skipped reason=row_id_unreadable row=" + rowId);
+            return false;
+        }
+        if (row <= 0L) {
+            return false;
+        }
+        Context context = HostContext.get(mLoader);
+        if (context == null) {
+            Logger.w("event=download_capture_time_skipped reason=no_host_context row=" + row);
+            return false;
+        }
+        try (Cursor cursor = context.getContentResolver().query(CLOUD_URI,
+                new String[]{"_id", "dateTaken", "mixedDateTime"}, "_id = ?",
+                new String[]{String.valueOf(row)}, null)) {
+            if (cursor == null || !cursor.moveToFirst()) {
+                Logger.d("event=download_capture_time_skipped reason=no_row row=" + row);
+                return false;
+            }
+            long existingTaken = longColumn(cursor, "dateTaken");
+            long existingMixed = longColumn(cursor, "mixedDateTime");
+            long write = CloudRowDates.decideWrite(existingTaken, existingMixed, takenMs);
+            if (write <= 0L) {
+                Logger.d("event=download_capture_time_skipped reason=row_has_date row=" + row
+                        + " taken=" + existingTaken + " mixed=" + existingMixed);
+                return false;
+            }
+            ContentValues values = new ContentValues();
+            values.put("dateTaken", write);
+            values.put("mixedDateTime", write);
+            int updated = context.getContentResolver().update(CLOUD_URI, values, "_id = ?",
+                    new String[]{String.valueOf(row)});
+            if (updated <= 0) {
+                Logger.w("event=download_capture_time_write_failed row=" + row
+                        + " reason=no_row_updated");
+                return false;
+            }
+            Logger.i("event=download_capture_time_written row=" + row + " taken=" + write
+                    + " source=" + (localPath == null ? "?" : localPath)
+                    + " mtime=" + mtimeMs);
+            return true;
+        } catch (Throwable t) {
+            Logger.w("event=download_capture_time_write_failed row=" + row, t);
+            return false;
+        }
+    }
+
+    private static long longColumn(Cursor cursor, String column) {
+        int index = cursor.getColumnIndex(column);
+        if (index < 0 || cursor.isNull(index)) {
+            return 0L;
+        }
+        try {
+            return cursor.getLong(index);
+        } catch (RuntimeException unreadable) {
+            return 0L;
         }
     }
 

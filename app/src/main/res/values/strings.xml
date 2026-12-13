@@ -10,56 +10,147 @@
     <string name="section_maintenance">维护</string>
     <string name="section_appearance">界面</string>
 
-    <string name="tab_upload_download">上传下载</string>
+    <string name="tab_upload_download">传输</string>
     <string name="tab_slim">空间优化</string>
     <string name="tab_settings">设置</string>
     <string name="slim_title">空间优化</string>
 
-    <!-- 设置页：导航主页的四个类目与二级页标题 -->
-    <string name="page_server">服务器</string>
-    <string name="page_sync">同步</string>
-    <string name="page_space">空间优化</string>
-    <string name="page_maintenance">维护与关于</string>
+    <string name="nav_status_failed">测试失败</string>
+    <string name="nav_replace">仅备份到 WebDAV</string>
+    <string name="nav_mirror">同时备份到小米云</string>
+    <string name="page_advanced">高级与调试</string>
+    <string name="page_diagnostics">运行诊断</string>
+    <string name="framework_title">模块框架</string>
+    <string name="group_backup">备份与恢复</string>
+    <string name="group_app">更多</string>
+    <string name="group_diagnostics">诊断</string>
+    <string name="group_limits">上传限制</string>
+    <string name="group_files">文件管理</string>
+    <string name="group_records">上传记录</string>
+    <string name="group_format">照片格式</string>
+    <string name="nav_restore">从 WebDAV 恢复原图到本机</string>
+    <string name="nav_advanced">引擎状态、调试开关与日志</string>
+    <string name="nav_native_slim">已瘦身记录与按相册恢复</string>
+    <string name="nav_engine">下载、扫描与删除记录</string>
+    <string name="nav_queue">查看任务、暂停或重试下载</string>
+    <string name="nav_diagnostics">框架版本、引擎状态与可用功能</string>
+    <string name="discard_title">放弃未保存的更改？</string>
+    <string name="discard_summary">返回后，本次修改将不会生效。</string>
+    <string name="keep_editing">继续编辑</string>
+    <string name="discard_changes">放弃更改</string>
+    <string name="progress_idle">暂无传输任务</string>
+    <string name="progress_idle_hint">新的上传和下载任务会显示在这里</string>
+    <string name="progress_queue_paused">下载已暂停，点按管理队列</string>
+    <string name="progress_queue_idle">查看传输记录与下载控制</string>
+    <string name="progress_queue_active">进行中 %1$d 项 · 等待 %2$d 项</string>
+    <string name="progress_queue_failed">%1$d 项失败 · %2$d 项冲突</string>
+    <string name="slim_intro_title">释放本机空间</string>
 
-    <!-- 导航主页：每行右侧的一行摘要 -->
+    <string name="page_server">云端存储</string>
+    <string name="page_sync">备份与恢复</string>
+    <string name="page_space">空间优化设置</string>
+    <string name="page_maintenance">外观与记录</string>
+
+    <!-- 四个一级分区 -->
+    <string name="group_cloud">云端存储</string>
+    <string name="group_space">空间优化</string>
+    <string name="group_advanced">高级与调试</string>
+    <string name="group_debug">调试开关</string>
+
+    <!-- 首页三个是非题开关（写 SharedPreferences，OS4 同时映射 config.json） -->
+    <string name="label_backup_enabled">自动备份到云端</string>
+    <string name="summary_backup_enabled">新照片自动上传到自己的 WebDAV</string>
+    <string name="label_auto_fill">自动补齐缺失照片</string>
+    <string name="summary_auto_fill">本机缺的原图，按需从 WebDAV 下回来</string>
+    <string name="label_trash_sync">删除同步到云端回收站</string>
+    <string name="summary_trash_sync">相册里删一张，云端对应文件也移进回收站</string>
+    <string name="label_preview_only">换机仅下预览图</string>
+    <string name="summary_preview_only">换机恢复时优先下载云端高清预览图，节省本机存储空间与流量</string>
+    <string name="label_slim_local">允许空间优化</string>
+    <string name="summary_slim_local">开启后才允许将已备份原图替换为高清预览图；使用空间优化建议关闭小米云自动备份</string>
+    <string name="label_slim_upload_preview">云端同步保存高清预览图</string>
+    <string name="summary_slim_upload_preview">优化时同步保存一份 2560px 高清预览图至云端隐藏目录，换机恢复更省流量</string>
+    <string name="native_only_summary">本机是相册 Java 版，这一项由相册自带流程处理</string>
+
+    <!-- 后端识别 -->
+    <string name="backend_legacy">相册：Java 版</string>
+    <string name="backend_native">相册：原生引擎</string>
+    <string name="backend_probing">正在识别相册版本…</string>
+    <string name="msg_mirror_failed">写入引擎配置失败：%1$s</string>
+    <string name="msg_mirror_saved">引擎配置已同步</string>
+
+    <!-- 首页入口 -->
+    <string name="nav_backup_progress">传输进度与记录</string>
+    <string name="nav_backup_progress_summary">查看上传下载进度、暂停或重试</string>
+    <string name="nav_space_manage">一键优化与已释放空间</string>
+    <string name="nav_space_manage_summary">查看本轮瘦身进度与历史记录</string>
+    <string name="nav_restore_summary">从 WebDAV 拉回原图、恢复整册</string>
+
+    <!-- 高级与调试 -->
+    <string name="label_text_rewrite">显示层文案改写</string>
+    <string name="summary_text_rewrite">把云备份的提示改成自建 WebDAV 的说法</string>
+    <string name="label_probe">只读探针</string>
+    <string name="summary_probe">只观察不写入，用来看清原生挂钩点</string>
+    <string name="label_p3_dry_run">原图透明恢复演练</string>
+    <string name="summary_p3_dry_run">只记录命中、不真正换回原文件，确认无误再关掉</string>
+    <string name="label_p3_openat">原图透明恢复</string>
+    <string name="summary_p3_openat">打开原图时按路径透明换回原始文件</string>
+    <string name="label_p3_video">视频探针</string>
+    <string name="summary_p3_video">探测视频播放链路，只读不改</string>
+    <string name="label_verbose_log">详细日志</string>
+    <string name="summary_verbose_log">把每个动作与失败原因写进 logcat，排障时再开</string>
+    <string name="adv_debug_native_only">本机没有原生引擎，这些开关只在 OS4 生效</string>
+    <string name="adv_debug_hint">改动写入引擎配置后立即生效，无需重启相册</string>
+    <string name="mirror_save_failed">未保存到引擎配置：%1$s</string>
+    <string name="diag_selfcheck_title">引擎配置自检</string>
+    <string name="diag_selfcheck_summary">检查 root 通道、config.json 读取与写入。开关点了不生效时先跑这个。</string>
+    <string name="diag_selfcheck_run">开始自检</string>
+
+    <!-- 空间优化：自动生成预览图 -->
+    <string name="slim_staging_idle">优化前会先自动生成预览图</string>
+    <string name="slim_staging_running">正在生成预览图…</string>
+    <string name="slim_staging_done">已生成 %1$d 张预览图</string>
+    <string name="slim_staging_skipped">%1$d 张已存在，跳过</string>
+    <string name="slim_staging_failed">%1$d 张生成失败</string>
+    <string name="slim_staging_reason">原因：%1$s</string>
+
+    <!-- 设置首页摘要 -->
     <string name="nav_server_summary">%1$s · %2$s</string>
-    <string name="nav_sync_summary">%1$s · 并行 %2$d 路 · 自动下载%3$s</string>
-    <string name="nav_space_summary">%1$s · %2$s · 并行 %3$d 路</string>
+    <string name="nav_sync_summary">%1$s · %2$s</string>
+    <string name="nav_space_summary">%1$s · %2$s</string>
     <string name="nav_maintenance_summary">%1$s · %2$s</string>
-    <string name="nav_value_unset">未填写</string>
-    <string name="nav_status_connected">已连接</string>
+    <string name="nav_value_unset">添加服务器，开始备份照片</string>
+    <string name="nav_status_connected">测试通过</string>
     <string name="nav_status_configured">已配置</string>
     <string name="nav_status_testing">测试中</string>
     <string name="nav_wifi_only">仅 Wi-Fi</string>
     <string name="nav_any_network">任意网络</string>
-    <string name="nav_state_on">开</string>
-    <string name="nav_state_off">关</string>
     <string name="nav_keep_metadata">保留元数据</string>
     <string name="nav_drop_metadata">不留元数据</string>
     <string name="nav_keep_heic">保持 HEIC</string>
     <string name="nav_to_jpeg">转 JPEG</string>
     <string name="nav_flag_shared">共用标记</string>
-    <string name="nav_flag_per_target">分开记标记</string>
+    <string name="nav_flag_per_target">按目标记录</string>
 
     <string name="slim_status_idle">空闲</string>
     <string name="slim_status_running">正在优化</string>
     <string name="slim_status_stopping">正在停止…</string>
     <string name="slim_status_done">本批已完成</string>
-    <string name="slim_waiting">等待相册进程上报…</string>
+    <string name="slim_waiting">正在等待相册返回进度…</string>
     <string name="slim_state_line">已完成 %1$d / %2$d 项 · 失败 %3$d 项</string>
     <string name="slim_failed_line">失败 %1$d 项，已跳过</string>
     <string name="slim_rate">约 %1$.1f 项/秒</string>
     <string name="slim_eta">剩余约 %1$s</string>
     <string name="slim_saved">已节省 %1$s</string>
     <string name="slim_current">正在处理 %1$s</string>
-    <string name="slim_idle_summary">相册会逐张处理可优化的照片：云端已备份的原图换成缩略图，本地只留小图。原图在相册里仍能查看。</string>
+    <string name="slim_idle_summary">仅处理已备份的照片。本机保留缩略图，需要时可从云端下载原图。</string>
     <string name="slim_concurrency">并行 %1$d 路</string>
     <string name="slim_action_start">开始优化</string>
     <string name="slim_action_stop">停止</string>
     <string name="slim_action_stopping">正在停止…</string>
     <string name="action_back">返回</string>
-    <string name="slim_action_native">用相册自带优化</string>
-    <string name="slim_native_unavailable">相册不可用</string>
+    <string name="slim_action_native">打开相册自带的空间优化</string>
+    <string name="slim_native_unavailable">无法打开相册，请检查小米相册是否已启用</string>
     <string name="slim_items_title">处理明细</string>
     <string name="slim_items_more">另有 %1$d 项未列出</string>
     <string name="slim_items_empty">还没有处理明细</string>
@@ -72,6 +163,20 @@
     <string name="slim_reason_skipped">无需优化</string>
     <string name="slim_reason_resolve_failed">找不到这张照片</string>
     <string name="slim_stale">进度数据已过期，连接可能已断开</string>
+
+    <string name="server_section_status">连接概况</string>
+    <string name="server_section_account">服务器与账号</string>
+    <string name="server_section_layout">目录与布局</string>
+    <string name="server_unset_host">未填写服务器地址</string>
+    <string name="server_root_summary">远端目录 %1$s</string>
+    <string name="server_badge_unset">未配置</string>
+    <string name="server_badge_configured">已配置</string>
+    <string name="server_badge_testing">测试中</string>
+    <string name="server_badge_connected">已连接</string>
+    <string name="server_badge_failed">连接异常</string>
+    <string name="server_quota_used">云端已用 %1$s / 总容量 %2$s</string>
+    <string name="server_quota_available">云端剩余可用 %1$s</string>
+    <string name="server_quota_unknown">云端配额：未知（服务器未返回容量）</string>
 
     <string name="hint_base_url">服务器地址</string>
     <string name="hint_username">用户名</string>
@@ -92,39 +197,43 @@
     <string name="label_ui_mask">伪装备份服务商入口</string>
     <string name="summary_ui_mask">相册设置页显示入口</string>
     <string name="label_remote_layout">远端目录结构</string>
-    <string name="layout_album">按相册：DCIM/Camera/照片.jpg</string>
-    <string name="layout_date">按时间：2026/09/照片.jpg</string>
-    <string name="layout_flat">全平铺：照片.jpg</string>
+    <string name="layout_album_example">示例：DCIM/Camera/照片.jpg</string>
+    <string name="layout_date_example">示例：2026/09/照片.jpg</string>
+    <string name="layout_flat_example">所有照片都保存在同一目录下</string>
+    <string name="summary_flag_per_target">每个备份目标单独记录，不修改相册的标记</string>
+    <string name="layout_album">按相册</string>
+    <string name="layout_date">按年月</string>
+    <string name="layout_flat">同一目录</string>
 
-    <string name="label_verify_async">100% 后不等复核</string>
-    <string name="summary_verify_async">发完即走，复核在后台</string>
-    <string name="label_upload_concurrency">并行上传路数</string>
-    <string name="summary_upload_concurrency">默认 3 路，越多越吃带宽</string>
+    <string name="label_verify_async">后台校验</string>
+    <string name="summary_verify_async">上传完成后在后台校验文件</string>
+    <string name="label_upload_concurrency">同时上传数量</string>
+    <string name="summary_upload_concurrency">同时上传的文件越多，占用的带宽越大</string>
     <string name="concurrency_value">%1$d 路</string>
 
     <string name="label_auto_download">自动下载原图</string>
-    <string name="summary_auto_download">自动下回只有云端的原图</string>
-    <string name="label_download_concurrency">自动下载并行路数</string>
-    <string name="summary_download_concurrency">默认 1 路，越高越吃带宽</string>
+    <string name="summary_auto_download">下载仅保存在云端的原图</string>
+    <string name="label_download_concurrency">同时下载数量</string>
+    <string name="summary_download_concurrency">同时下载的文件越多，占用的带宽越大</string>
     <string name="label_webdav_takeover">接管相册已有照片</string>
-    <string name="summary_webdav_takeover">只登记，不下载字节</string>
+    <string name="summary_webdav_takeover">仅登记已有的云端照片，不下载原图</string>
 
     <string name="label_skip_existing_remote">远端有同名文件就跳过</string>
     <string name="summary_skip_existing_remote">省流量，但不比对内容</string>
     <string name="label_preserve_metadata">保留元数据</string>
     <string name="summary_preserve_metadata">保留拍摄时间、位置等元数据</string>
-    <string name="label_preserve_heic_format">HEIC 优化/下载保持原格式</string>
+    <string name="label_preserve_heic_format">保留 HEIC 格式</string>
     <string name="summary_preserve_heic_format">关闭则转成 JPEG</string>
-    <string name="label_local_flag_mode">已上传标记记录方式</string>
-    <string name="summary_local_flag_mode">共用最省事，换账号要重传</string>
-    <string name="flag_mode_shared">与相册共用（改相册标记）</string>
-    <string name="flag_mode_per_target">按目标分开记（不动相册标记）</string>
+    <string name="label_local_flag_mode">上传标记</string>
+    <string name="summary_local_flag_mode">使用相册的上传标记，更换账号后需重新上传</string>
+    <string name="flag_mode_shared">与相册共用</string>
+    <string name="flag_mode_per_target">按目标区分</string>
 
     <string name="action_reset_uploaded">重置已上传标记</string>
     <string name="summary_reset_uploaded">把「已上传」全部退回并重传</string>
     <string name="warn_reset_needs_replace">只在「替换：只传 WebDAV」模式下可用</string>
     <string name="action_rescan_takeover">重新扫描未接管的照片</string>
-    <string name="summary_rescan_takeover">只登记已有的云端记录，不下载字节</string>
+    <string name="summary_rescan_takeover">仅登记已有的云端照片，不下载原图</string>
     <string name="msg_takeover_running">正在通知相册…</string>
     <string name="msg_takeover_sent">已通知相册，处理进度见日志</string>
     <string name="msg_takeover_failed">发送失败：%1$s</string>
@@ -137,7 +246,7 @@
     <string name="msg_reset_sent">已通知相册，请稍候查看进度页</string>
     <string name="msg_reset_failed">重置失败：%1$s</string>
 
-    <string name="summary_theme_mode">只影响本页配色</string>
+    <string name="summary_theme_mode">更改模块界面的配色</string>
 
     <string name="label_theme_mode">主题模式</string>
     <string name="theme_mode_system">跟随系统</string>
@@ -145,10 +254,11 @@
     <string name="theme_mode_dark">深色</string>
 
     <string name="action_test">测试连接</string>
+    <string name="action_test_running">正在测试连接…</string>
     <string name="action_show">显示</string>
     <string name="action_hide">隐藏</string>
 
-    <string name="msg_service_unavailable">框架未连接，修改不会保存</string>
+    <string name="msg_service_unavailable">模块未连接，设置无法保存。请在 LSPosed 中启用模块。</string>
     <string name="msg_write_failed">写入失败，请重试</string>
     <string name="msg_testing">测试中…</string>
     <string name="msg_test_ok">连接成功，目标目录可写入</string>
@@ -174,16 +284,213 @@
     <string name="progress_task_queued">排队中</string>
     <string name="progress_percent">%1$d%%</string>
     <string name="progress_task_done">已完成</string>
-    <string name="progress_no_data">相册未在备份，或模块未启用</string>
+    <string name="progress_no_data">开始备份或下载后，可在这里查看进度</string>
     <string name="progress_stale">进度数据已过期，连接可能已断开</string>
-    <string name="progress_unhealthy">WebDAV 暂不可用，正在退避重试；这些照片不会上传到小米云</string>
-    <string name="progress_permission_denied">未授予相册读取权限，缩略图不可用（进度仍会更新）</string>
-    <string name="action_grant_permission">授予权限</string>
+    <string name="progress_unhealthy">WebDAV 暂时不可用，将自动重试。照片不会上传到小米云。</string>
+    <!-- 进度页顶部的远端容量（RFC 4331）：服务器不实现配额、或这次没问到时给「未知」，不编造数字 -->
+    <string name="progress_remote_quota">远端可用 %1$s / 总量 %2$s</string>
+    <string name="progress_remote_quota_available">远端可用 %1$s</string>
+    <string name="progress_remote_quota_used">远端已用 %1$s</string>
+    <string name="progress_remote_quota_unknown">远端容量：未知</string>
+    <string name="progress_permission_denied">需要允许访问照片和视频</string>
+    <string name="action_grant_permission">显示任务缩略图</string>
     <string name="label_max_upload_bytes">单文件上限</string>
-    <string name="summary_max_upload_bytes">超过就跳过，默认不限</string>
+    <string name="summary_max_upload_bytes">超过上限的文件将跳过上传</string>
     <string name="size_cap_unlimited">不限</string>
     <string name="size_cap_200mb">200 MB</string>
     <string name="size_cap_500mb">500 MB</string>
     <string name="size_cap_1gb">1 GB</string>
     <string name="size_cap_2gb">2 GB</string>
+<!-- 原生引擎（mgs-native）状态卡：数据来自本机 STATUS-API v1，字段缺失即"未启用" -->
+    <string name="native_engine_title">引擎运行状态</string>
+    <string name="native_engine_retry">重试</string>
+    <string name="native_engine_detecting">正在检测原生引擎…</string>
+    <string name="native_engine_absent">未检测到原生引擎（127.0.0.1:39217–39226）。引擎未启动时本模块仍走相册自带的通道，设置与同步不受影响。</string>
+    <string name="native_engine_last_error">最近错误：%1$s</string>
+    <string name="native_engine_label_status">运行状态</string>
+    <string name="native_engine_label_scan">扫描</string>
+    <string name="native_engine_label_queue">队列</string>
+    <string name="native_engine_label_webdav">WebDAV</string>
+    <string name="native_engine_label_patch">云端</string>
+    <string name="native_engine_label_last_error">最近错误</string>
+    <string name="native_engine_endpoint">127.0.0.1:%1$d</string>
+    <string name="native_engine_pid">pid %1$d</string>
+    <string name="native_engine_mode_read_only">只读</string>
+    <string name="native_engine_mode_upload">上传中</string>
+    <string name="native_engine_mode_restore_test">恢复测试</string>
+    <string name="native_engine_mode_restore_dcim">恢复相册</string>
+    <string name="native_engine_value_unknown">未知</string>
+    <string name="native_engine_value_absent">未启用</string>
+    <string name="native_engine_scan_idle">空闲</string>
+    <string name="native_engine_scan_running">扫描中</string>
+    <string name="native_engine_scan_done">已完成</string>
+    <string name="native_engine_scan_cancelled">已取消</string>
+    <string name="native_engine_scan_summary">%1$s · 文件 %2$s · 待处理 %3$s · 重复 %4$s · 错误 %5$s</string>
+    <string name="native_engine_queue_summary">待 %1$s · 上传中 %2$s · 完成 %3$s · 失败 %4$s</string>
+    <string name="native_engine_bytes_summary">%1$s / %2$s</string>
+    <string name="native_engine_webdav_reachable">可达</string>
+    <string name="native_engine_webdav_unreachable">不可达</string>
+    <string name="native_engine_quota_summary">已用 %1$s · 可用 %2$s</string>
+    <string name="native_engine_patch_summary">已同步 %1$s · 云空间 %2$s / %3$s</string>
+    <!-- STATUS-API v1.1：安全锁 / 配置 / 本地索引 -->
+    <string name="native_engine_label_safe_lock">安全锁</string>
+    <string name="native_engine_label_config">配置</string>
+    <string name="native_engine_label_journal">本地索引</string>
+    <string name="native_engine_safe_lock_enabled">已启用</string>
+    <string name="native_engine_safe_lock_disabled">未启用</string>
+    <string name="native_engine_config_loaded">已加载</string>
+    <string name="native_engine_config_absent">未加载</string>
+    <string name="native_engine_config_failed">读取失败</string>
+    <string name="native_engine_journal_summary">%1$s 条 · %2$s</string>
+    <string name="native_engine_journal_empty">暂无</string>
+    <string name="native_engine_label_restore">恢复</string>
+    <string name="native_engine_restore_dry_run">演练中</string>
+    <!-- P0 原图恢复（M6 v2）：设置写进引擎的 config.json，执行在 native 侧 -->
+    <string name="restore_card_title">原图恢复</string>
+    <string name="restore_card_hint">需要 root 权限。保存后，引擎会按以下设置从 WebDAV 恢复原图。</string>
+    <string name="restore_loading">正在读取引擎配置…</string>
+    <string name="restore_unavailable_no_root">读不到引擎配置：没有 root 权限（su 不可用）。恢复设置要写 config.json，所以需要 root。</string>
+    <string name="restore_unavailable_invalid">现有 config.json 不是合法 JSON，已拒绝覆盖，以免清掉引擎的其它配置。</string>
+    <string name="restore_unavailable_generic">读不到引擎配置：%1$s</string>
+    <string name="restore_enable_title">启用恢复</string>
+    <string name="restore_enable_summary">关闭后，引擎将停止执行恢复任务</string>
+    <string name="restore_mode_title">恢复模式</string>
+    <string name="restore_mode_summary">选择原图的保存位置或仅演练</string>
+    <string name="restore_mode_test">仅演练</string>
+    <string name="restore_mode_mirror">镜像目录</string>
+    <string name="restore_mode_album">相册原路径</string>
+    <string name="restore_allow_album_title">允许写回相册原路径</string>
+    <string name="restore_allow_album_summary">允许写回 DCIM、Pictures 和 Movies。遇到大小不同的同名文件时只记录冲突，不覆盖。</string>
+    <string name="restore_dry_run_title">仅演练</string>
+    <string name="restore_dry_run_summary">仅记录恢复计划，不创建目录或写入照片</string>
+    <string name="restore_auto_download_title">自动下载原图（WebDAV）</string>
+    <string name="restore_auto_download_summary">关闭小米云同步后，跟随相册下载事件从 WebDAV 补齐原图</string>
+    <string name="restore_save">保存</string>
+    <string name="restore_saving">保存中…</string>
+    <string name="restore_saved">恢复设置已保存</string>
+    <string name="restore_save_failed">保存失败：%1$s</string>
+    <string name="restore_dirty_hint">有未保存的改动</string>
+    <string name="restore_engine_mode">保存后的引擎模式：%1$s</string>
+    <string name="restore_warn_album_blocked">请允许写回相册原路径，否则将跳过本轮恢复。</string>
+    <string name="restore_warn_dry_run">演练期间不会写入照片。</string>
+    <string name="restore_label_restored">本轮恢复</string>
+    <string name="restore_label_scanned">相册索引</string>
+    <string name="restore_summary_counts">完成 %1$s · 跳过 %2$s · 冲突 %3$s · 失败 %4$s</string>
+    <string name="restore_scanned_count">已触发 %1$d 条</string>
+    <!-- P1d：零 Hook 深链到相册自己的云同步设置 -->
+    <string name="cloud_sync_title">小米云同步</string>
+    <string name="cloud_sync_body">如需关闭自动备份，请前往小米相册的云同步设置。</string>
+    <string name="cloud_sync_open">打开相册云同步设置</string>
+    <string name="cloud_sync_opened_cloud">已打开相册的云同步设置</string>
+    <string name="cloud_sync_opened_gallery">已打开相册设置：请点“云服务 / 相册同步”关闭自动备份</string>
+    <string name="cloud_sync_not_installed">没找到小米相册（com.miui.gallery），请先安装或启用相册</string>
+    <string name="cloud_sync_failed">打不开相册的云同步设置。手动路径：相册 → 设置 → 云服务 → 关闭自动同步</string>
+
+    <!-- P2：原生下载队列的控制卡（/status v2 + POST /control） -->
+    <string name="native_dl_title">传输队列</string>
+    <string name="native_dl_absent">暂无队列数据，请在「引擎设置」中检查是否已启用原生下载队列。</string>
+    <string name="native_dl_offline">未连接到原生引擎：本机 127.0.0.1 上没找到可用的状态接口（引擎没起或端口被占用）</string>
+    <string name="native_dl_old_engine">当前引擎版本不支持队列控制</string>
+    <string name="native_dl_off">下载队列未启用。请在「引擎设置」中开启后重启相册进程。</string>
+    <string name="native_dl_dry_run">演练模式：只判定落点，不写文件</string>
+    <string name="native_dl_empty">暂无下载项</string>
+    <string name="native_dl_more">还有 %1$d 项未显示</string>
+    <string name="native_dl_control_failed">操作失败：%1$s</string>
+    <string name="native_dl_lane_upload">上传</string>
+    <string name="native_dl_lane_download">下载</string>
+    <string name="native_dl_counts">%1$s 进行中 · %2$s 等待 · %3$s 完成 · %4$s 失败</string>
+    <string name="native_dl_speed">速度 %1$s</string>
+    <string name="native_dl_item_meta">%1$s / %2$s</string>
+    <string name="native_dl_reason">原因：%1$s</string>
+    <string name="native_dl_btn_pause">暂停</string>
+    <string name="native_dl_btn_resume">恢复</string>
+    <string name="native_dl_btn_retry">重试失败项</string>
+    <string name="native_dl_btn_now">立即下载</string>
+    <string name="native_dl_state_pending">等待</string>
+    <string name="native_dl_state_active">传输中</string>
+    <string name="native_dl_state_planned">已计划</string>
+    <string name="native_dl_state_done">完成</string>
+    <string name="native_dl_state_skip">跳过</string>
+    <string name="native_dl_state_conflict">冲突</string>
+    <string name="native_dl_state_failed">失败</string>
+    <string name="native_dl_state_quarantined">已隔离</string>
+    <string name="native_dl_state_retry">待重试</string>
+    <string name="native_dl_state_unknown">未知</string>
+
+    <!-- P2.8 原生空间优化 -->
+    <string name="native_slim_title">优化记录与恢复</string>
+    <string name="native_slim_absent">引擎未上报空间优化状态：升级原生引擎后可见</string>
+    <string name="native_slim_offline">未连接到原生引擎：本机 127.0.0.1 上没找到可用的状态接口（引擎没起或端口被占用）</string>
+    <string name="native_slim_old_engine">当前引擎版本不支持空间优化控制</string>
+    <string name="native_slim_off">请在「引擎设置」中开启原生空间优化后重启相册进程。</string>
+    <string name="native_slim_dry_run">演练模式：只做远端校验与候选判定，不替换任何文件</string>
+    <string name="native_slim_state">状态：%1$s</string>
+    <string name="native_slim_stats">已释放 %1$s · 已瘦身 %2$s 张 · 已恢复 %3$s 张 · 跳过 %4$s · 失败 %5$s</string>
+    <string name="native_slim_run_counts">上次运行：扫描 %1$s 个文件 · 候选 %2$s 张 · 原图共 %3$s</string>
+    <string name="native_slim_error">引擎报告：%1$s</string>
+    <string name="native_slim_empty">暂无瘦身记录</string>
+    <string name="native_slim_more">还有 %1$d 项未显示</string>
+    <string name="native_slim_item_meta">原图 %1$s → 预览 %2$s（省下 %3$s）</string>
+    <string name="native_slim_btn_now">立即瘦身</string>
+    <string name="native_slim_btn_restore">恢复原图</string>
+    <string name="native_slim_restore_label">要恢复的相册目录或照片路径</string>
+    <string name="native_slim_restore_hint">填相册目录恢复整册，填单个文件路径恢复这一张；只接受绝对路径</string>
+    <string name="native_slim_state_disabled">未启用</string>
+    <string name="native_slim_state_idle">空闲</string>
+    <string name="native_slim_state_running">运行中</string>
+    <string name="native_slim_state_done">已完成</string>
+    <string name="native_slim_state_cancelled">已取消</string>
+    <string name="native_slim_state_failed">失败</string>
+    <string name="native_slim_state_unknown">未知</string>
+    <string name="native_slim_item_planned">已计划</string>
+    <string name="native_slim_item_slimmed">已瘦身</string>
+    <string name="native_slim_item_skipped">跳过</string>
+    <string name="native_slim_item_failed">失败</string>
+    <string name="native_slim_item_restored">已恢复</string>
+    <string name="native_slim_item_preview_restored">已恢复预览</string>
+
+    <!-- P2：引擎开关（config.json 的 events / trash / download / scan 四节） -->
+    <string name="engine_cfg_title">引擎设置</string>
+    <string name="engine_cfg_loading">正在读取引擎配置…</string>
+    <string name="engine_cfg_unavailable">无法读取配置（%1$s）。请检查 root 权限，并确认没有其他应用正在修改配置。</string>
+    <string name="engine_cfg_auto_download">跟随相册下载</string>
+    <string name="engine_cfg_auto_download_summary">相册下载云端照片时，检查是否有缺失的原图</string>
+    <string name="engine_cfg_download">启用原生下载队列</string>
+    <string name="engine_cfg_download_summary">根据 WebDAV 文件清单补齐缺失的原图</string>
+    <string name="engine_cfg_dry_run">下载演练模式</string>
+    <string name="engine_cfg_dry_run_summary">只检查保存位置和文件冲突，不写入文件</string>
+    <string name="engine_cfg_trash">记录删除操作</string>
+    <string name="engine_cfg_trash_summary">仅记录相册中的删除操作，不移动或删除云端文件</string>
+    <string name="engine_cfg_scan">启用本地扫描</string>
+    <string name="engine_cfg_scan_summary">将指定目录中的新照片加入上传队列</string>
+    <string name="engine_cfg_slim">启用原生空间优化</string>
+    <string name="engine_cfg_slim_summary">将已上传并校验的原图替换为高清预览图，保留 EXIF 信息</string>
+    <string name="engine_cfg_slim_dry_run">空间优化演练模式</string>
+    <string name="engine_cfg_slim_dry_run_summary">只校验云端文件并列出可优化的照片，不替换原图</string>
+    <string name="engine_cfg_scan_dirs">扫描目录</string>
+    <string name="engine_cfg_scan_dirs_hint">每行填写一个绝对路径，留空使用默认目录。包含“..”的路径将被忽略。</string>
+    <string name="engine_cfg_save">保存</string>
+    <string name="engine_cfg_idle">保存后重启相册进程生效</string>
+    <string name="engine_cfg_saving">正在写入…</string>
+    <string name="engine_cfg_saved">已保存，重启相册进程后生效</string>
+    <string name="engine_cfg_save_failed">保存失败：%1$s</string>
+
+    <!-- P2：能力矩阵 -->
+    <string name="capability_title">功能可用性</string>
+    <string name="capability_absent">引擎未运行，所有能力暂不可用</string>
+    <string name="capability_status_api">状态接口</string>
+    <string name="capability_control">控制接口</string>
+    <string name="capability_upload">上传队列</string>
+    <string name="capability_download">下载队列</string>
+    <string name="capability_p1a">事件触发</string>
+    <string name="capability_p1c">删除观察</string>
+    <string name="capability_restore">原图回填</string>
+    <string name="capability_patch">相册记账</string>
+    <string name="capability_webdav">WebDAV</string>
+    <string name="capability_state_on">可用</string>
+    <string name="capability_state_dry_run">演练</string>
+    <string name="capability_state_off">关闭</string>
+    <string name="capability_state_ready">就绪</string>
+    <string name="capability_state_unavailable">不可用</string>
+    <string name="capability_state_failed">失败</string>
 </resources>

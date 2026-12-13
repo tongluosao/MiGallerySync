@@ -37,6 +37,13 @@ class SettingsActivity : ComponentActivity() {
     private val slim = SlimModel()
 
     /**
+     * P2.8：点"开始优化"之前先把原图压成引擎认的预置文件。
+     *
+     * <p>放在 Activity 而不是页内：切到别的页签再回来，这一步的状态还要在（它可能仍在跑）。
+     */
+    private val staging = SlimStagingModel()
+
+    /**
      * 媒体读取权限。用 launcher 而不是 ActivityCompat.requestPermissions：
      * 项目没引 androidx.core，这个回调形态也不需要额外的兼容层。
      */
@@ -56,8 +63,12 @@ class SettingsActivity : ComponentActivity() {
                 settings = model,
                 progress = progress,
                 slim = slimState,
+                staging = staging.state,
                 onRequestMediaPermission = ::requestMediaPermission,
-                onSlimStart = { concurrency -> slim.requestStart(this, concurrency) },
+                onSlimStart = { concurrency ->
+                    // 压图是阻塞重活：跑完再发开始命令，否则引擎拿不到预置文件只能空跑
+                    staging.start(this) { slim.requestStart(this, concurrency) }
+                },
                 onSlimStop = { slim.requestStop(this) }
             )
         }
@@ -85,6 +96,7 @@ class SettingsActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        staging.close()
         model.dispose()
     }
 

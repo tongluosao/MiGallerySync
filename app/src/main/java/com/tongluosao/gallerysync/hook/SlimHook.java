@@ -11,6 +11,7 @@ import com.tongluosao.gallerysync.core.InplacePreviewWriter;
 import com.tongluosao.gallerysync.core.InplaceSlimPolicy;
 import com.tongluosao.gallerysync.core.Logger;
 import com.tongluosao.gallerysync.core.OriginalStore;
+import com.tongluosao.gallerysync.core.PreviewCloud;
 import com.tongluosao.gallerysync.core.UploadQueue;
 import com.tongluosao.gallerysync.core.WebDavClient;
 
@@ -247,6 +248,13 @@ final class SlimHook {
             return 0L;
         }
 
+        // 到这里已经确认"这张是模块登记过的原图"。模块空间优化关掉时只做安全兜底：
+        // 返回 0 表示"这张不优化"，**不能**返回 PASSTHROUGH —— 那会把原图交还给宿主的清理流程，
+        // 宿主可没有我们的远端校验，删掉就再也恢复不出来了。
+        if (!config.isSlimEnabled()) {
+            Logger.i("event=slim_skipped reason=module_slim_disabled path=" + item.path);
+            return 0L;
+        }
         if (item.serverType != 1 && item.serverType != 2) {
             Logger.i("event=slim_skipped reason=unsupported_media_type type=" + item.serverType
                     + " path=" + item.path);
@@ -554,6 +562,10 @@ final class SlimHook {
                 result = Math.max(0L, record.originalLength - request.previewLength);
                 Logger.i("event=slim_inplace_done row=" + item.rowId + " saved=" + result
                         + " path=" + item.path);
+                // 瘦身已经成功：把这张带完整 EXIF/ICC 的预览图 best-effort 镜像到云端，
+                // 让换机后的 OS4（或另一台设备）只下这张小图就能打开。开关/网络/失败都只记日志。
+                mirrorPreviewToCloud(config, record.remotePath, request.original,
+                        request.previewLength);
             } else {
                 Logger.w("event=slim_inplace_failed row=" + item.rowId + " reason="
                         + outcome.reason + " path=" + item.path);
@@ -566,6 +578,31 @@ final class SlimHook {
             callbacks.close();
         }
         return result;
+    }
+
+    /**
+     * 原地瘦身成功之后，把这张高清预览图镜像到云端 {@code <root>/.mgs-previews/<rel>}。
+     *
+     * <p>方向与 OS4 Native 引擎（{@code cpp/preview_guard.h::kPreviewDirName}）完全一致：
+     * 平板上优化的图，换机后的 OS4 只下这张小图就能打开；反过来 OS4 优化的图，这台设备也能直下。
+     * 提交给后台线程后立即返回 —— 本地瘦身已经落盘，云端镜像是附赠动作，任何失败都只记日志，
+     * 绝不阻塞、也绝不改变 {@link #runInplace} 的返回值。
+     */
+    private static void mirrorPreviewToCloud(Config config, String remotePath, File preview,
+            long previewLength) {
+        if (config == null || remotePath == null || preview == null) {
+            return;
+        }
+        try {
+            PreviewCloud.uploadAsync(config, remotePath, preview, previewLength);
+        } catch (Throwable t) {
+            try {
+                Logger.w("event=slim_preview_cloud_enqueue_failed path=" + preview.getAbsolutePath(),
+                        t);
+            } catch (Throwable ignored) {
+                // 连日志都不可用时也不能让异常逃出瘦身主流程
+            }
+        }
     }
 
     /**

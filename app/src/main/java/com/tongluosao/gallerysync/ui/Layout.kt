@@ -1,15 +1,30 @@
 package com.tongluosao.gallerysync.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import top.yukonga.miuix.kmp.basic.BasicComponentDefaults
+import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.SmallTitleDefaults
+import top.yukonga.miuix.kmp.symbol.VariableSymbol
+import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
- * 两个页面共用的排版基线。
+ * 各页面共用的排版基线。
  *
  * <p>两条竖线不从零算，而是直接取 Miuix 自己的内边距：
  * - 标题行（[SmallTitle]）左缩进 28dp，卡片里每一行（[BasicComponent]）自带 16dp 内边距，
@@ -27,7 +42,7 @@ internal val ScreenMargin: Dp
         BasicComponentDefaults.InsideMargin.calculateStartPadding(LocalLayoutDirection.current)
 
 /*
- * 下面三个是「块与块之间」的缝隙。Miuix 0.9.4 没有公开间距 token（只有各自组件内部的
+ * 下面三个是「块与块之间」的缝隙。Miuix 没有公开间距 token（只有各自组件内部的
  * InsideMargin），所以只能按 8dp 网格给数值；改它们只会影响缝隙，不会破坏上面那条对齐线。
  */
 
@@ -42,3 +57,21 @@ internal val SectionGap = 8.dp
 
 /** 列表底部留白，避免最后一项贴着导航栏 */
 internal val BottomSpace = 24.dp
+
+@Composable
+internal fun SettingsGroup(title: Int, content: @Composable () -> Unit) {
+    Column {
+        SmallTitle(text = stringResource(title))
+        Card(modifier = Modifier.padding(horizontal = ScreenMargin)) { content() }
+    }
+}
+
+@Composable
+internal fun FeatureIcon(symbol: VariableSymbol) {
+    val color = MiuixTheme.colorScheme.primary
+    Box(Modifier.size(48.dp).background(color.copy(alpha = 0.13f), CircleShape),
+        contentAlignment = Alignment.Center) {
+        Icon(painter = rememberSymbolPainter(symbol), contentDescription = null,
+            tint = color, modifier = Modifier.size(28.dp))
+    }
+}
