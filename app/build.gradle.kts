@@ -6,10 +6,24 @@ plugins {
     alias(libs.plugins.compose.compiler)
 }
 
+// M2 抓包探针（TLS/DNS hook）只在调查时编译：./gradlew :app:assembleDebug -PmgsHookProbes=ON
+val mgsHookProbes = (project.findProperty("mgsHookProbes") as String?) ?: "OFF"
+
 android {
     namespace = "com.tongluosao.gallerysync"
     // libxposed api/service 102.0.0 的 AAR 元数据要求 compileSdk >= 37
     compileSdk = 37
+
+    // 原生层：libxposed API 102 的 native_init.list 由框架在进程创建时直接 dlopen，
+    // 不经过 ART，因此 HyperOS 4 的无 Java 相册进程也能装上 Hook。
+    ndkVersion = "30.0.14904198"
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "4.1.2"
+        }
+    }
 
     defaultConfig {
         applicationId = "com.tongluosao.gallerysync"
@@ -20,6 +34,25 @@ android {
         // 注意它不是"热重载失败"的原因（那是 onPackageReady 里的 detach()），号涨了也照样会被跳过
         versionCode = 170
         versionName = "1.2.113"
+
+        ndk {
+            // 只发 arm64：HyperOS 相册当前只有 arm64-v8a，且原生 Hook 与架构绑定
+            abiFilters += listOf("arm64-v8a")
+        }
+
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf("-std=c++20", "-fvisibility=hidden")
+                arguments += "-DMGS_ENABLE_HOOK_PROBES=$mgsHookProbes"
+            }
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // 不压缩直接映射：框架从 APK 直接 dlopen，解压会改变路径与加载方式
+            useLegacyPackaging = false
+        }
     }
 
     // 发布签名：CI 通过环境变量提供 keystore；本地没有这些变量时 release 不签名，
