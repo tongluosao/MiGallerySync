@@ -15,6 +15,14 @@
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
+    <!-- P1d 的云同步深链要跳到相册的 exported 界面。Android 11 起包可见性默认关闭：
+         不声明 <queries> 的话 getPackageInfo("com.miui.gallery") 会抛 NameNotFound，
+         按钮就会永远提示"没装相册"，隐式 action 也解析不到。
+         只声明这一个包，不用 QUERY_ALL_PACKAGES -->
+    <queries>
+        <package android:name="com.miui.gallery" />
+    </queries>
+
     <!-- 明文流量策略：App 内部没有任何平台 HTTP 栈流量 —— 本机引擎探测
          （NativeStatusClient / NativeControl）走 LoopbackHttp 的裸 socket，
          WebDAV 走 WebDavClient 的原生 socket。这份 network-security-config
