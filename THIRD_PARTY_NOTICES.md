@@ -4,9 +4,11 @@
 它们各自的版权归其作者所有，并按其各自许可证的条款分发。此处列出的是**随 APK 一起分发**
 或**参与构建**的组件。
 
-## 随 APK 分发的组件（Apache License 2.0）
+## 随 APK 分发的组件
 
-以下组件被编译进 APK，分发时须保留其版权声明与许可证副本：
+以下组件随 APK 一起分发，分发时须保留其版权声明与许可证副本。
+
+### Java / Kotlin 运行时依赖（Apache License 2.0）
 
 | 组件 | 版本 | 许可证 | 项目地址 |
 | --- | --- | --- | --- |
@@ -18,6 +20,20 @@
 | Miuix（miuix-ui / miuix-preference / miuix-icons） | 0.9.4 | Apache-2.0 | https://github.com/miuix-kotlin-multiplatform/miuix |
 
 Apache License 2.0 全文：https://www.apache.org/licenses/LICENSE-2.0
+
+### 原生引擎静态编入组件
+
+以下组件以源码形式随原生引擎（`libmgsnative.so`）静态编入 APK：
+
+| 组件 | 版本 | 许可证 | 项目地址 | 用途 |
+| --- | --- | --- | --- | --- |
+| xz-embedded（XZ Embedded） | 源码快照（上游未标注版本号） | 0BSD | https://tukaani.org/xz/embedded.html | 解压相册原生引擎侧的 XZ 数据流；源码位于 `app/src/main/cpp/third_party/xz-embedded` |
+
+版权：Copyright (C) Lasse Collin、Igor Pavlov。
+
+0BSD 许可证全文：https://opensource.org/license/0bsd
+
+除 xz-embedded 外，原生引擎未引入 BoringSSL、mbedTLS 等其它第三方 TLS/加密库。
 
 ## 仅参与构建、不随 APK 分发的组件
 
