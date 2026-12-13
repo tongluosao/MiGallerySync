@@ -31,16 +31,40 @@ jobs:
           java-version: '21'
           cache: gradle
 
-      # ubuntu runner 已预装 Android SDK（licenses 已接受），这里只补齐 compileSdk 需要的包；
-      # 补不上也不要紧，AGP 会自己下载。
+      # ubuntu runner 已预装 Android SDK（licenses 已接受），这里补齐本项目显式钉住的全部组件：
+      # platforms/build-tools 对应 compileSdk=37；NDK 与 CMake 对应 app/build.gradle.kts 里的
+      # ndkVersion="30.0.14904198" 与 externalNativeBuild.cmake.version="4.1.2"。
+      # NDK/CMake 缺一个，:app:assembleDebug 的 native 构建就直接失败，不能只装 platform。
+      # 注意 sdkmanager 不在 PATH 上，必须用 cmdline-tools/latest/bin 下的绝对路径。
       - name: Install SDK packages
         run: |
           set -euo pipefail
           echo "ANDROID_HOME=$ANDROID_HOME"
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager --install "platforms;android-37.0" "build-tools;37.0.0" "platform-tools" \
-            || echo "::warning::sdkmanager 安装失败，交给 Gradle 自动下载"
-          sdkmanager --list_installed 2>/dev/null | grep -E 'platforms;android-3[67]|build-tools;37' || true
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager 2>/dev/null | head -n 1 || true)"
+          fi
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$ANDROID_HOME" -maxdepth 5 -type f -name sdkmanager 2>/dev/null | head -n 1 || true)"
+          fi
+          test -x "$SDKMANAGER" || { echo "::error::找不到 sdkmanager（ANDROID_HOME=$ANDROID_HOME）"; exit 1; }
+          echo "sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          # NDK/CMake 是硬依赖：装不上就让本步骤失败，不把问题推迟到 Gradle。
+          "$SDKMANAGER" --install "ndk;30.0.14904198" "cmake;4.1.2"
+          # platform/build-tools 通常已预装；装不上交给 AGP（licenses 已接受）。
+          "$SDKMANAGER" --install "platforms;android-37.0" "build-tools;37.0.0" "platform-tools" \
+            || echo "::warning::platform/build-tools 安装失败，交给 Gradle 自动下载"
+          "$SDKMANAGER" --list_installed 2>/dev/null | grep -E 'platforms;android-3[67]|build-tools;37|ndk;30\.0\.14904198|cmake;4\.1\.2' || true
+
+      - name: Verify NDK and CMake
+        run: |
+          echo "NDK:   $(ls "$ANDROID_HOME/ndk" 2>/dev/null | tr '\n' ' ')"
+          echo "CMake: $(ls "$ANDROID_HOME/cmake" 2>/dev/null | tr '\n' ' ')"
+          test -f "$ANDROID_HOME/ndk/30.0.14904198/source.properties" \
+            || echo "::warning::未预装 NDK 30.0.14904198，交由 AGP 自动下载"
+          test -x "$ANDROID_HOME/cmake/4.1.2/bin/cmake" \
+            || echo "::warning::未预装 CMake 4.1.2，交由 AGP 自动下载"
 
       - name: Unit tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
