@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  明文流量策略（targetSdk 36；Android 9 起未声明即默认禁止明文）。
+
+  App 的业务代码不使用平台 HTTP 栈：状态探测与控制面走 LoopbackHttp 的
+  裸 socket（绕开 targetSdk 明文策略与系统代理），WebDAV 走 WebDavClient 的
+  原生 socket。这份配置因此只是纵深防御，不再承担连通性。
+
+  这里只对 loopback 放行明文，其余一律禁止：
+  - 默认 base-config 保持 false，外部 http 目标继续被拦（WebDAV 走
+    WebDavClient 的原生 socket 出口，不受平台策略约束）；
+  - 只把 127.0.0.1 与 localhost 加入白名单，includeSubdomains=false，
+    避免任何 *.localhost 之类的外部解析被顺带放行。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>
