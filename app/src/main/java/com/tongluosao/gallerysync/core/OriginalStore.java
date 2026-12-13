@@ -924,6 +924,32 @@ public final class OriginalStore {
         return null;
     }
 
+    /**
+     * 按"目标 + 远端路径"取登记记录，**不看本地路径别名**。
+     *
+     * <p>与 {@link #findByRemotePath(Config, String, File)} 的区别只在最后一步：那个方法要求
+     * 传进来的本地文件正是这条记录的某个别名，因为它回答的是"这份本地文件登记过没有"。
+     * 而覆盖闸门要问的是另一个问题："**远端这个位置**上那份原图，登记的长度是多少？" ——
+     * 本地待传的那份可能根本不是登记过的任何别名（比如用户另存了一份低清图、或者槽位被换掉），
+     * 这时仍然必须知道远端原图有多大，才能判断"本地这份是不是瘦身版"。
+     *
+     * <p>走 {@code mPathIndex}（O(1)），与 {@link #findByRemotePath} 的线性扫描不同 ——
+     * 这个方法是上传热路径上调的，每一项都会问一次。索引没建好时内部会重建并回退线性扫，
+     * 行为不变。
+     */
+    public Record findByRemotePathOnly(Config config, String remotePath) {
+        if (config == null || remotePath == null || remotePath.isEmpty()) {
+            return null;
+        }
+        String target = targetKey(config);
+        if (target.isEmpty()) {
+            return null;
+        }
+        synchronized (mLock) {
+            return recordForRemotePathLocked(target, remotePath);
+        }
+    }
+
     /** Find by gallery identity under the currently configured remote target. */
     public Record find(Config config, String rowId, String sha1) {
         String target = targetKey(config);
@@ -1332,6 +1358,156 @@ public final class OriginalStore {
                 + " bytes=" + previewLength + " format=" + safe(previewFormat)
                 + " path=" + safe(updated.originalLocalPath));
         return updated;
+    }
+
+    /**
+     * 换机仅下预览图的登记门：把"原路径上这份字节是云端 {@code .mgs-previews} 预览"写进注册表，
+     * **先登记、后发布**。
+     *
+     * <p>为什么顺序不能反：上传队列按注册表判"这份本地文件是不是原图"。进程若死在"写盘完成、
+     * 登记还没落盘"之间，原路径上就是一张预览而注册表说它是原图 —— 下一次上传会把预览反向
+     * 覆盖云端原图，那是真正的数据丢失。先登记最多留下"注册表说预览、磁盘上还是旧字节"的保守
+     * 状态（上传被拦住、云端原图完好、下一轮还能再取），方向永远偏向不丢图。
+     *
+     * <p>状态与派生指纹故意与原地瘦身（{@link #markInplaceCommitted}）完全一致：
+     * {@link LocalState#INPLACE_PREVIEW} + {@code derivedPaths} 里的归属路径 +
+     * {@code derivedHashes} 里的预览指纹，于是上传闸门（{@link #blockingUploadState}）、
+     * 空间优化候选过滤、下一轮"本地已有预览"判定都不用改。
+     *
+     * @return 写入后的记录；参数不全、摘要不像 SHA-256、注册表不健康、落盘失败一律返回
+     *         {@code null}（不抛），调用方据此回退整份原图
+     */
+    public Record registerPreviewOnlyRestore(Config config, String target, String remotePath,
+            long originalLength, File destination, long previewLength, String previewSha256,
+            String previewFormat) {
+        if (config == null || remotePath == null || remotePath.isEmpty() || destination == null
+                || previewLength <= 0L) {
+            return null;
+        }
+        String digest = clean(previewSha256);
+        if (digest == null || digest.length() != 64) {
+            return null;
+        }
+        String key = clean(target);
+        if (key == null || key.isEmpty()) {
+            key = targetKey(config);
+        }
+        String path;
+        try {
+            path = canonical(destination);
+        } catch (IOException e) {
+            return null;
+        }
+        try {
+            synchronized (mLock) {
+                Record existing = recordForRemotePathLocked(key, remotePath);
+                long length = originalLength > 0L ? originalLength
+                        : (existing == null ? 0L : existing.originalLength);
+                Record updated = previewOnlyRecord(existing, key, remotePath, length, path,
+                        previewLength, digest, previewFormat);
+                persist(updated);
+                Logger.i("event=registry_preview_only row=" + safe(updated.rowId)
+                        + " bytes=" + previewLength + " original=" + length
+                        + " path=" + safe(path));
+                return updated;
+            }
+        } catch (Throwable failure) {
+            Logger.e("event=original_store_preview_only_failed remote=" + safe(remotePath),
+                    failure);
+            return null;
+        }
+    }
+
+    /**
+     * 构造一条"归属路径上放的是云端预览"的记录（纯函数，单测可以直接钉住字段）。
+     *
+     * <p>已有记录的身份（rowId/sha1/identities/localAliases）与已知的原图摘要原样保留，
+     * 只把"原路径上这份字节"的事实换成预览：状态 {@link LocalState#INPLACE_PREVIEW}、
+     * 预览三元组，以及 {@code derivedPaths}/{@code derivedHashes} 里的归属路径与指纹。
+     */
+    static Record previewOnlyRecord(Record existing, String target, String remotePath,
+            long originalLength, String destination, long previewLength, String previewSha256,
+            String previewFormat) {
+        Set<String> paths = existing == null ? new LinkedHashSet<>()
+                : new LinkedHashSet<>(existing.derivedPaths);
+        if (destination != null) {
+            paths.add(destination);
+        }
+        Set<String> identities = existing == null ? Collections.emptySet() : existing.identities;
+        Set<String> aliases = existing == null ? Collections.emptySet() : existing.localAliases;
+        Map<String, Long> hashes = existing == null ? new LinkedHashMap<>()
+                : new LinkedHashMap<>(existing.derivedHashes);
+        String digest = clean(previewSha256);
+        if (digest != null && previewLength > 0L) {
+            hashes.put(digest.toLowerCase(Locale.US), previewLength);
+        }
+        return new Record(target, remotePath, originalLength,
+                existing == null ? null : existing.sha256,
+                destination,
+                existing == null ? null : existing.previewLocalPath,
+                existing == null ? null : existing.rowId,
+                existing == null ? null : existing.sha1,
+                existing == null ? 0L : existing.originalLocalMtime,
+                paths, identities, aliases, hashes,
+                LocalState.INPLACE_PREVIEW, previewLength, digest, previewFormat);
+    }
+
+    /**
+     * 预览直下到了"登记完成、字节还没换成预览"这一步就失败时的收尾：把状态收回原图。
+     *
+     * <p>为什么需要它：{@link #registerPreviewOnlyRestore} 故意先登记、后发布（见那里的顺序说明）。
+     * 发布失败时调用方会回退去下整份原图，而那条路上的 {@code merge(old, incoming)} 规则是
+     * "新登记的 ORIGINAL 不能覆盖已登记的状态" —— 于是注册表会一直停在 INPLACE_PREVIEW，
+     * 明明磁盘上是完整原图，上传闸门却永远拦住它。宁可显式撤销，也不留这种静默的备份停摆。
+     *
+     * <p>只有"注册表里仍然是我们刚写的那次预览登记"才撤销：别人已经改过记录（例如原地瘦身
+     * 又跑了一轮）时返回 {@code null} 不动它，不替别人做决定。调用方还必须自己保证目标路径上
+     * 此刻<b>不是</b>我们的预览字节（发布失败＝没换上去），否则撤销等于把预览放行去覆盖云端原图。
+     *
+     * @return 撤销后的记录；不是本次登记、注册表不健康、落盘失败一律返回 {@code null}（不抛）
+     */
+    public Record revertPreviewOnlyRestore(Config config, Record expected, File destination) {
+        if (config == null || expected == null || destination == null) {
+            return null;
+        }
+        try {
+            synchronized (mLock) {
+                if (!mHealthy) {
+                    return null;
+                }
+                Record latest = findForUpdateLocked(targetKey(config), expected);
+                if (!isSamePreviewOnlyRegistration(expected, latest)) {
+                    return null;
+                }
+                Record reverted = latest.withRestoredLocal(destination, true);
+                putRecordLocked(recordKey(reverted), reverted);
+                saveLocked();
+                Logger.i("event=registry_preview_only_revert path=" + safe(canonical(destination)));
+                return reverted;
+            }
+        } catch (Throwable failure) {
+            Logger.e("event=original_store_preview_only_revert_failed remote="
+                    + safe(expected.remotePath), failure);
+            return null;
+        }
+    }
+
+    /**
+     * 注册表里的 {@code latest} 是否仍是 {@code expected} 这次预览登记（纯函数，单测可钉）。
+     *
+     * <p>判据刻意只用预览三元组里的两项稳定标量：长度与 SHA-256。两者都相等才说明
+     * "原路径上这份字节"还是我们记下的那张预览，撤销它不会抹掉别人的结论。
+     */
+    static boolean isSamePreviewOnlyRegistration(Record expected, Record latest) {
+        if (expected == null || latest == null) {
+            return false;
+        }
+        if (expected.getPreviewLength() <= 0L
+                || expected.getPreviewLength() != latest.getPreviewLength()) {
+            return false;
+        }
+        String digest = clean(expected.getPreviewSha256());
+        return digest != null && digest.equalsIgnoreCase(clean(latest.getPreviewSha256()));
     }
 
     /**
@@ -1974,6 +2150,102 @@ public final class OriginalStore {
         }
     }
 
+    /**
+     * 旧镜像根下路径的尾部（带前导 {@code /}）；不在旧根下返回 null。
+     *
+     * <p>只认路径分段边界：{@code .../MiGallerySyncX/a.jpg} 不算旧根下的文件。
+     */
+    static String legacyMirrorTail(String path, String legacyRoot) {
+        if (path == null || legacyRoot == null || legacyRoot.isEmpty()) {
+            return null;
+        }
+        String value = path.replace('\\', '/');
+        String root = legacyRoot.replace('\\', '/');
+        while (root.endsWith("/") && root.length() > 1) {
+            root = root.substring(0, root.length() - 1);
+        }
+        if (value.equals(root)) {
+            return "/";
+        }
+        return value.startsWith(root + "/") ? value.substring(root.length()) : null;
+    }
+
+    private static String relocateLegacyPath(String mirrorRoot, String tail) {
+        if (mirrorRoot == null || mirrorRoot.isEmpty()) {
+            return null;
+        }
+        String root = mirrorRoot.replace('\\', '/');
+        while (root.endsWith("/") && root.length() > 1) {
+            root = root.substring(0, root.length() - 1);
+        }
+        // 交给 File 做一次平台化规范化：Android 上保持 '/'，Windows 单测里得到反斜杠，
+        // 这样返回的路径与 new File(...).getAbsolutePath() 是同一个字符串形态。
+        return new File("/".equals(tail) ? root : root + tail).getPath();
+    }
+
+    /**
+     * 纠偏一条指向旧镜像根（{@code DCIM/MiGallerySync}）的注册表记录。
+     *
+     * <p>修复前镜像根就落在这个相册能扫到的目录里，所以账本里大量记录把 {@code original} /
+     * {@code preview} / {@code derived} 记在旧根下。真机清理之后那些路径全是空的，但账本还认
+     * 它们：下载会按“已登记路径优先”又写回旧根（{@code download_ok dest_kind=mirror} →
+     * {@code scan_alias_registered}），清理动作被模块自己撤销。这里在加载时一次性把归属路径
+     * 改到新的隐藏目录；文件不存在就把记录降级成 {@link LocalState#REMOTE_ONLY} 并清掉所有
+     * 本地路径 —— 只保留云端身份（长度/摘要/原始 mtime），绝不伪造一个不存在的本地路径。
+     *
+     * <p>归属路径不在旧根下的记录原样返回（不动别人的数据）。
+     */
+    static Record correctLegacyMirrorRecord(Record record, String legacyRoot, String mirrorRoot) {
+        if (record == null) {
+            return record;
+        }
+        String tail = legacyMirrorTail(record.originalLocalPath, legacyRoot);
+        if (tail == null) {
+            return record;
+        }
+        String mappedOriginal = relocateLegacyPath(mirrorRoot, tail);
+        boolean originalPresent = mappedOriginal != null && new File(mappedOriginal).isFile();
+        if (!originalPresent) {
+            Logger.i("event=original_store_legacy_path_dropped remote=" + record.remotePath
+                    + " legacy=" + record.originalLocalPath);
+            return new Record(record.target, record.remotePath, record.originalLength, record.sha256,
+                    null, null, record.rowId, record.sha1, record.originalLocalMtime,
+                    Collections.emptySet(), record.identities, Collections.emptySet(),
+                    Collections.emptyMap(), LocalState.REMOTE_ONLY, 0L, null, null);
+        }
+        Set<String> derived = new LinkedHashSet<>();
+        for (String path : record.derivedPaths) {
+            String derivedTail = legacyMirrorTail(path, legacyRoot);
+            if (derivedTail == null) {
+                derived.add(path);
+                continue;
+            }
+            String mapped = relocateLegacyPath(mirrorRoot, derivedTail);
+            if (mapped != null && !mapped.equals(mappedOriginal) && new File(mapped).isFile()) {
+                derived.add(mapped);
+            }
+        }
+        String preview = record.previewLocalPath;
+        if (legacyMirrorTail(preview, legacyRoot) != null) {
+            String mapped = relocateLegacyPath(mirrorRoot, legacyMirrorTail(preview, legacyRoot));
+            preview = mapped != null && new File(mapped).isFile() ? mapped : null;
+            if (preview == null && record.localState == LocalState.INPLACE_PREVIEW) {
+                // 预览不在新根下，归属路径上仍是完整原图：状态跟着实际字节走
+                return new Record(record.target, record.remotePath, record.originalLength,
+                        record.sha256, mappedOriginal, null, record.rowId, record.sha1,
+                        record.originalLocalMtime, derived, record.identities,
+                        Collections.emptySet(), record.derivedHashes, LocalState.ORIGINAL, 0L,
+                        null, null);
+            }
+        }
+        Logger.i("event=original_store_legacy_path_recovered local=" + mappedOriginal
+                + " remote=" + record.remotePath);
+        return new Record(record.target, record.remotePath, record.originalLength, record.sha256,
+                mappedOriginal, preview, record.rowId, record.sha1, record.originalLocalMtime,
+                derived, record.identities, Collections.emptySet(), record.derivedHashes,
+                record.localState, record.previewLength, record.previewSha256, record.previewFormat);
+    }
+
     private void load() {
         if (!mFile.exists()) {
             return;
@@ -2028,12 +2300,17 @@ public final class OriginalStore {
                         clean(item.optString("row", "")), clean(item.optString("sha1", "")),
                         item.optLong("mtime", 0L), derived, identities, aliases, hashes, state,
                         previewLength, previewSha256, previewFormat);
+                // 账本里指向旧镜像根的本地路径必须在这里纠偏：旧目录已被清理，继续认它会把
+                // 下载重新写回相册能扫到的 DCIM/MiGallerySync（真机回灌 Bug 的账本侧根因）。
+                record = correctLegacyMirrorRecord(record, DownloadQueue.LEGACY_MIRROR_ROOT,
+                        DownloadQueue.MIRROR_ROOT);
                 // 只有“接管登记”的两个状态允许没有摘要：ORIGINAL 表示“本地字节数与远端一致，
                 // 但一个字节都没校验过”，REMOTE_ONLY 表示“只知道远端有”。这两种记录照样被
                 // isProtectedUpload 拦上传、被 verifyRemote 判成“没验证过”，所以缺摘要不等于放行；
                 // 其余状态（预览/写入中途/损坏）声称的是“校验过的字节”，缺摘要只能说明文件坏了。
                 boolean digestOk = record.sha256 != null ? record.sha256.length() == 64
-                        : state == LocalState.ORIGINAL || state == LocalState.REMOTE_ONLY;
+                        : record.localState == LocalState.ORIGINAL
+                        || record.localState == LocalState.REMOTE_ONLY;
                 if (record.target.isEmpty() || record.remotePath.isEmpty()
                         || record.originalLength <= 0 || !digestOk) {
                     throw new IOException("invalid original registry record");

@@ -75,9 +75,63 @@ public final class DownloadQueue {
 
     /**
      * Fallback for date/flat layouts and for album paths already occupied by different bytes.
-     * Everything stays below one reserved directory so the fallback remains easy to inspect.
+     *
+     * <p><b>必须是点目录</b>：历史值 {@code DCIM/MiGallerySync} 是一个普通可见目录，
+     * MediaProvider 会把它当成真实相册递归扫描 —— 于是"镜像保底的一份"每个都变成相册里的
+     * 第二行，日期还是扫描时刻。真机审计里 2872 个镜像文件全被扫进了库。点目录从根上断掉
+     * 这条路（相册与媒体扫描器都不进点目录），再配合 album 布局下"镜像落点不通知宿主扫描器"
+     * 这道闸门，两边都不再产出重复行。
      */
-    private static final String MIRROR_ROOT = PRIMARY_STORAGE_ROOT + "/DCIM/MiGallerySync";
+    static final String MIRROR_ROOT = PRIMARY_STORAGE_ROOT + "/DCIM/.mgs-mirror";
+
+    /** 旧镜像根：只用于识别历史路径（日志/清理提示），绝不作为新落点。 */
+    static final String LEGACY_MIRROR_ROOT = PRIMARY_STORAGE_ROOT + "/DCIM/MiGallerySync";
+
+    /**
+     * 旧镜像根下的路径 → 新的点目录路径；不在旧根下返回 null。
+     *
+     * <p>为什么还要在落点判定里再纠一次：早期版本把 {@code DCIM/MiGallerySync} 当镜像根，
+     * 于是注册表、计划期快照、甚至用户在设置里留下的旧路径都可能把落点又指回那里。清理之后
+     * 那个目录必须保持空 —— 一次写回就会让相册重新扫出一行，等于把清理动作撤销掉
+     * （真机 logcat：{@code download_preview_inplace_fallback} 写回旧根 → {@code scan_alias_registered}）。
+     */
+    static File retargetLegacyMirrorPath(File path) {
+        if (path == null) {
+            return null;
+        }
+        // 用 getPath() 而不是 getAbsolutePath()：Android 上 /storage/... 本来就是绝对路径，
+        // 而 JVM 单测跑在 Windows 上时 getAbsolutePath() 会把 "/storage" 前缀补成 "D:\storage"，
+        // 于是旧根判定失效（护栏在单测里"看起来"没生效）。getPath() 在两边都是账本里记的那个字符串。
+        String value = path.getPath().replace('\\', '/');
+        if (value.equals(LEGACY_MIRROR_ROOT)) {
+            return new File(MIRROR_ROOT);
+        }
+        if (!value.startsWith(LEGACY_MIRROR_ROOT + "/")) {
+            return null;
+        }
+        return new File(MIRROR_ROOT + value.substring(LEGACY_MIRROR_ROOT.length()));
+    }
+
+    /** 落点纠偏：旧镜像根下的一律改到点目录，其余原样返回。 */
+    static File normalizeDestination(File path) {
+        File retargeted = retargetLegacyMirrorPath(path);
+        return retargeted == null ? path : retargeted;
+    }
+
+    private static DownloadDestinationPolicy.Decision normalizeDecision(
+            DownloadDestinationPolicy.Decision decision) {
+        if (decision == null || decision.path == null) {
+            return decision;
+        }
+        File fixed = normalizeDestination(decision.path);
+        if (fixed.equals(decision.path)) {
+            return decision;
+        }
+        Logger.i("event=download_destination_retargeted legacy=" + decision.path.getAbsolutePath()
+                + " local=" + fixed.getAbsolutePath());
+        return new DownloadDestinationPolicy.Decision(fixed, decision.kind,
+                decision.replacesExistingAlbumFile);
+    }
 
     /**
      * 相册自己的云端索引表。模块判断"这张照片宿主还要不要"看的就是它：表里还有指向该本地
@@ -323,6 +377,37 @@ public final class DownloadQueue {
             Logger.d("event=download_row_update_unsupported row=" + rowId);
             return false;
         }
+
+        /**
+         * 把这次推导出来的拍摄时间补进既有云行的日期字段。
+         *
+         * <p>为什么必须有这一步：文件 mtime 只影响"以后谁再扫描"；相册行上的
+         * {@code dateTaken/mixedDateTime} 一旦被写成传输时刻，照片就会永远排在那一天。
+         * 只填空、不覆盖（判据在 {@link CloudRowDates#decideWrite}）。
+         *
+         * @param localPath 落盘路径（仅用于日志；写库按 rowId）
+         * @param rowId     云行 _id，空串表示没有行（镜像保底、非自动下载）
+         * @return 是否真的写入了日期
+         */
+        default boolean applyCaptureTime(String localPath, String rowId, long takenMs,
+                long mtimeMs) {
+            return false;
+        }
+    }
+
+    /**
+     * album 布局下的镜像落点要不要通知宿主扫描器。
+     *
+     * <p>不要。镜像只是"相册路径被别的字节占着时先把这份原图保住"的兜底；相册里那一行
+     * 本来就有自己的 localFile，交给扫描器只会按新路径再建一行（真机审计：2872 个镜像文件
+     * 在 cloud 表里都有第二条行，日期 = 扫描/下载时刻）。非 album 布局（date/flat）不同：
+     * 那里镜像就是相册的正式落点，必须入库，否则用户看不到下载的照片。
+     *
+     * <p>纯函数，单测直接钉住（{@code MirrorIngestGateTest}）。
+     */
+    static boolean mirrorRowSuppressed(String layout, DownloadDestinationPolicy.Kind kind) {
+        return Config.LAYOUT_ALBUM.equals(layout)
+                && kind == DownloadDestinationPolicy.Kind.MIRROR;
     }
 
     /**
@@ -336,7 +421,14 @@ public final class DownloadQueue {
         if (destPath == null || destPath.isEmpty()) {
             return false;
         }
-        for (String segment : destPath.replace('\\', '/').split("/", -1)) {
+        String normalized = destPath.replace('\\', '/');
+        if (normalized.equals(LEGACY_MIRROR_ROOT) || normalized.startsWith(LEGACY_MIRROR_ROOT + "/")) {
+            // 旧镜像根是事故目录：清理后必须保持为空。任何写回那里的文件都不许再触发宿主扫描，
+            // 否则相册立刻按新路径建一行（真机 logcat: download_ok dest_kind=mirror →
+            // scan_alias_registered），清理动作被模块自己撤销。
+            return false;
+        }
+        for (String segment : normalized.split("/", -1)) {
             if (SLIM_DIRECTORY.equalsIgnoreCase(segment)) {
                 return false;
             }
@@ -1263,6 +1355,11 @@ public final class DownloadQueue {
      * @param phase 这一遍跑在枚举之前（{@code registry}）还是之后（{@code after_walk}），只进日志
      */
     private void planAutoDownloads(Config config, int generation, List<Pending> out, String phase) {
+        if (!AutoDownloadPolicy.moduleAllowsUpload(config)) {
+            // 模块备份总开关关掉时连原图回填也停：上传和下载是同一件事的两半，不能只关一半
+            Logger.i("event=auto_download_skip reason=backup_disabled");
+            return;
+        }
         if (!config.isAutoDownload()) {
             Logger.i("event=auto_download_skip reason=disabled");
             return;
@@ -1349,7 +1446,7 @@ public final class DownloadQueue {
                 failures = count == null ? 0 : count;
             }
             AutoDownloadPolicy.Decision decision = AutoDownloadPolicy.decide(
-                    true, wifi, true,
+                    AutoDownloadPolicy.moduleAllowsAutoDownload(config), wifi, true,
                     record.getLocalState() == OriginalStore.LocalState.REMOTE_ONLY,
                     scheduled, done, exists, existingLength, record.originalLength,
                     failures, MAX_FAIL_PER_PATH, planned, mPlanCap);
@@ -1725,16 +1822,81 @@ public final class DownloadQueue {
         }
     }
 
-    private long restoreRegisteredOriginalMtime(Pending pending, Config config,
-            File normalLocal, File downloadedOriginal) throws IOException {
+    /**
+     * 决定这次下载的字节"属于何时"，并把可信时间直接写到刚落地的临时文件上。
+     *
+     * <p>历史实现只认注册表里的 {@code originalLocalMtime}：值缺失（接管行、预览、换机后新装）
+     * 就返回 0，之后的 {@link #setModificationTime} 对 0 什么都不做，于是文件 mtime 停在写入
+     * 那一刻 —— 相册据此把整批下载归到下载当天（真机审计：2872/2872 的 mtime 都是下载时刻）。
+     *
+     * <p>现在的顺序（设计 §7）：内嵌 EXIF/MP4 → 文件名白名单 → 远端 {@code .mgs-meta} 旁车
+     * → 注册表；全都查不到就明说"不知道"（记 {@code time_unresolved}），<b>绝不回退到传输时刻</b>。
+     */
+    private CaptureTime resolveCaptureTime(Pending pending, Config config, File normalLocal,
+            File downloadedOriginal) throws IOException {
+        String displayName = normalLocal != null ? normalLocal.getName()
+                : (pending.relativePath == null ? fileNameOf(pending.remotePath)
+                        : fileNameOf(pending.relativePath));
         OriginalStore.Record record = findRecordForOriginal(config, pending.target,
                 pending.remotePath, normalLocal);
-        if (record == null || record.originalLocalMtime <= 0L) return 0L;
-        if (downloadedOriginal.lastModified() != record.originalLocalMtime
-                && !downloadedOriginal.setLastModified(record.originalLocalMtime)) {
-            throw new IOException("cannot restore registered original modification time");
+        long registryMtime = record != null && record.originalLocalMtime > 0L
+                ? record.originalLocalMtime : 0L;
+        java.util.TimeZone zone = java.util.TimeZone.getDefault();
+        CaptureTime time = CaptureTimePriority.resolveLocal(downloadedOriginal, displayName, zone);
+        if (!time.known()) {
+            RemoteMeta.Entry sidecar = readRemoteMeta(pending, config);
+            if (sidecar != null && (sidecar.hasMtime() || sidecar.hasTaken())) {
+                time = CaptureTimePriority.resolve(downloadedOriginal, displayName,
+                        sidecar.hasMtime() ? sidecar.mtimeMs : 0L,
+                        sidecar.hasTaken() ? sidecar.takenMs : 0L, registryMtime, zone);
+            } else if (registryMtime > 0L) {
+                time = CaptureTimePriority.resolve(null, displayName, 0L, 0L, registryMtime, zone);
+            }
         }
-        return record.originalLocalMtime;
+        if (time.mtimeMs > 0L) {
+            if (downloadedOriginal != null && downloadedOriginal.lastModified() != time.mtimeMs
+                    && !downloadedOriginal.setLastModified(time.mtimeMs)) {
+                throw new IOException("cannot restore downloaded file modification time");
+            }
+            Logger.i("event=download_time_resolved remote=" + pending.remotePath
+                    + " mtime=" + time.mtimeMs + " source=" + time.mtimeSource.wire
+                    + " taken=" + time.takenMs + "/" + time.takenSource.wire);
+        } else {
+            Logger.w("event=time_unresolved remote=" + pending.remotePath
+                    + " path=" + (normalLocal == null ? "unknown" : normalLocal.getAbsolutePath())
+                    + " reason=no_embedded_name_sidecar_or_registry");
+        }
+        return time;
+    }
+
+    /** 远端时间旁车；只在"内容与文件名都给不出时间"时才去问，避免每次下载多一轮往返。 */
+    private RemoteMeta.Entry readRemoteMeta(Pending pending, Config config) {
+        if (config == null || !config.isReady()) {
+            return null;
+        }
+        WebDavClient client = null;
+        try {
+            client = new WebDavClient(config.getBaseUrl(), config.getUsername(),
+                    config.getPassword());
+            return RemoteMeta.readOrNull(client, config.getRemoteRoot(), pending.remotePath,
+                    new File(mContext.getCacheDir(), "remote_meta"));
+        } catch (Throwable t) {
+            Logger.d("event=remote_meta_unavailable remote=" + pending.remotePath
+                    + " reason=" + t.getMessage());
+            return null;
+        } finally {
+            if (client != null) {
+                client.close();
+            }
+        }
+    }
+
+    private static String fileNameOf(String path) {
+        if (path == null) {
+            return "";
+        }
+        int slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+        return slash < 0 ? path : path.substring(slash + 1);
     }
 
     private static void setModificationTime(File file, long modified) throws IOException {
@@ -1921,6 +2083,7 @@ public final class DownloadQueue {
         File compressed = null;
         String publishedDigest = null;
         long registeredOriginalMtime = 0L;
+        CaptureTime captureTime = CaptureTime.UNKNOWN;
         /** 进度日志的节流状态：[0]=上次记录的字节数，[1]=上次记录的时刻 */
         final long[] lastReport = new long[] {0L, SystemClock.elapsedRealtime()};
         try {
@@ -1999,6 +2162,29 @@ public final class DownloadQueue {
                 ok = true;
                 return;
             }
+            // 换机仅下预览图：优先直取云端 .mgs-previews/<rel>（与 OS4 Native 引擎同一目录、
+            // 同一命名），只有云端没有预览（404/410）、内容不像预览或比原图还大时才回退原图。
+            // 自动补齐要的是原图、高清/原图请求同样要原图，两者都不走这条（判据在 PreviewCloud）。
+            if (PreviewCloud.shouldTryPreviewOnly(config, pending.autoDownload,
+                    isHighQualityRequested(), normalDest.getName())) {
+                PreviewOnlyRestore previewOnly = tryPreviewOnlyRestore(pending, config,
+                        clientFor(config, index), normalDest,
+                        replacingRegisteredDerived || replacingAlbumStandIn, generation);
+                if (previewOnly != null) {
+                    dest = previewOnly.destination;
+                    captureTime = previewOnly.captureTime;
+                    markDone(pending.remotePath, pending.target);
+                    mDamagedRemotes.forget(pending.target, pending.remotePath, "preview_only_ok");
+                    mProbeCache.forget(pending.remotePath, pending.size);
+                    submitFinalize(pending, config, dest, normalDest, previewOnly.digest,
+                            false, captureTime);
+                    Logger.i("event=download_preview_only remote=" + pending.remotePath
+                            + " local=" + dest.getAbsolutePath() + " bytes=" + dest.length()
+                            + " remote_preview=" + previewOnly.remotePath);
+                    ok = true;
+                    return;
+                }
+            }
             if (pending.autoDownload) {
                 // 远端在不在，本轮可能已经知道了：目录名单里有名字 = 在（还能顺带核对长度），
                 // 名单里没有 = 不在；两者都不必再为"这一步"握一次手。拿不到结论时照旧直接下载，
@@ -2075,8 +2261,8 @@ public final class DownloadQueue {
                 }
                 ensureWorkCurrent(config, generation);
                 verifyDownloadedOriginal(pending, raw);
-                registeredOriginalMtime = restoreRegisteredOriginalMtime(pending, config,
-                        normalDest, raw);
+                captureTime = resolveCaptureTime(pending, config, normalDest, raw);
+                registeredOriginalMtime = captureTime.mtimeMs;
                 String digest = sha256(raw);
                 verifyDownloadedContent(config, pending, raw, digest);
                 File previewDest = previewPathFor(normalDest, config.isPreserveHeicFormat());
@@ -2175,8 +2361,8 @@ public final class DownloadQueue {
                 }
                 ensureWorkCurrent(config, generation);
                 verifyDownloadedOriginal(pending, raw);
-                registeredOriginalMtime = restoreRegisteredOriginalMtime(pending, config,
-                        normalDest, raw);
+                captureTime = resolveCaptureTime(pending, config, normalDest, raw);
+                registeredOriginalMtime = captureTime.mtimeMs;
                 String digest = sha256(raw);
                 // 长度对、摘要不对 = 中间层改了内容（真机那批"下完 355235 字节但登记被拒"
                 // 里最可疑的就是全 0 内容）。注册表里已知的 sha256 是唯一的可信对照。
@@ -2239,7 +2425,8 @@ public final class DownloadQueue {
             // 接管相册行 + 通知宿主扫描器都很慢（真机 13–15 s，全是 provider/扫描器的等待）：
             // 交给有界收尾池，车道线程立刻去领下一个对象。原地发布的特殊之处（不交给扫描器）
             // 作为参数传进去，判据仍在收尾任务里执行，逻辑与同步时完全一致。
-            submitFinalize(pending, config, dest, normalDest, publishedDigest, inplaceCommitted);
+            submitFinalize(pending, config, dest, normalDest, publishedDigest, inplaceCommitted,
+                    captureTime);
             Logger.i("event=download_ok remote=" + pending.remotePath
                     + " local=" + dest.getAbsolutePath() + " size=" + dest.length()
                     + " dest_kind=" + pending.destKind.wire
@@ -2350,7 +2537,7 @@ public final class DownloadQueue {
      * {@code finally}（摘在传集合、发终态），收尾任务绝不能再去读那些会被改写的局部变量。
      */
     private void submitFinalize(Pending pending, Config config, File dest, File normalDest,
-            String publishedDigest, boolean inplaceCommitted) {
+            String publishedDigest, boolean inplaceCommitted, CaptureTime captureTime) {
         File published = dest;
         File albumOriginal = normalDest == null ? dest : normalDest;
         long bytes = published == null ? 0L : published.length();
@@ -2367,7 +2554,7 @@ public final class DownloadQueue {
             }
         }
         FinalizeTask task = new FinalizeTask(pending, config, published, albumOriginal,
-                publishedDigest, inplaceCommitted, bytes);
+                publishedDigest, inplaceCommitted, bytes, captureTime);
         ThreadPoolExecutor pool = finalizePool();
         int queued = pool == null ? -1 : pool.getQueue().size();
         if (pool == null
@@ -2437,9 +2624,10 @@ public final class DownloadQueue {
         private final String digest;
         private final boolean inplaceCommitted;
         private final long bytes;
+        private final CaptureTime captureTime;
 
         FinalizeTask(Pending pending, Config config, File dest, File normalDest, String digest,
-                boolean inplaceCommitted, long bytes) {
+                boolean inplaceCommitted, long bytes, CaptureTime captureTime) {
             this.pending = pending;
             this.config = config;
             this.dest = dest;
@@ -2447,6 +2635,7 @@ public final class DownloadQueue {
             this.digest = digest;
             this.inplaceCommitted = inplaceCommitted;
             this.bytes = bytes;
+            this.captureTime = captureTime == null ? CaptureTime.UNKNOWN : captureTime;
         }
 
         @Override
@@ -2458,11 +2647,31 @@ public final class DownloadQueue {
                     // 接管行本来就有一行相册记录：把 localFile 精确指回原路径，绝不建第二行
                     rowAdopted = adoptAutoDownloadedRow(pending, config, dest, digest);
                 }
+                // 时间回填与"要不要交给扫描器"是两件事：镜像保底的那一份也有既有云行
+                // （自动下载），那一行的日期同样要补 —— 只填空、不覆盖（CloudRowDates）。
+                Ingest ingest = mIngest;
+                if (ingest != null && captureTime.takenMs > 0L) {
+                    boolean applied = ingest.applyCaptureTime(dest == null ? null
+                            : dest.getAbsolutePath(), pending.rowId, captureTime.takenMs,
+                            captureTime.mtimeMs);
+                    Logger.i("event=download_capture_time row=" + rowLabel(pending)
+                            + " taken=" + captureTime.takenMs
+                            + " source=" + captureTime.takenSource.wire
+                            + " applied=" + applied);
+                }
                 // 原地发布已经把既有行精确改成"本地文件 = 原路径、缩略图为空"：再交给宿主
                 // 扫描器只会让它在同一路径上多建一行，所以原地成功分支刻意跳过通知。
                 if (!inplaceCommitted && !rowAdopted) {
-                    // 质量分支的 dest 在 .gallerysync-slim 里时只能挂到既有云行，不能交给扫描器
-                    notifyHostAfterPublish(dest, normalDest);
+                    if (mirrorRowSuppressed(config == null ? null : config.getRemoteLayout(),
+                            pending.destKind)) {
+                        // album 布局下的镜像只是保底副本，交给扫描器就会按这个路径再建一行
+                        Logger.i("event=download_mirror_held row=" + rowLabel(pending)
+                                + " path=" + (dest == null ? "?" : dest.getAbsolutePath())
+                                + " dest_kind=" + pending.destKind.wire);
+                    } else {
+                        // 质量分支的 dest 在 .gallerysync-slim 里时只能挂到既有云行，不能交给扫描器
+                        notifyHostAfterPublish(dest, normalDest);
+                    }
                 }
                 long ms = SystemClock.elapsedRealtime() - started;
                 Logger.i("event=download_finalized remote=" + pending.remotePath
@@ -2615,6 +2824,118 @@ public final class DownloadQueue {
             Files.move(staged.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
         } else {
             Files.move(staged.toPath(), dest.toPath());
+        }
+    }
+
+    /**
+     * 换机仅下预览图的一次尝试：直接取云端 {@code <root>/.mgs-previews/<rel>}。
+     *
+     * <p>成功时：先按原地瘦身的同一套状态登记（{@link OriginalStore#registerPreviewOnlyRestore}），
+     * 再把字节原子改名到原路径 —— 上传队列因此在任何时刻都不会把这张预览当成原图。
+     * 失败时（云端没有、网络错、内容不像预览、比原图还大、登记被拒）返回 {@code null}，
+     * 调用方**必须**继续走原来的原图下载：不丢图优先于省流量。
+     */
+    private PreviewOnlyRestore tryPreviewOnlyRestore(Pending pending, Config config,
+            WebDavClient client, File normalDest, boolean replaceExisting, int generation) {
+        String remotePreview = PreviewCloud.previewRemotePath(config.getRemoteRoot(),
+                pending.remotePath);
+        if (remotePreview == null) {
+            return null;
+        }
+        File staged = null;
+        OriginalStore.Record registered = null;
+        try {
+            sweepStaleStaging(normalDest);
+            staged = stageBesideDestination(normalDest);
+            if (!PreviewCloud.fetchPreview((path, file) -> client.get(path, file, -1L),
+                    remotePreview, staged, pending.size)) {
+                return null;
+            }
+            // 载荷闸门先过：内容不像预览（全 0、签名不符）时绝不登记，避免把注册表写脏
+            DownloadedPayloadGate.Verdict verdict =
+                    DownloadedPayloadGate.inspect(staged, normalDest, 0L);
+            if (!verdict.ok()) {
+                Logger.i("event=preview_only_miss remote=" + remotePreview
+                        + " reason=payload_" + verdict.wire());
+                return null;
+            }
+            CaptureTime previewCaptureTime = resolveCaptureTime(pending, config, normalDest, staged);
+            String digest = sha256(staged);
+            long previewLength = staged.length();
+            OriginalStore.Record record = mOriginalStore.registerPreviewOnlyRestore(config,
+                    pending.target, pending.remotePath, pending.size, normalDest, previewLength,
+                    digest, InplaceSlimPolicy.targetFormat(normalDest.getName()));
+            if (record == null) {
+                Logger.i("event=preview_only_miss remote=" + remotePreview
+                        + " reason=registry_rejected");
+                return null;
+            }
+            registered = record;
+            ensureWorkCurrent(config, generation);
+            publishStagedFile(staged, normalDest, replaceExisting);
+            staged = null;
+            // 字节已经换成预览、注册表也已经是预览态：此后任何失败都不该再撤销登记
+            registered = null;
+            try {
+                setModificationTime(normalDest, previewCaptureTime.mtimeMs);
+            } catch (Throwable ignored) {
+                // 时间戳只是外观：改不动不属于"恢复失败"，不能因此把刚发布的预览丢掉
+                Logger.i("event=preview_only_mtime_miss remote=" + remotePreview);
+            }
+            return new PreviewOnlyRestore(remotePreview, normalDest, digest, previewCaptureTime);
+        } catch (Throwable failure) {
+            Logger.i("event=preview_only_miss remote=" + remotePreview + " reason=" + failure);
+            revertPreviewRegistration(config, registered, normalDest);
+            return null;
+        } finally {
+            if (staged != null && staged.exists()) {
+                staged.delete();
+            }
+        }
+    }
+
+    /**
+     * 预览已经登记、但字节没换成预览就失败时的止损。
+     *
+     * <p>不撤销的后果：调用方接着去下整份原图，而登记走 {@code merge(old, incoming)}，
+     * 新的 ORIGINAL 覆盖不了旧的 INPLACE_PREVIEW —— 磁盘上是完整原图、上传闸门却永远拦住它。
+     * 撤销的前提是目标路径上**不是**我们那张预览（发布失败就是没换上去），因此只在"文件根本不存在"
+     * 或"长度已经等于远端登记的原图长度"时才动手；其它情况宁可继续保守拦住上传，也不能把
+     * 一张来路不明的字节放行成"原图"去覆盖云端。
+     */
+    private void revertPreviewRegistration(Config config, OriginalStore.Record registered,
+            File destination) {
+        if (registered == null) {
+            return;
+        }
+        try {
+            if (destination.exists() && destination.length() != registered.originalLength) {
+                Logger.w("event=preview_only_revert_skipped remote=" + registered.remotePath
+                        + " local_bytes=" + destination.length()
+                        + " original=" + registered.originalLength);
+                return;
+            }
+            if (mOriginalStore.revertPreviewOnlyRestore(config, registered, destination) != null) {
+                Logger.i("event=preview_only_revert remote=" + registered.remotePath);
+            }
+        } catch (Throwable ignored) {
+            Logger.i("event=preview_only_revert_failed remote=" + registered.remotePath);
+        }
+    }
+
+    /** 预览直下并发布成功后交给收尾任务的事实（与原地瘦身的 {@code InplaceAttempt} 同一角色）。 */
+    private static final class PreviewOnlyRestore {
+        final String remotePath;
+        final File destination;
+        final String digest;
+        final CaptureTime captureTime;
+
+        PreviewOnlyRestore(String remotePath, File destination, String digest,
+                CaptureTime captureTime) {
+            this.remotePath = remotePath;
+            this.destination = destination;
+            this.digest = digest;
+            this.captureTime = captureTime == null ? CaptureTime.UNKNOWN : captureTime;
         }
     }
 
@@ -3131,7 +3452,8 @@ public final class DownloadQueue {
         File primaryRoot = new File(PRIMARY_STORAGE_ROOT);
         File mirrorRoot = new File(MIRROR_ROOT);
         if (!Config.LAYOUT_ALBUM.equals(layout) || !isSafeRelativePath(relativePath)) {
-            return DownloadDestinationPolicy.mirrorDecision(new File(mirrorRoot, relativePath));
+            return normalizeDecision(
+                    DownloadDestinationPolicy.mirrorDecision(new File(mirrorRoot, relativePath)));
         }
         File album = new File(primaryRoot, relativePath);
         OriginalStore.Record record = registry == null ? null : registry.get(remotePath);
@@ -3140,16 +3462,16 @@ public final class DownloadQueue {
         }
         if (record == null) {
             // 完全没登记：远端相对路径就是唯一线索，相册里那份同名文件是别的东西才分流
-            return DownloadDestinationPolicy.fromRelativePath(relativePath, primaryRoot,
-                    mirrorRoot, remoteSize, null, false, false, -1L);
+            return normalizeDecision(DownloadDestinationPolicy.fromRelativePath(relativePath,
+                    primaryRoot, mirrorRoot, remoteSize, null, false, false, -1L));
         }
         // 相册里那份同名文件是本记录登记过的副本（原地瘦身预览）：写回它，不另存镜像
         boolean albumIsRegisteredDerived = album.isFile()
                 && mOriginalStore.isRegisteredDerivedPath(record, album);
         boolean remoteOnly = record.getLocalState() == OriginalStore.LocalState.REMOTE_ONLY;
-        return DownloadDestinationPolicy.fromRelativePath(relativePath, primaryRoot, mirrorRoot,
-                remoteSize, record.originalLocalPath, albumIsRegisteredDerived, remoteOnly,
-                record.originalLength);
+        return normalizeDecision(DownloadDestinationPolicy.fromRelativePath(relativePath, primaryRoot,
+                mirrorRoot, remoteSize, record.originalLocalPath, albumIsRegisteredDerived, remoteOnly,
+                record.originalLength));
     }
 
     /**
@@ -3171,9 +3493,9 @@ public final class DownloadQueue {
             return DownloadDestinationPolicy.albumDecision(albumDestination);
         }
         boolean remoteOnly = record.getLocalState() == OriginalStore.LocalState.REMOTE_ONLY;
-        return DownloadDestinationPolicy.fromRelativePath(relative,
+        return normalizeDecision(DownloadDestinationPolicy.fromRelativePath(relative,
                 new File(PRIMARY_STORAGE_ROOT), mirrorRoot, record.originalLength,
-                record.originalLocalPath, false, remoteOnly, record.originalLength);
+                record.originalLocalPath, false, remoteOnly, record.originalLength));
     }
 
     /**
