@@ -54,6 +54,28 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- P2.9：模块自己的 CloudMediaProvider（PoC，仅 API 33+ 生效，见 provider 类的 onCreate）。
+             为什么要有它：OS4 把"云端库"收进了系统 Photo Picker 的 cloud provider 模型，相册内部的
+             hook 一旦随实现变化消失，这里是唯一一条不依赖相册实现的对外接口。
+
+             readPermission 是系统 MediaProvider 才持有的签名级权限 —— 也就是说只有 Picker 的后端
+             能查进来，第三方应用查不了，我们不需要在 provider 里再判调用方。
+
+             exported 必须为 true：调用方是另一个进程（系统的 MediaProvider），
+             这也是 AOSP 对 cloud provider 的既有要求。
+             这个 provider 跑在模块自己的进程里，读不到相册的 remote prefs，数据来源是
+             files/cloudmedia/index.jsonl + 一个内置演示项，真机实验步骤见类注释。 -->
+        <provider
+            android:name=".provider.WebDavCloudMediaProvider"
+            android:authorities="com.tongluosao.gallerysync.cloudmedia"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:readPermission="com.android.providers.media.permission.MANAGE_CLOUD_MEDIA_PROVIDERS">
+            <intent-filter>
+                <action android:name="android.content.action.CLOUD_MEDIA_PROVIDER" />
+            </intent-filter>
+        </provider>
     </application>
 
 </manifest>
