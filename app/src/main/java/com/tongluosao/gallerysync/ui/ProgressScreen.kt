@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.calculateEndPadding
@@ -36,6 +37,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.tongluosao.gallerysync.R
+import com.tongluosao.gallerysync.core.NativeControlAction
+import com.tongluosao.gallerysync.core.NativeStatusUiState
+import com.tongluosao.gallerysync.core.WebDavQuota
 import kotlinx.coroutines.delay
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Card
@@ -73,12 +77,16 @@ private val RowProgressHeight = 4.dp
 private val SummaryProgressHeight = 8.dp
 
 /**
- * 进度页：上半「上传」、下半「下载」，两块结构完全一样。
+ * 进度页：上半「上传」、下半「下载」，两块结构完全一样（与 OS1/OS3 的 ProgressScreen 对齐）。
  *
  * <p>为什么要分块：上传是"把本机照片推到 WebDAV"，下载是"把云端原图拉回平板"，
  * 两条链路各走各的队列、各占各的带宽。以前把下载挤成上传卡旁边的一栏，用户既看不出
  * 谁在动，也没地方挂其中一边的整体速度。现在两块各占约一半、各自滚动，
  * 数据不同但渲染走同一个 [ProgressBlock]，字号、进度条、间距天然一致。
+ *
+ * <p>OS4 起引擎是 mgs-native：{@code /status v2} 能给出逐项条目时，两块的数据都来自原生
+ * 队列（文件名 + 每张图自己的进度条 + 实时速度 + 上传/下载各自的总进度条）；
+ * 没有原生队列（旧引擎/引擎没起）时回退到广播帧的 [ProgressModel] 视图。
  *
  * <p>**不给任何行加变暗、模糊、退场之类的效果** —— 用户明确说不要了，普通进度条即可。
  */
@@ -87,7 +95,24 @@ fun ProgressContent(
     progress: ProgressModel,
     innerPadding: PaddingValues,
     scrollBehavior: ScrollBehavior,
-    onRequestMediaPermission: () -> Unit
+    onRequestMediaPermission: () -> Unit,
+    /** 远端容量（RFC 4331）；null = 还没问到/服务器不答 */
+    quota: WebDavQuota.Quota? = null,
+    /** 是否填了服务器地址。没填时不显示"远端容量：未知"，那只是噪音 */
+    quotaConfigured: Boolean = false,
+    /**
+     * 催一下远端容量。由页面自己按 1Hz 走时钟时调用，**节流在模型里**
+     * （见 [SettingsModel.refreshQuotaIfStale]）：这里不判断 60 秒，免得把缓存规则写进渲染层。
+     */
+    onRefreshQuota: () -> Unit = {},
+    /**
+     * 原生引擎状态（/status v2）：非 null 且引擎报了队列时，两块都用原生数据画；
+     * 不传就是纯广播视图，旧调用点与预览不受影响。
+     */
+    native: NativeStatusUiState? = null,
+    /** 控制面最近一次操作的状态；只有 [native] 里有下载队列时会被画出来 */
+    controlState: NativeControlModel.UiState = NativeControlModel.UiState(),
+    onControl: (NativeControlAction, String?) -> Unit = { _, _ -> }
 ) {
     val state = progress.ui
     // 1Hz 走时钟：数据新鲜度只能在时间轴上判，而帧本身只带发送时刻；速度窗口也靠它滑动
@@ -96,6 +121,8 @@ fun ProgressContent(
         while (true) {
             delay(1_000L)
             now = System.currentTimeMillis()
+            // 跟着进度页的时钟走：页面不在前台时不会有这一次调用，也就不会白问 PROPFIND
+            onRefreshQuota()
         }
     }
     val stale = state.received && now - state.timestamp > STALE_MS
@@ -107,14 +134,20 @@ fun ProgressContent(
     val uploadRows = state.uploads
     val downloadRows = state.downloads
 
+    // /status v2 是 OS4 的第一数据源；旧引擎（api<2）或引擎没起时回退到广播帧视图
+    val nativeView = remember(native?.status) { NativeDownloads.of(native?.status) }
+    val nativeActive = native != null && nativeView.available
+    val uploadLane = if (nativeActive) nativeView.upload else null
+    val downloadLane = if (nativeActive) nativeView.download else null
+
     // 折叠状态按块各存一份：展开上传不该把下载也展开。转屏后要留在原样
     var uploadExpanded by rememberSaveable { mutableStateOf(false) }
     var downloadExpanded by rememberSaveable { mutableStateOf(false) }
 
-    val (uploadWeight, downloadWeight) = ProgressSections.blockWeights(
-        uploadRows.size,
-        downloadRows.size
-    )
+    // 高度分配看"实际要画多少行"：原生队列的行数优先，否则按广播帧的任务数
+    val uploadCount = uploadLane?.rows?.size ?: uploadRows.size
+    val downloadCount = downloadLane?.rows?.size ?: downloadRows.size
+    val (uploadWeight, downloadWeight) = ProgressSections.blockWeights(uploadCount, downloadCount)
     val direction = LocalLayoutDirection.current
     Column(
         modifier = Modifier
@@ -133,13 +166,32 @@ fun ProgressContent(
         if (!progress.mediaPermission) {
             PermissionBanner(onRequestMediaPermission)
         }
-        if (!progress.everReceived) {
-            NoticeLine(stringResource(R.string.progress_no_data))
-        } else if (stale) {
-            NoticeLine(stringResource(R.string.progress_stale))
+        if (native != null && !nativeActive) {
+            // 引擎在，但没有可画的队列：说明清原因（没连上/旧版/没开），别让页面空着
+            NoticeLine(
+                stringResource(
+                    when (NativeDownloads.hint(native.status)) {
+                        NativeDownloads.Hint.OFFLINE -> R.string.native_dl_offline
+                        NativeDownloads.Hint.OLD_ENGINE -> R.string.native_dl_old_engine
+                        else -> R.string.native_dl_absent
+                    }
+                )
+            )
+        } else if (!nativeActive) {
+            // 纯广播视图才报"没数据/过期"：有原生队列时这两句是噪音
+            if (!progress.everReceived) {
+                NoticeLine(stringResource(R.string.progress_no_data))
+            } else if (stale) {
+                NoticeLine(stringResource(R.string.progress_stale))
+            }
+            if (state.unhealthy) {
+                NoticeLine(stringResource(R.string.progress_unhealthy), error = true)
+            }
         }
-        if (state.unhealthy) {
-            NoticeLine(stringResource(R.string.progress_unhealthy), error = true)
+        // 远端容量：与上传/下载方向无关（服务器就一个盘），所以放在页面级提示里，
+        // 不塞进任何一块的汇总卡 —— 那样看起来像是"这一块的速度/剩余"的一部分
+        if (quotaConfigured) {
+            NoticeLine(quotaText(quota))
         }
 
         ProgressBlock(
@@ -158,7 +210,8 @@ fun ProgressContent(
                 null
             },
             // 没内容就不参与分配高度：空区块按内容高，另一边拿走剩下的空间
-            modifier = if (uploadRows.isEmpty()) Modifier else Modifier.weight(uploadWeight)
+            modifier = if (uploadCount == 0) Modifier else Modifier.weight(uploadWeight),
+            nativeLane = uploadLane
         )
         ProgressBlock(
             title = stringResource(R.string.progress_download_section),
@@ -171,7 +224,20 @@ fun ProgressContent(
             expanded = downloadExpanded,
             onToggleExpanded = { downloadExpanded = !downloadExpanded },
             footerNote = null,
-            modifier = if (downloadRows.isEmpty()) Modifier else Modifier.weight(downloadWeight)
+            modifier = if (downloadCount == 0) Modifier else Modifier.weight(downloadWeight),
+            nativeLane = downloadLane,
+            // 原生下载队列的控制按钮挂在下载汇总卡里：暂停/恢复/重试失败项/立即下载
+            nativeActions = if (downloadLane != null && nativeView.enabled) {
+                {
+                    NativeLaneActions(
+                        view = nativeView,
+                        controlState = controlState,
+                        onControl = onControl
+                    )
+                }
+            } else {
+                null
+            }
         )
     }
 }
@@ -179,8 +245,13 @@ fun ProgressContent(
 /**
  * 一个区块：标题 + 汇总卡 + 逐项列表，上传与下载共用这一个 composable。
  *
- * <p>[section] 决定汇总卡上的数字，[rows] 决定列表，两者来自同一个方向 —— 这里不认识
- * "上传"或"下载"，只认识"一份汇总 + 一列任务"，所以两块的眼睛看过去必须长得一样。
+ * <p>[section] 决定广播视图的汇总数字，[rows] 决定广播视图的列表，
+ * 两者来自同一个方向 —— 这里不认识"上传"或"下载"，
+ * 只认识"一份汇总 + 一列任务"，所以两块的眼睛看过去必须长得一样。
+ *
+ * <p>[nativeLane] 非 null 时改用原生队列：汇总卡换成 [NativeLaneSummaryCard]
+ * （总进度条 + 已完成/总数 + 实时速度，下载车道再带控制按钮），逐项列表换成
+ * [NativeTransferRow]（文件名 + 状态徽标 + 每张图自己的进度条）。
  *
  * <p>列表里的行数超过阈值就折叠：默认只留进行中的前几项与最近完成的几项，
  * 折叠按钮放在滚动区**外面**，滚到列表底部也还能点。
@@ -197,11 +268,22 @@ private fun ProgressBlock(
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     footerNote: String?,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    nativeLane: NativeDownloads.LaneView? = null,
+    /** 汇总卡里的额外控件（下载车道的暂停/恢复/重试/立即下载） */
+    nativeActions: (@Composable () -> Unit)? = null
 ) {
-    val fold = ProgressSections.fold(rows, expanded)
     Column(modifier = modifier.fillMaxWidth()) {
         SmallTitle(text = title)
+        if (nativeLane != null) {
+            NativeBlock(
+                lane = nativeLane,
+                emptyText = emptyText,
+                actions = nativeActions
+            )
+            return@Column
+        }
+        val fold = ProgressSections.fold(rows, expanded)
         // 一条数据都没有时整张汇总卡都不出现：半屏一张"已完成 0 / 0 项 · 0%"的卡片
         // 就是用户说的那种无意义空态，那时只有下面那句"暂无进行中的…"
         if (section.totalItems > 0 || section.totalBytes > 0L) {
@@ -209,14 +291,7 @@ private fun ProgressBlock(
         }
         if (rows.isEmpty()) {
             // 空态只说一句"暂无进行中的…"，不报"0 项/0 B"这种没信息的数字。
-            // 不加 weight：之前它在半屏高的盒子里垂直居中，两句"暂无"之间隔着一整屏空白，
-            // 看着像页面坏了。现在紧贴标题，和下面的区块连成一段。
-            Text(
-                text = emptyText,
-                style = MiuixTheme.textStyles.footnote1,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                modifier = Modifier.padding(start = HintMargin, end = ScreenMargin, top = SectionGap)
-            )
+            EmptyLine(emptyText)
             return@Column
         }
         LazyColumn(
@@ -268,7 +343,51 @@ private fun ProgressBlock(
 }
 
 /**
- * 区块的汇总卡：已完成/总数、百分比、进度条、总速度、剩余项与剩余时间。
+ * 原生队列版的一块：总览卡（总进度条 + 已完成/总数 + 实时速度 + 下载控制） + 每张图一行。
+ *
+ * <p>行不折叠：原生 {@code items[]} 只报最近 N 条，本来就是短的；再叠一层折叠
+ * 会让"重试失败项"和列表里的失败行对不上号。
+ */
+@Composable
+private fun ColumnScope.NativeBlock(
+    lane: NativeDownloads.LaneView,
+    emptyText: String,
+    actions: (@Composable () -> Unit)? = null
+) {
+    if (lane.hasTotals || lane.rows.isNotEmpty()) {
+        NativeLaneSummaryCard(
+            lane = lane,
+            speedBps = lane.speedBps,
+            actions = actions
+        )
+    }
+    if (lane.rows.isEmpty()) {
+        EmptyLine(emptyText)
+        return
+    }
+    LazyColumn(
+        modifier = Modifier
+            .weight(1f)
+            .fillMaxWidth()
+            .overScrollVertical(),
+        contentPadding = PaddingValues(top = SectionGap, bottom = BottomSpace),
+        verticalArrangement = Arrangement.spacedBy(BlockGap)
+    ) {
+        items(
+            lane.rows,
+            key = { it.pathHash + ":" + (it.state ?: "") + ":" + (it.updatedAt ?: 0L) }
+        ) { row ->
+            NativeTransferRow(
+                row = row,
+                lane = lane.lane,
+                modifier = Modifier.animateItem()
+            )
+        }
+    }
+}
+
+/**
+ * 区块的汇总卡（广播帧视图）：已完成/总数、百分比、进度条、总速度、剩余项与剩余时间。
  *
  * <p>四行信息固定在同一个顺序上（条数 → 条 → 速度 → 剩多少），上下两块因此可以
  * 直接对比着看；数字不成立时整行让位，不留一个空标签。
@@ -539,6 +658,49 @@ private fun NoticeLine(text: String, error: Boolean = false) {
     )
 }
 
+/** 空态/提示那行字：紧贴标题，不占垂直空间，也不报"0 项/0 B"这种没信息的数字 */
+@Composable
+private fun EmptyLine(text: String) {
+    Text(
+        text = text,
+        style = MiuixTheme.textStyles.footnote1,
+        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        modifier = Modifier.padding(start = HintMargin, end = ScreenMargin, top = SectionGap)
+    )
+}
+
+/**
+ * 远端容量的那一行字。
+ *
+ * <p>三种状态各自说清楚，不拿 0 冒充"不知道"：两个值都问到了报「远端可用 X / 总量 Y」、
+ * 只有可用报「远端可用 X」、只有已用报「远端已用 X」、一个都没有报「远端容量：未知」。
+ * **绝不编一个数字**。
+ */
+@Composable
+private fun quotaText(quota: WebDavQuota.Quota?): String {
+    if (quota == null) {
+        return stringResource(R.string.progress_remote_quota_unknown)
+    }
+    val available = quota.availableBytes
+    val total = quota.totalBytes()
+    return when {
+        available >= 0L && total > 0L -> stringResource(
+            R.string.progress_remote_quota,
+            formatBytes(available),
+            formatBytes(total)
+        )
+        available >= 0L -> stringResource(
+            R.string.progress_remote_quota_available,
+            formatBytes(available)
+        )
+        quota.hasUsed() -> stringResource(
+            R.string.progress_remote_quota_used,
+            formatBytes(quota.usedBytes)
+        )
+        else -> stringResource(R.string.progress_remote_quota_unknown)
+    }
+}
+
 /**
  * 人类可读的字节数。进度页上"12345678 字节"没有意义，用户只关心 11.8 MB 还是 1.2 GB。
  * 用 1024 进制并保留一位小数；小于 1KB 时直接给整数，避免出现 "0.0 KB"。
@@ -559,3 +721,4 @@ internal fun formatBytes(bytes: Long): String {
     }
     return String.format("%.1f %s", value, units[unit])
 }
+

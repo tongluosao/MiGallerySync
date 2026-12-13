@@ -30,6 +30,9 @@ class SlimActivity : ComponentActivity() {
 
     private val model = SlimModel()
 
+    /** P2.8 的自动压图步骤：与主界面共用一套实现，两个入口行为一致 */
+    private val staging = SlimStagingModel()
+
     private val backCallback = object : OnBackPressedCallback(true) {
         override fun handleOnBackPressed() {
             leave()
@@ -47,9 +50,14 @@ class SlimActivity : ComponentActivity() {
                 val state by model.state.collectAsState()
                 SlimScreen(
                     state = state,
-                    onStart = { concurrency -> model.requestStart(this@SlimActivity, concurrency) },
+                    onStart = { concurrency ->
+                        staging.start(this@SlimActivity) {
+                            model.requestStart(this@SlimActivity, concurrency)
+                        }
+                    },
                     onStop = { model.requestStop(this@SlimActivity) },
-                    onBack = { leave() }
+                    onBack = { leave() },
+                    staging = staging.state
                 )
             }
         }
@@ -65,6 +73,11 @@ class SlimActivity : ComponentActivity() {
     override fun onStop() {
         model.stop(this)
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        staging.close()
     }
 
     /**
