@@ -28,6 +28,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -201,6 +202,22 @@ public final class WebDavClient {
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
                     + "<propfind xmlns=\"DAV:\"><prop><getcontentlength/><resourcetype/>"
                     + "<getlastmodified/></prop></propfind>";
+    /**
+     * RFC 4331 配额查询的请求体。
+     *
+     * <p>只问配额这两个属性：列目录那套 {@link #PROPFIND_BODY} 会被服务器当作普通 PROPFIND
+     * 处理，响应里既没有 quota 属性，还要多传一份 resourcetype/lastmodified。
+     *
+     * <p>前缀 {@code D:} 是任务书里给的形状，但 XML 命名空间必须显式声明
+     * （{@code xmlns:D="DAV:"}）—— 裸用未声明的前缀在严格服务器上会被判 400，
+     * 那样"某些服务器看不到容量"就会变成一个假缺陷。声明一次只多几十字节。
+     */
+    private static final String QUOTA_BODY =
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                    + "<D:propfind xmlns:D=\"DAV:\"><D:prop><D:quota-available-bytes/>"
+                    + "<D:quota-used-bytes/></D:prop></D:propfind>";
+    /** 配额响应的留存上限：一个 propstat 几百字节，64KB 足够，又不会为它留出列目录那种额度 */
+    private static final int QUOTA_BODY_LIMIT = 64 * 1024;
     /** 命名空间前缀由服务器决定（OpenList 用 D:，别的用 d: 或没有），只认标签名 */
     private static final Pattern CONTENT_LENGTH = Pattern.compile(
             "<[A-Za-z0-9]*:?getcontentlength[^>]*>\\s*(\\d+)", Pattern.CASE_INSENSITIVE);
@@ -244,6 +261,20 @@ public final class WebDavClient {
     private volatile Socket mPendingSocket;
     private OutputStream mOut;
     private BufferedReader mReader;
+
+    /**
+     * 只给"上传前探测"那条连接用的元数据读超时覆盖（毫秒，0 = 不覆盖，走
+     * {@link WebDavTimeoutPolicy} 的 90 秒预算）。
+     *
+     * <p>为什么需要（真机 2026-12，平板 824d7c6a）：探测在 {@link UploadQueue} 里有硬截止，
+     * 而 {@code Future.cancel(true)} **打断不了阻塞中的 socket 读** —— 线程会一直卡到元数据
+     * 那个 90 秒读超时（还要换连接重试一次，最坏 180 秒）。探测池只有一两条线程，一条慢
+     * PROPFIND 就等于整池卡死。把探测连接的读超时压到"硬截止 + 一点余量"（九十秒 → 十秒），
+     * 池线程就会在 worker 放弃之后一两秒内自己超时退出，把线程还给池子。
+     *
+     * <p>只能由探测那条连接自己设置：上传/复核/账本自检都靠 90 秒那份预算跑慢后端。
+     */
+    private volatile int mMetaReadTimeoutMs;
 
     /**
      * 解析结果的缓存。
@@ -985,8 +1016,13 @@ public final class WebDavClient {
 
     private PutResult putWithDirFallback(String remotePath, File file, byte[] body)
             throws IOException {
+        return putWithDirFallback(remotePath, file, body, 0L);
+    }
+
+    private PutResult putWithDirFallback(String remotePath, File file, byte[] body,
+            long uploadMtimeMs) throws IOException {
         String target = resolveFilePath(remotePath, true, false);
-        Res res = send("PUT", target, file, body, false);
+        Res res = send("PUT", target, file, body, false, -1, 0, null, null, uploadMtimeMs);
         if (res.code == 404 || res.code == 409) {
             String parent = parentOf(target);
             if (!parent.isEmpty()) {
@@ -995,7 +1031,8 @@ public final class WebDavClient {
                 String canonicalParent = resolveCollectionPath(parent, true, true);
                 if (canonicalParent != null) {
                     target = joinPath(canonicalParent, leafName(target));
-                    res = send("PUT", target, file, body, false);
+                    res = send("PUT", target, file, body, false, -1, 0, null, null,
+                            uploadMtimeMs);
                 }
             }
         }
@@ -1056,10 +1093,52 @@ public final class WebDavClient {
 
     /** Send a file and return the server's canonical parent path for subsequent verification. */
     public String putSendResolved(String remotePath, File localFile) throws IOException {
-        PutResult result = putWithDirFallback(remotePath, localFile, null);
-        Logger.d("event=put_response code=" + result.response.code + " bytes=" + localFile.length());
+        return putSendResolved(remotePath, localFile, 0L);
+    }
+
+    /**
+     * 上传文件，并把"这份字节原本属于何时"一起告诉服务器。
+     *
+     * <p>为什么必须带上：服务器只记得"什么时候收到的"，{@code getlastmodified} 因此等于上传
+     * 时刻（真机审计 5507 个截屏里只有 2 个对得上文件名时间）。下次换机/重下时，这就是唯一
+     * 还在远端的时间线索之一。{@code X-OC-MTime} 与 {@code Last-Modified} 都发；是否真的生效
+     * 由调用方 PROPFIND 回读校验（见 {@link #lastModifiedOf}）。
+     *
+     * @param modifiedMs 本地文件原始 mtime（毫秒）；≤0 表示不知道，此时不加时间头
+     */
+    public String putSendResolved(String remotePath, File localFile, long modifiedMs)
+            throws IOException {
+        PutResult result = putWithDirFallback(remotePath, localFile, null, modifiedMs);
+        Logger.d("event=put_response code=" + result.response.code + " bytes=" + localFile.length()
+                + " mtime=" + modifiedMs);
         requireSuccess(result.response, "PUT", result.path);
         return result.path;
+    }
+
+    /**
+     * 回读一个远端对象自己的 {@code getlastmodified}。
+     *
+     * <p>上传侧用它验证时间头到底有没有被服务器采纳；下载侧用它作为"旁车与注册表都没有"时
+     * 的最后一层参考 —— 但**绝不默认采信**：服务器时间通常就是上传时刻。
+     *
+     * @return 毫秒时间戳；对象不存在返回 -1，无法解析返回 0（两者都不该被当成有效时间）
+     */
+    public long lastModifiedOf(String remotePath) throws IOException {
+        Res prop = propfind(remotePath, 0);
+        if (prop == null) {
+            return -2L;
+        }
+        if (prop.code == 404 || (prop.body != null && NOT_FOUND_STATUS.matcher(prop.body).find())) {
+            return -1L;
+        }
+        if (prop.code != 207 || prop.body == null) {
+            return -2L;
+        }
+        Matcher lastMod = LAST_MODIFIED.matcher(prop.body);
+        if (!lastMod.find()) {
+            return 0L;
+        }
+        return parseHttpDate(lastMod.group(1));
     }
 
     /**
@@ -1484,7 +1563,7 @@ public final class WebDavClient {
             socket.setSoTimeout(READ_TIMEOUT_BASE);
             OutputStream out = mOut;
             out.write(requestHead("GET", host, port, target, null, null, 0L, -1, null, null,
-                    "bytes=0-0", true));
+                    "bytes=0-0", true, 0L));
             out.flush();
             Head head = readHead();
             if (head.code == 301 || head.code == 302 || head.code == 303
@@ -2110,6 +2189,49 @@ public final class WebDavClient {
         return size < 0L ? 0L : size;
     }
 
+    /**
+     * RFC 4331 配额查询：PROPFIND Depth 0 问根集合的 {@code quota-available-bytes} /
+     * {@code quota-used-bytes}。
+     *
+     * <p>为什么是 Depth 0：配额属于集合本身，Depth 1/Infinity 会把整棵目录树的属性都拉一遍，
+     * 在大相册上就是几 MB 的响应加十几秒等待 —— 而这里只要两个数字。
+     *
+     * <p><b>这条路径绝不抛异常</b>，理由与"进度页上的一行参考信息"相称：
+     * <ul>
+     *   <li>服务器不实现配额（404/403/405/501）是常态，不是故障，返回空即可；</li>
+     *   <li>响应被代理截断、回了一页 HTML 错误页、字段是空的，都按"问不到"处理；</li>
+     *   <li>连接层失败（超时/断连/DNS）同样吞掉并记一行 debug 日志：上传、下载、
+     *       进度帧都不能因为"容量没问到"而中断或变慢。</li>
+     * </ul>
+     *
+     * <p>复用本实例的 keep-alive 连接，所以调用方应当持有一个自己的客户端
+     * （或与其它探测共用），用完 {@link #close()}，别让 socket 一直挂在相册进程里。
+     *
+     * @return 解析出的配额；任何"问不到/认不出"的情况都返回 {@link Optional#empty()}
+     */
+    public Optional<WebDavQuota.Quota> quota() {
+        try {
+            Res res = send("PROPFIND", "/", null,
+                    QUOTA_BODY.getBytes(StandardCharsets.UTF_8), true, 0, QUOTA_BODY_LIMIT,
+                    null, null);
+            if (res == null) {
+                return Optional.empty();
+            }
+            if (res.code != 207 && res.code != 200) {
+                // 404/403/405/501 = 这台服务器不答配额；5xx 也只是一次没问到，都留给下一个 TTL 周期
+                Logger.d("event=quota_unsupported code=" + res.code);
+                return Optional.empty();
+            }
+            Optional<WebDavQuota.Quota> parsed = WebDavQuota.parse(res.body);
+            Logger.d("event=quota_query code=" + res.code + " parsed=" + parsed.isPresent());
+            return parsed;
+        } catch (Throwable t) {
+            // 连 Logger 都可能被宿主运行环境搞坏，兜到 Throwable 为止：配额永远不该冒泡
+            Logger.d("event=quota_query_failed detail=" + t.getMessage());
+            return Optional.empty();
+        }
+    }
+
     /** Unknown/404 sizes never authorize a skip; only a positive exact size does. */
     static boolean hasExactSize(long remoteSize, long expectedSize) {
         return expectedSize > 0L && remoteSize == expectedSize;
@@ -2344,6 +2466,14 @@ public final class WebDavClient {
         }
     }
 
+    /** 反向：把毫秒时间戳写成 RFC 1123 的 GMT 串（Last-Modified 头用）。 */
+    static String httpDate(long epochMs) {
+        SimpleDateFormat format = new SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'",
+                Locale.US);
+        format.setTimeZone(java.util.TimeZone.getTimeZone("GMT"));
+        return format.format(new Date(epochMs));
+    }
+
     /**
      * 把 PROPFIND 里的 href 还原成"这个目录下的一项"，不属于这个目录就返回 null。
      *
@@ -2524,6 +2654,20 @@ public final class WebDavClient {
     private Res send(String method, String remotePath, File file, byte[] body,
             boolean readBody, int depth, int bodyCap, String destination, String overwrite)
             throws IOException {
+        return send(method, remotePath, file, body, readBody, depth, bodyCap, destination,
+                overwrite, 0L);
+    }
+
+    /**
+     * 与上一个同参，额外带"这次 PUT 的文件原本属于何时"（毫秒，0 表示不带时间头）。
+     *
+     * <p>只走 PUT：时间头是上传语义的一部分，其它方法带上没有意义，还会让请求头多一份
+     * 与服务器无关的承诺。
+     */
+    private Res send(String method, String remotePath, File file, byte[] body,
+            boolean readBody, int depth, int bodyCap, String destination, String overwrite,
+            long uploadMtimeMs)
+            throws IOException {
         URL url = new URL(mBaseUrl + encodePath(remotePath));
         String host = url.getHost();
         int port = url.getPort() == -1 ? url.getDefaultPort() : url.getPort();
@@ -2543,11 +2687,14 @@ public final class WebDavClient {
         while (true) {
             try {
                 return exchange(method, host, port, target, file, body, length, readBody, depth,
-                        bodyCap, destination, overwrite);
+                        bodyCap, destination, overwrite, uploadMtimeMs);
             } catch (IOException e) {
                 dropConnection();
                 failedAttempts++;
+                // 有硬截止的调用方（探测）不重试：它的池线程必须尽快还回去，
+                // 再试一次只会让"被一条慢 PROPFIND 占住"的时间翻倍
                 if (e instanceof SocketTimeoutException
+                        && mMetaReadTimeoutMs <= 0
                         && WebDavTimeoutPolicy.shouldRetryAfterTimeout(method, failedAttempts)) {
                     Logger.w("event=meta_retry method=" + method + " attempt=" + failedAttempts
                             + " timeout_ms=" + WebDavTimeoutPolicy.META_READ_TIMEOUT_MS);
@@ -2638,14 +2785,14 @@ public final class WebDavClient {
 
     private Res exchange(String method, String host, int port, String target,
             File file, byte[] body, long length, boolean readBody, int depth, int bodyCap,
-            String destination, String overwrite)
+            String destination, String overwrite, long uploadMtimeMs)
             throws IOException {
         Socket socket = connect(host, port);
         socket.setSoTimeout(readTimeoutFor(method, length));
         try {
             OutputStream out = mOut;
             byte[] headBytes = requestHead(method, host, port, target, file, body, length,
-                    depth, destination, overwrite);
+                    depth, destination, overwrite, null, true, uploadMtimeMs);
             // 留一份"这次到底请求了哪个 URL、用哪个方法"的证据，供 verify_failed 打印
             mLastRequestLine = method + " len=" + length + " depth=" + depth;
             out.write(headBytes);
@@ -2675,9 +2822,24 @@ public final class WebDavClient {
      * 真实耗时（PC 实测同服务器 PROPFIND 冷启动 6.8 秒，而这里按字节算只有 30 秒）。
      * 判定与重试规则见 {@link WebDavTimeoutPolicy}。
      */
-    private static int readTimeoutFor(String method, long bodyLength) {
+    private int readTimeoutFor(String method, long bodyLength) {
+        int override = mMetaReadTimeoutMs;
+        if (override > 0 && WebDavTimeoutPolicy.isMetadataMethod(method)) {
+            return override;
+        }
         return WebDavTimeoutPolicy.readTimeoutMs(method, bodyLength,
                 READ_TIMEOUT_BASE, READ_TIMEOUT_PER_BYTE_MS, READ_TIMEOUT_MAX);
+    }
+
+    /**
+     * 给这条连接上的**元数据请求**单独指定读超时（毫秒，0 = 恢复默认策略）。
+     *
+     * <p>只有上传前的探测连接该调用它：见 {@link #mMetaReadTimeoutMs} 的说明。
+     * 覆盖值同时也是"元数据超时换连接重试一次"的关闭开关 —— 已经有了硬截止的调用方
+     * 不需要在池线程里再赌一次（那只会让线程晚一倍时间才被释放）。
+     */
+    public void setMetaReadTimeoutMs(int timeoutMs) {
+        this.mMetaReadTimeoutMs = Math.max(timeoutMs, 0);
     }
 
     private Res readResponse(String method, boolean readBody) throws IOException {
@@ -3591,12 +3753,12 @@ public final class WebDavClient {
         // 带 Range 的旧调用方一律 close：它们读完（或读一半）就把连接扔了，边界不可信。
         // 想复用连接的调用方（直链探测）显式传 keep-alive。
         return requestHead(method, host, port, target, file, body, length, depth,
-                destination, overwrite, range, range == null);
+                destination, overwrite, range, range == null, 0L);
     }
 
     private byte[] requestHead(String method, String host, int port, String target,
             File file, byte[] body, long length, int depth, String destination,
-            String overwrite, String range, boolean keepAlive) {
+            String overwrite, String range, boolean keepAlive, long uploadMtimeMs) {
         StringBuilder sb = new StringBuilder(256);
         sb.append(method).append(' ').append(target).append(" HTTP/1.1\r\n")
                 .append("Host: ").append(hostHeader(host, port)).append("\r\n")
@@ -3618,6 +3780,13 @@ public final class WebDavClient {
         } else if ("PUT".equals(method)) {
             sb.append("Content-Length: ").append(length).append("\r\n")
                     .append("Content-Type: ").append(contentType(file)).append("\r\n");
+            if (uploadMtimeMs > 0L) {
+                // 时间随字节一起交给服务器：X-OC-MTime 是 Nextcloud/ownCloud 的事实标准，
+                // Last-Modified 是 WebDAV 里唯一被普遍接受的"这个对象属于何时"。
+                // 两条都发、都不保证生效 —— 生效与否由上传侧 PROPFIND 回读校验（见 UploadQueue）。
+                sb.append("X-OC-MTime: ").append(uploadMtimeMs / 1000L).append("\r\n")
+                        .append("Last-Modified: ").append(httpDate(uploadMtimeMs)).append("\r\n");
+            }
         } else if ("MOVE".equals(method) || "COPY".equals(method)) {
             // Destination 是**绝对 URL**（RFC 4918 要求），且其中的路径必须已百分号转义 ——
             // 调用方传进来的就已经是转义好的完整 URL
