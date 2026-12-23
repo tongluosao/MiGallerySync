@@ -141,6 +141,8 @@ void append_upload_json(std::string& out, const QueueStatus& queue) {
     append_int(out, queue.bytes_total);
     out += ",\"speed_bps\":";
     append_int(out, queue.speed_bps);
+    out += ",\"post_processing\":";
+    append_int(out, queue.post_processing);
     out += '}';
 }
 
@@ -204,6 +206,12 @@ std::string transfer_item_json(const TransferItemStatus& item) {
     if (!name.empty()) {
         out += ",\"name\":";
         append_json_string(out, name);
+    }
+    // t2: local thumbnail path hint (loopback /status only; validated, never
+    // derived from untrusted log data). Omitted when empty or unsafe.
+    if (!item.rel.empty() && status_rel_ok(item.rel)) {
+        out += ",\"rel\":";
+        append_json_string(out, item.rel);
     }
     out += ",\"size\":";
     append_int(out, item.size);
@@ -479,9 +487,32 @@ void StatusStore::clear_slim() {
     slim_json_.clear();
 }
 
+void StatusStore::set_meta(const std::string& json) {
+    std::lock_guard<std::mutex> lock(mu_);
+    meta_json_ = json;
+    has_meta_ = true;
+}
+
+void StatusStore::clear_meta() {
+    std::lock_guard<std::mutex> lock(mu_);
+    has_meta_ = false;
+    meta_json_.clear();
+}
+
+void StatusStore::set_preview_provider(std::function<std::string()> provider) {
+    std::lock_guard<std::mutex> lock(mu_);
+    preview_provider_ = std::move(provider);
+}
+
+void StatusStore::set_meta_provider(std::function<std::string()> provider) {
+    std::lock_guard<std::mutex> lock(mu_);
+    meta_provider_ = std::move(provider);
+}
+
 StatusStore::Snapshot StatusStore::snapshot() const {
     Snapshot snap;
     QueueCountersFn counters;
+    std::function<std::string()> meta_provider, preview_provider;
     {
         std::lock_guard<std::mutex> lock(mu_);
         snap.pid = pid_;
@@ -510,7 +541,19 @@ StatusStore::Snapshot StatusStore::snapshot() const {
         snap.p26_json = p26_json_;
         snap.has_slim = has_slim_;
         snap.slim_json = slim_json_;
+        snap.has_meta = has_meta_;
+        snap.meta_json = meta_json_;
+        meta_provider = meta_provider_;
+        preview_provider = preview_provider_;
         counters = queue_counters_;
+    }
+    if (preview_provider) snap.preview_json = preview_provider();
+    if (meta_provider) {
+        std::string live = meta_provider();
+        if (!live.empty()) {
+            snap.has_meta = true;
+            snap.meta_json = std::move(live);
+        }
     }
     if (counters) {
         QueueStatus queue;
@@ -731,6 +774,15 @@ std::string build_status_json(const StatusStore::Snapshot& snapshot,
         out += ",\"slim\":";
         out += snapshot.slim_json;
     }
+    // mgs-meta/2 counters: additive, no paths or credentials.
+    if (!snapshot.preview_json.empty()) {
+        out += ",\"mi_preview_guard\":";
+        out += snapshot.preview_json;
+    }
+    if (snapshot.has_meta) {
+        out += ",\"meta\":";
+        out += snapshot.meta_json;
+    }
     out += '}';
     return out;
 }
@@ -774,9 +826,44 @@ std::string build_items_json(const std::vector<TransferItemStatus>& items) {
     return body;
 }
 
+bool status_rel_ok(const std::string& rel) {
+    if (rel.empty() || rel.size() > 512) return false;
+    if (rel.front() == '/' || rel.back() == '/') return false;
+    if (rel.compare(0, 5, "DCIM/") != 0) return false;
+    // Strict UTF-8 validation plus control/backslash rejection, segment by
+    // segment (no empty, "." or ".." components; no drive-relative tricks).
+    size_t i = 0;
+    while (i < rel.size()) {
+        const size_t slash = rel.find('/', i);
+        const size_t end = slash == std::string::npos ? rel.size() : slash;
+        if (end == i) return false;
+        if (end - i == 1 && rel[i] == '.') return false;
+        if (end - i == 2 && rel[i] == '.' && rel[i + 1] == '.') return false;
+        for (size_t k = i; k < end; ++k) {
+            const unsigned char c = static_cast<unsigned char>(rel[k]);
+            if (c == '\\' || c < 0x20 || c == 0x7f) return false;
+            if (c < 0x80) continue;
+            size_t need = 0;
+            if ((c & 0xe0) == 0xc0) need = 1;
+            else if ((c & 0xf0) == 0xe0) need = 2;
+            else if ((c & 0xf8) == 0xf0) need = 3;
+            else return false;
+            if (k + need >= end) return false;
+            for (size_t m = 1; m <= need; ++m) {
+                if ((static_cast<unsigned char>(rel[k + m]) & 0xc0) != 0x80) return false;
+            }
+            k += need;
+        }
+        if (slash == std::string::npos) break;
+        i = slash + 1;
+    }
+    return true;
+}
+
 std::vector<TransferItemStatus> merge_transfer_items(
         const std::vector<QueueItemStatus>& upload,
-        const std::vector<TransferItemStatus>& download, size_t limit) {
+        const std::vector<TransferItemStatus>& download, size_t limit,
+        bool include_rel) {
     // 0 means "no rows" (the caller distinguishes absent ?limit from limit=0);
     // the default is applied by the route, not here.
     if (limit == 0) return {};
@@ -794,18 +881,40 @@ std::vector<TransferItemStatus> merge_transfer_items(
         row.attempts = item.attempts;
         row.reason = item.error;
         row.updated_at = item.updated_at;
+        if (include_rel) row.rel = item.rel;
         merged.push_back(std::move(row));
     }
     for (const TransferItemStatus& item : download) {
         TransferItemStatus row = item;
         if (row.dir != "upload") row.dir = "download";
+        if (!include_rel) row.rel.clear();
         merged.push_back(std::move(row));
     }
+    // t7: active/needs-attention rows first so finished uploads/downloads
+    // cannot evict them from the /status window. Priority: active/uploading;
+    // failed/conflict/quarantined; pending/retry/planned; post_processing;
+    // done/skip/skipped. Within a priority deterministic: newest updated_at,
+    // then dir, path_hash, name, state, reason. High limits sort the same way
+    // before truncating.
+    auto priority = [](const std::string& state) {
+        if (state == "active" || state == "uploading") return 0;
+        if (state == "failed" || state == "conflict" || state == "quarantined") return 1;
+        if (state == "pending" || state == "retry" || state == "planned") return 2;
+        if (state == "post_processing") return 3;
+        if (state == "done" || state == "skip" || state == "skipped") return 4;
+        return 2;
+    };
     std::stable_sort(merged.begin(), merged.end(),
-                     [](const TransferItemStatus& a, const TransferItemStatus& b) {
+                     [&](const TransferItemStatus& a, const TransferItemStatus& b) {
+                         const int pa = priority(a.state);
+                         const int pb = priority(b.state);
+                         if (pa != pb) return pa < pb;
                          if (a.updated_at != b.updated_at) return a.updated_at > b.updated_at;
                          if (a.dir != b.dir) return a.dir < b.dir;
-                         return a.path_hash < b.path_hash;
+                         if (a.path_hash != b.path_hash) return a.path_hash < b.path_hash;
+                         if (a.name != b.name) return a.name < b.name;
+                         if (a.state != b.state) return a.state < b.state;
+                         return a.reason < b.reason;
                      });
     if (merged.size() > limit) merged.resize(limit);
     return merged;
@@ -1014,7 +1123,8 @@ namespace {
 
 bool control_action_allowed(const std::string& action) {
     return action == "pause" || action == "resume" || action == "retry" ||
-           action == "download_now" || action == "slim_now" || action == "restore_original";
+           action == "download_now" || action == "slim_now" || action == "restore_original" ||
+           action == "meta_backfill";
 }
 
 // Absolute media path for restore_original: no relative segments, no doubled
@@ -1157,8 +1267,11 @@ std::string handle_http_request(const StatusStore& store, const std::string& raw
             if (request.query.find("limit=") != std::string::npos) {
                 limit = static_cast<size_t>(parse_queue_limit(request.query));
             }
+            // t2: rel (local thumbnail path hint) is served ONLY to loopback
+            // callers; remote /status requests never see it.
             const std::vector<TransferItemStatus> items =
-                    merge_transfer_items(store.queue_items(), snap.download_items, limit);
+                    merge_transfer_items(store.queue_items(), snap.download_items, limit,
+                                         context.loopback);
             return build_http_response(200, build_status_json(snap, items));
         }
         if (request.path == "/queue") {

@@ -8,7 +8,11 @@ import android.os.StatFs;
 
 import com.tongluosao.gallerysync.core.Config;
 import com.tongluosao.gallerysync.core.InplaceSlimPolicy;
+import com.tongluosao.gallerysync.core.JpegExifWriter;
 import com.tongluosao.gallerysync.core.Logger;
+import com.tongluosao.gallerysync.core.MetaRestore;
+import com.tongluosao.gallerysync.core.MetaV2;
+import com.tongluosao.gallerysync.core.MetaV2Support;
 import com.tongluosao.gallerysync.core.OriginalStore;
 import com.tongluosao.gallerysync.core.RemoteSuppress;
 import com.tongluosao.gallerysync.core.TakeoverPlanner;
@@ -786,8 +790,17 @@ public final class MetadataRestoreJob {
         if (!isCurrent(target)) return new ItemResult(item.row, "cancelled", "job_stopped");
 
         File restored = store.restoreOriginal(config, record, original);
-        if (!restored.isFile() || restored.length() != record.originalLength) {
+        // A verified post-EXIF local copy can have a different length from the remote raw.
+        if (!restored.isFile()) {
             return new ItemResult(item.row, "failed", "restore_verification_failed");
+        }
+        if (!isCurrent(target)) return new ItemResult(item.row, "cancelled", "job_stopped");
+
+        // 规格 §10：落地后按侧车恢复文件级元数据（EXIF/mtime）与相册行字段（只填空）。
+        // 恢复失败保留已校验原图并标 failed，可由下一轮重试（可重试，不删除原图）。
+        String metaFailure = restoreSidecarMeta(context, config, item, record, restored);
+        if (!metaFailure.isEmpty()) {
+            return new ItemResult(item.row, "failed", metaFailure);
         }
         if (!isCurrent(target)) return new ItemResult(item.row, "cancelled", "job_stopped");
 
@@ -833,6 +846,120 @@ public final class MetadataRestoreJob {
         // when Gallery's stored file identity still reflects the slim/derived bytes.
         return new ItemResult(item.row, cleanupFailure.isEmpty() ? "success" : "partial",
                 cleanupFailure, repairs.copies, repairs.rows, cleanedDuplicates);
+    }
+
+    /**
+     * mgs-meta/2 侧车恢复（规格 §10.1/§10.3/§10.5）。返回空串表示成功/无需恢复/侧车缺失
+     * （旧行为）；返回失败原因表示原图已保留但元数据未完成，调用方标 failed 可重试。
+     */
+    private String restoreSidecarMeta(Context context, Config config, RequestItem item,
+            OriginalStore.Record record, File restored) {
+        if (config == null || !config.isMetaRestoreEnabled()) return "";
+        // enabled=false only stops writing/backfill; reading v2 sidecars on restore still works
+        // (restore_enabled gates the restore itself, J9).
+        WebDavClient client = null;
+        try {
+            if (!config.isReady()) return "";
+            File dataDir = context != null ? context.getFilesDir() : null;
+            client = new WebDavClient(config.getBaseUrl(), config.getUsername(),
+                    config.getPassword());
+            File tmpDir = context != null ? new File(context.getCacheDir(), "remote_meta") : null;
+            MetaV2Support support = new MetaV2Support(client, config.getRemoteRoot(),
+                    MetaV2Support.stateFile(dataDir), tmpDir,
+                    OriginalStore.targetKey(config));
+            MetaV2Support.ReadResult read = support.read(record.remotePath);
+            String sha = record.sha256;
+            long len = restored.length();
+            String currentSha = MetaV2.sha256Of(restored);
+            boolean rawOriginal = currentSha != null && currentSha.equalsIgnoreCase(record.sha256)
+                    && restored.length() == record.originalLength;
+            boolean alreadyRestored = false;
+            if (!rawOriginal && currentSha != null) {
+                String[] ld = MetaV2Support.readLocalDigest(dataDir, record.target,
+                        record.remotePath, record.sha256);
+                if (ld != null && ld.length > 0 && ld[0] != null
+                        && ld[0].equalsIgnoreCase(currentSha)) {
+                    long l = 0L;
+                    if (ld.length > 1 && ld[1] != null) {
+                        try {
+                            l = Long.parseLong(ld[1]);
+                        } catch (NumberFormatException ignored) {
+                            l = 0L;
+                        }
+                    }
+                    alreadyRestored = l <= 0L || l == restored.length();
+                }
+            }
+            if (!rawOriginal && !alreadyRestored) return "restore_verification_failed";
+            if ("failed".equals(read.status)) {
+                Logger.w("event=meta_restore_failed rel_hash=" + relHash(config, record.remotePath)
+                        + " reason=" + (read.reason == null ? "io" : read.reason));
+                return "meta_restore_failed";
+            }
+            if (read.envelope == null || !read.envelope.ok()) return "";
+            MetaRestore.FileOutcome outcome;
+            if (alreadyRestored) {
+                outcome = MetaRestore.applyToRestored(restored, restored.getName(),
+                        record.originalLength, sha, read.bytes, 0L,
+                        java.util.TimeZone.getDefault(), true, config.isMetaRestoreEnabled());
+            } else {
+                outcome = MetaRestore.applyBytes(restored, restored.getName(), len, sha,
+                        read.bytes, new JpegExifWriter(), 0L,
+                        java.util.TimeZone.getDefault(), true, config.isMetaRestoreEnabled());
+            }
+            String postSha = null;
+            if (outcome.fileWritten && dataDir != null) {
+                // EXIF bytes changed: persist the post-write digest immediately even when a later
+                // step fails, so the next restore attempt accepts the restored local original and
+                // never reports "unrecognized local bytes" (F12).
+                postSha = MetaRestore.persistPostWriteDigest(restored, sha, record.target,
+                        record.remotePath, dataDir);
+            }
+            if ("failed".equals(outcome.status)) {
+                Logger.w("event=meta_restore_failed rel_hash=" + relHash(config, record.remotePath)
+                        + " reason=" + outcome.reason);
+                return "meta_restore_failed";
+            }
+            if (!"ok".equals(outcome.status)) return "";
+            MetaV2 meta = read.envelope.meta;
+            String finalSha = postSha != null ? postSha : (alreadyRestored ? currentSha : sha);
+            if ((outcome.fileWritten || alreadyRestored) && finalSha != null
+                    && dataDir != null) {
+                MetaV2Support.recordLocalDigest(dataDir, record.target, record.remotePath,
+                        sha, finalSha, restored.length());
+            }
+            Logger.i("event=meta_applied rel_hash=" + relHash(config, record.remotePath)
+                    + " kind=" + meta.kind + " fields=" + (outcome.applied.isEmpty()
+                            ? "none" : outcome.applied));
+            if (meta.gallery != null || meta.hasTaken()) {
+                ScannerIngest ingest = new ScannerIngest(mLoader);
+                boolean dbOk = ingest.applySidecarGallery(restored, item.row, record.sha1,
+                        meta.gallery, meta.hasTaken() ? meta.takenMs : 0L);
+                if (!dbOk) {
+                    Logger.w("event=meta_restore_failed rel_hash="
+                            + relHash(config, record.remotePath) + " reason=row_update");
+                    return "meta_restore_failed";
+                }
+            }
+            return "";
+        } catch (Throwable t) {
+            Logger.w("event=meta_restore_failed rel_hash=" + relHash(config,
+                    record.remotePath) + " reason=io");
+            return "meta_restore_failed";
+        } finally {
+            if (client != null) client.close();
+        }
+    }
+
+    private static String relHash(Config config, String remotePath) {
+        String rel = null;
+        if (config != null) {
+            rel = com.tongluosao.gallerysync.core.RemoteHashes.relativeOf(config.getRemoteRoot(),
+                    remotePath);
+            if (rel != null && rel.startsWith("/")) rel = rel.substring(1);
+            if (rel != null && rel.isEmpty()) rel = null;
+        }
+        return MetaRestore.pathHash(rel == null ? String.valueOf(remotePath) : rel);
     }
 
     /**

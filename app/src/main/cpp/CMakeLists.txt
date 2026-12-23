@@ -37,6 +37,7 @@ add_library(mgsnative SHARED
         slim_ledger.cpp
         slim_engine.cpp
         heif_exif.cpp
+        media_scan.cpp
         media_time.cpp
         preview_guard.cpp     # P2.9 Xiaomi-native preview upload guard
         preview_cloud.cpp     # P2.9 .mgs-previews cloud mirror (both directions)
