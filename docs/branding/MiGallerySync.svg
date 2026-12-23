@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="512" height="512">
+  <title>MiGallerySync</title>
+  <defs>
+    <linearGradient id="sky" x1="35%" y1="0%" x2="65%" y2="100%">
+      <stop stop-color="#329FFE"/>
+      <stop offset="1" stop-color="#4541E4"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#sky)" d="M128 0C181 0 209 0 232 23S256 75 256 128s-1 82-24 105-51 23-104 23-81 0-104-23S0 181 0 128 1 46 24 23 75 0 128 0Z"/>
+  <g fill="#FFFFFF">
+    <path fill="none" stroke="#FFFFFF" stroke-width="17" stroke-linecap="round" d="M50 116A79 79 0 0 1 181 69"/>
+    <path d="M182 42q5-5 7 2l11 42q1 7-6 6l-43-8q-7-2-2-7Z"/>
+  </g>
+  <g fill="#8FFFE8">
+    <path fill="none" stroke="#8FFFE8" stroke-width="17" stroke-linecap="round" d="M206 140A79 79 0 0 1 75 187"/>
+    <path d="M74 214q-5 5-7-2L56 170q-1-7 6-6l43 8q7 2 2 7Z"/>
+  </g>
+  <circle cx="103" cy="106" r="13" fill="#FFFFFF"/>
+  <path fill="#FFFFFF" d="M83 148l16-18q5-5 10 0l7 7 23-28q6-7 13 0l26 38q5 8-5 8H88q-11 0-5-7Z"/>
+</svg>
