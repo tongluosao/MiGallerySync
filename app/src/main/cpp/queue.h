@@ -10,14 +10,19 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <map>
+#include <memory>
+#include <thread>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "capture_guard.h"
 #include "dav.h"
 #include "guard.h"
 #include "meta_snapshot.h"
+#include "origin_ledger.h"
 #include "slim_ledger.h"
 
 namespace mgs {
@@ -26,7 +31,7 @@ namespace preview {
 class MiPreviewGuard;
 }
 
-enum class ItemState { Pending, Uploading, Ok, Skip, Fail };
+enum class ItemState { Pending, Uploading, PostProcessing, Ok, Skip, Fail };
 const char* item_state_name(ItemState state);
 
 struct QueueItemView {
@@ -70,12 +75,56 @@ class DavOps {
     // Opens local_abs read-only; cancel is polled between chunks.
     virtual DavResult put(const std::string& url, const std::string& local_abs, int64_t size,
                           std::atomic<bool>* cancel) = 0;
+    // t2 two-phase PUT seam: put_begin() sends the request head and the whole
+    // body and returns WITHOUT waiting for the server's final response. When
+    // the body was fully sent and the final response is still outstanding,
+    // *handle is non-null and result.bytes_sent == size; the owner may hand the
+    // handle to a background post-processing thread and call put_finish() later.
+    // The default keeps the single-phase contract: it forwards to put() and
+    // leaves *handle null, so the queue finalizes the item inline as before.
+    class PutHandle {
+      public:
+        virtual ~PutHandle() = default;
+    };
+    virtual DavResult put_begin(const std::string& url, const std::string& local_abs,
+                               int64_t size, std::atomic<bool>* cancel,
+                               std::unique_ptr<PutHandle>* handle) {
+        if (handle) handle->reset();
+        return put(url, local_abs, size, cancel);
+    }
+    // Waits for the final response of a put_begin() handle. Consumes the handle.
+    virtual DavResult put_finish(std::unique_ptr<PutHandle> handle,
+                                 std::atomic<bool>* cancel) {
+        (void)handle;
+        (void)cancel;
+        return DavResult{0, "no_handle", -1, "", ""};
+    }
     // Optional live progress seam for put(): (local_abs, sent_in_this_attempt,
     // total). Called from the PUT worker thread after each chunk. Non-pure and
     // defaulted to a no-op so host-test doubles keep compiling; the production
     // implementation installs it once, before the first put().
     virtual void set_put_progress(PutProgressFn fn) { (void)fn; }
+    // A length probe alone cannot distinguish an accepted PUT from a stale
+    // same-sized object. Verify before journaling success or publishing metadata.
+    virtual bool verify_uploaded(const std::string& url, int64_t size, const std::string& sha,
+                                 std::atomic<bool>* cancel) = 0;
     virtual DavResult mkcol(const std::string& url) = 0;
+    // mgs-meta/2 small-object GET/PUT (sidecar bodies only, <= max_bytes).
+    // Non-pure with an "unsupported" default so existing host doubles keep
+    // compiling; the production implementation handles GET 200/404 and PUT
+    // with MKCOL of the .mgs-meta parent (405 tolerated). Result.status is the
+    // HTTP status; code carries a short transport code or "" on success.
+    virtual DavResult get_small(const std::string& url, size_t max_bytes, std::string* body) {
+        (void)url;
+        (void)max_bytes;
+        (void)body;
+        return DavResult{0, "unsupported", -1, "", ""};
+    }
+    virtual DavResult put_small(const std::string& url, const std::string& body) {
+        (void)url;
+        (void)body;
+        return DavResult{0, "unsupported", -1, "", ""};
+    }
 };
 
 struct QueueClock {
@@ -106,12 +155,18 @@ struct QueueConfig {
     std::string storage_root = "/storage/emulated/0";
     std::string base_url;                 // "https://host[:port]" (no trailing '/')
     std::string remote_root = "/MiGallerySync";
-    int concurrency = 2;                  // clamped to 1..4
+    int concurrency = 3;                  // clamped to 1..8
     int max_files_per_run = 50;           // 0 = unlimited
     int64_t max_bytes_per_run = 0;        // 0 = unlimited
     bool wifi_only = true;
     bool overwrite = false;               // upload even when the remote size matches
+    // mgs-meta/2 upload-sidecar switch, injected from guard meta.enabled. When
+    // false, write_upload_sidecar skips with reason=meta_disabled (no PUT, no
+    // pendingMetaWrites entry); read-side restore is independent (§7.3).
+    bool meta_enabled = true;
     dav::Options dav_options;
+    int64_t recheck_id = 0;
+    bool scanned_only = false;
 };
 
 // Live upload progress: one sample per >=64 KiB or >=250 ms, and the speed
@@ -145,6 +200,10 @@ class Queue {
     struct Counters {
         int pending = 0;
         int uploading = 0;
+        // t2: uploads whose body reached 100% and whose response wait / verify /
+        // journal / meta snapshot now runs on the background post pool. These
+        // items are NOT counted in uploading; bytes_done already includes them.
+        int post_processing = 0;
         int done = 0;    // ok + skip
         int failed = 0;  // terminal failures
         int skipped = 0;  // v2: subset of done that was already in the cloud
@@ -173,7 +232,18 @@ class Queue {
 
     // Idempotent by path: an unchanged (size,mtime) record keeps its state, a
     // changed one resets to pending. Returns false only on a bad path/IO error.
+    // Match only durable queue entries for the current target/reset generation.
+    bool admit_known(const std::string& path, int64_t size, int64_t mtime);
     bool enqueue(const std::string& rel_path, int64_t size, int64_t mtime, std::string* err);
+
+    // OS4 progress: the upload lane reports only the CURRENT round, never the
+    // durable queue's 10k-item history. begin_session() clears every old mark
+    // and adopts unfinished items (they still run in this round); enqueue()
+    // marks new/changed items; completed history is not counted. The durable
+    // all-time counters()/items() remain for logs and /queue.
+    void begin_session();
+    Counters session_counters() const;
+    std::vector<QueueItemView> session_items() const;
 
     // Uploads ready items until the budget is hit, the queue drains, cancel is
     // set or SAFE_LOCK appears. Retries happen in place with backoff.
@@ -213,7 +283,17 @@ class Queue {
         int64_t live = 0;  // bytes of the current attempt (progress sink)
         int64_t ts = 0;
         bool in_flight = false;
+        // t2: an item retried from the post pool is re-picked by the scheduler
+        // but must not consume the run budget / attempted count twice.
+        bool budget_counted = false;
+        // True while this item belongs to the current upload round (runtime
+        // only; never persisted to queue.snap/jsonl).
+        int64_t recheck_id = 0;
+        bool session = false;
     };
+
+    Counters counters_locked(bool session_only) const;
+    std::vector<QueueItemView> items_locked(bool session_only) const;
 
     bool load_snapshot(std::string* err);
     bool replay_journal(std::string* err);
@@ -239,6 +319,29 @@ class Queue {
                              std::atomic<bool>* cancel);
     bool handle_failure(Item* item, int attempt, const std::string& code,
                         int64_t forced_delay_ms);
+    // t2 async post-processing (upload). A PostJob owns the still-outstanding
+    // PUT handle (if any) and runs on the background pool: wait for the server's
+    // response, verify via PROPFIND, late-landing recheck, journal + meta.
+    struct PostJob {
+        FileRevision revision{};
+        std::string path;
+        std::string url;
+        int64_t size = 0;
+        int64_t mtime = 0;
+        int attempt = 0;
+        bool mkcol_done = false;
+        std::string sha256;
+        DavResult result;
+        std::unique_ptr<DavOps::PutHandle> handle;
+        std::atomic<bool>* cancel = nullptr;
+        std::atomic<int>* uploaded = nullptr;
+        std::atomic<int>* failed = nullptr;
+    };
+    void enqueue_post(PostJob job);
+    void run_post(PostJob* job);
+    void post_fail(Item* item, PostJob* job, const std::string& code,
+                   int64_t forced_delay_ms = 0);
+    bool post_late_landing(Item* item, PostJob* job);
     void return_to_pending(Item* item, const char* reason);
     void cancel_attempt(Item* item, int attempt);
     void skip_item(Item* item, const char* reason);
@@ -256,6 +359,12 @@ class Queue {
     void capture_meta_snapshot(const std::string& rel_path, int64_t size, int64_t mtime,
                                const std::string& sha256);
     bool meta_config_ready();
+    // mgs-meta/2 (§7): write/refresh the remote sidecar after a verified upload.
+    // Never fails the upload: on failure the write is queued in
+    // metadata_v2_state.json pendingMetaWrites for the backfill worker.
+    void write_upload_sidecar(const std::string& rel_path, int64_t size, int64_t mtime,
+                              const std::string& sha256);
+    std::string meta_url(const std::string& rel_path) const;
     // Live PUT progress sink installed on dav_. Maps local_abs back to a queue
     // row, throttles to >=64 KiB or >=250 ms, and records the in-flight bytes.
     // Called from the PUT worker thread, never with mu_ held.
@@ -266,6 +375,9 @@ class Queue {
     int64_t now_ms() const;
     uint32_t next_random();
     bool cancel_requested(std::atomic<bool>* cancel) const;
+    // True when abs was landed by the module download lane at exactly size.
+    // Such files are excluded from uploads (they already exist on WebDAV).
+    bool origin_downloaded(const std::string& abs, int64_t size) const;
     // Single-host PUT gate: at most 2 concurrent PUTs even with 3-4 workers.
     bool acquire_put_slot(std::atomic<bool>* cancel);
     void release_put_slot();
@@ -292,6 +404,15 @@ class Queue {
     std::condition_variable put_cv_;
     int put_active_ = 0;
     static constexpr int kMaxPutPerHost = 2;
+    // t2 background post-processing pool (upload). Created per run() and
+    // drained/joined before run() returns, so no job outlives its atomics.
+    std::mutex post_mu_;
+    std::condition_variable post_cv_;
+    std::deque<PostJob> post_jobs_;
+    std::vector<std::thread> post_threads_;
+    bool post_stop_ = false;
+    std::atomic<int> post_outstanding_{0};
+    std::mutex rng_mu_;
     // Live progress throttle + speed window (guarded by mu_).
     mutable int64_t progress_at_ms_ = 0;
     mutable int64_t speed_at_ms_ = 0;
@@ -311,6 +432,9 @@ class Queue {
     preview::MiPreviewGuard* mi_guard_ = nullptr;
     std::mutex slim_mu_;
     slim::LedgerIndex slim_index_;
+    // Downloaded/recovered origin ledger (loaded in open(), read-only while the
+    // queue runs). Matches exact absolute path + size.
+    origin::Index origin_index_;
     bool slim_ledger_ok_ = true;
     int64_t slim_ledger_size_ = -1;
     int64_t slim_ledger_mtime_ = -1;

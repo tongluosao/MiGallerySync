@@ -59,6 +59,12 @@ public final class RemoteByteCheck {
      * @param expectedSha256 本地整份的 SHA-256；给 null 时自己算一遍本地文件
      * @return true 表示"字节逐字相同"（大文件是抽样相同的意义下）
      */
+    static boolean verifyComplete(WebDavClient client, String remotePath, long size,
+            String expectedSha256) throws IOException {
+        if (client == null || size <= 0 || !MetaV2.isSha256(expectedSha256)) return false;
+        return expectedSha256.equalsIgnoreCase(sha256OfRemote(client, remotePath, 0L, size, true));
+    }
+
     public static boolean verify(WebDavClient client, String remotePath, File local, long size,
             String expectedSha256) throws IOException {
         if (client == null || remotePath == null || remotePath.isEmpty()
@@ -115,16 +121,23 @@ public final class RemoteByteCheck {
     /** 读远端 {@code [offset, offset+length)} 并算 SHA-256；读到的字节数不对就当失败。 */
     static String sha256OfRemote(WebDavClient client, String remotePath, long offset, long length)
             throws IOException {
-        if (length <= 0L) {
-            return null;
-        }
-        WebDavClient.RangeResponse response =
-                client.streamRange(remotePath, offset, offset + length - 1L);
+        return sha256OfRemote(client, remotePath, offset, length, false);
+    }
+
+    private static String sha256OfRemote(WebDavClient client, String remotePath, long offset,
+            long length, boolean complete) throws IOException {
+        if (length <= 0L) return null;
+        WebDavClient.RangeResponse response = complete
+                ? client.streamOriginal(remotePath, length)
+                : client.streamRange(remotePath, offset, offset + length - 1L);
         if (response == null) {
             return null;
         }
         long expectedBytes = length;
-        try (InputStream in = response.body()) {
+        try (WebDavClient.RangeResponse owned = response; InputStream in = owned.body()) {
+            if (complete && response.statusCode == 206 &&
+                    (response.resourceLength != length || response.rangeEnd != length - 1)) return null;
+            if (complete && response.contentLength >= 0 && response.contentLength != length) return null;
             if (in == null) {
                 return null;
             }

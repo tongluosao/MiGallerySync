@@ -1,4 +1,5 @@
 #include "queue.h"
+#include "dav_verify.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -26,6 +27,7 @@
 #include "journal.h"
 #include "json_lite.h"
 #include "preview_guard.h"
+#include "sidecar_v2.h"
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -74,7 +76,7 @@ bool truncate_fd(int fd, uint64_t size) {
 #endif
 }
 
-bool stat_file(const std::string& path, int64_t* size, int64_t* mtime) {
+bool stat_file(const std::string& path, int64_t* size, int64_t* mtime, FileRevision* revision = nullptr) {
 #ifdef _WIN32
     struct _stat64 st;
     if (_stat64(path.c_str(), &st) != 0) return false;
@@ -82,9 +84,17 @@ bool stat_file(const std::string& path, int64_t* size, int64_t* mtime) {
     struct stat st;
     if (::stat(path.c_str(), &st) != 0) return false;
 #endif
+    if (revision) *revision = FileRevision::from(st);
     *size = static_cast<int64_t>(st.st_size);
     *mtime = static_cast<int64_t>(st.st_mtime);
     return true;
+}
+
+bool unchanged(const std::string& path, int64_t size, int64_t mtime, const FileRevision& initial) {
+    FileRevision current;
+    int64_t bytes, modified;
+    return stat_file(path, &bytes, &modified, &current) && bytes == size &&
+           modified == mtime && !(current != initial);
 }
 
 bool file_exists(const std::string& path) {
@@ -160,6 +170,7 @@ const char* state_text(ItemState state) {
     switch (state) {
         case ItemState::Pending: return "pending";
         case ItemState::Uploading: return "uploading";
+        case ItemState::PostProcessing: return "post_processing";
         case ItemState::Ok: return "ok";
         case ItemState::Skip: return "skip";
         case ItemState::Fail: return "fail";
@@ -169,6 +180,8 @@ const char* state_text(ItemState state) {
 
 ItemState parse_state(const std::string& text) {
     if (text == "uploading") return ItemState::Uploading;
+    // post_processing is runtime-only (never persisted as such): a crash while
+    // the post pool was running replays as pending.
     if (text == "ok") return ItemState::Ok;
     if (text == "skip") return ItemState::Skip;
     if (text == "fail") return ItemState::Fail;
@@ -359,33 +372,45 @@ class DavOpsImpl final : public DavOps {
 
     DavResult put(const std::string& url, const std::string& local_abs, int64_t size,
                   std::atomic<bool>* cancel) override {
+        std::unique_ptr<DavOps::PutHandle> handle;
+        DavResult out = put_begin(url, local_abs, size, cancel, &handle);
+        if (handle) return put_finish(std::move(handle), cancel);
+        return out;
+    }
+
+    DavResult put_begin(const std::string& url, const std::string& local_abs, int64_t size,
+                        std::atomic<bool>* cancel,
+                        std::unique_ptr<DavOps::PutHandle>* handle) override {
+        if (handle) handle->reset();
         dav::Url parsed;
         std::string err;
         if (!dav::parse_url(url, &parsed, &err)) return DavResult{0, "bad_url", -1, "", ""};
         apply_auth(&parsed);
         const int fd = ::open(local_abs.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) return DavResult{0, "local_gone", -1, "", ""};
-        dav::Options options = options_;
-        options.cancel = cancel;
-        PutProgressFn sink;
-        {
-            std::lock_guard<std::mutex> lock(progress_mu_);
-            sink = put_progress_;
+        dav::Options options = put_options(cancel, local_abs);
+        dav::PutBegin begin = dav::put_file_begin(parsed, fd, size, options);
+        DavResult out = to_dav_result(begin.result);
+        if (begin.session && handle) {
+            *handle = std::make_unique<PutHandleImpl>(std::move(begin.session), fd);
+            return out;
         }
-        options.progress = [cancel, sink, local_abs](int64_t sent, int64_t total) {
-            if (sink) sink(local_abs, sent, total);
-            return !(cancel && cancel->load());
-        };
-        const dav::Result result = dav::put_file(parsed, fd, size, options);
         ::close(fd);
-        DavResult out;
-        out.status = result.status;
-        out.code = result.error == dav::Error::Ok ? "" : dav::error_name(result.error);
-        out.sha256_hex = result.sha256_hex;
-        out.retry_after = result.head.header("Retry-After");
-        out.bytes_read = result.bytes_read;
-        out.bytes_sent = result.bytes_sent;
+        if (begin.session) {
+            // No handle requested: finish inline so the fd can be closed.
+            const dav::Result fin = dav::put_file_complete(std::move(begin.session), options);
+            return to_dav_result(fin);
+        }
         return out;
+    }
+
+    DavResult put_finish(std::unique_ptr<DavOps::PutHandle> handle,
+                         std::atomic<bool>* cancel) override {
+        auto* impl = static_cast<PutHandleImpl*>(handle.get());
+        if (!impl || !impl->session) return DavResult{0, "no_handle", -1, "", ""};
+        dav::Options options = put_options(cancel, std::string());
+        const dav::Result fin = dav::put_file_complete(std::move(impl->session), options);
+        return to_dav_result(fin);
     }
 
     void set_put_progress(PutProgressFn fn) override {
@@ -407,7 +432,114 @@ class DavOpsImpl final : public DavOps {
         return out;
     }
 
+    dav::Options small_options() const {
+        dav::Options o = options_;
+        o.connect_timeout_ms = 15000;
+        o.io_timeout_ms = 30000;
+        o.metadata_timeout_ms = 30000;
+        o.max_body_bytes = 64 * 1024;
+        o.cancel = nullptr;
+        o.progress = nullptr;
+        return o;
+    }
+
+    bool verify_uploaded(const std::string& url, int64_t size, const std::string& sha,
+                         std::atomic<bool>* cancel) override {
+        dav::Url parsed;
+        std::string err, actual;
+        if (sha.size() != 64 || !dav::parse_url(url, &parsed, &err)) return false;
+        apply_auth(&parsed);
+        auto options = options_;
+        options.cancel = cancel;
+        options.progress = nullptr;
+        return dav::read_original_digest(parsed, options, size, &actual, &err) && actual == sha;
+    }
+
+    DavResult get_small(const std::string& url, size_t max_bytes, std::string* body) override {
+        dav::Url parsed;
+        std::string err;
+        if (!dav::parse_url(url, &parsed, &err)) return DavResult{0, "bad_url", -1, "", ""};
+        apply_auth(&parsed);
+        dav::Request req;
+        req.method = "GET";
+        req.sidecar_get = true;
+        req.url = parsed;
+        dav::Options options = small_options();
+        dav::Result result = dav::request(req, options);
+        DavResult out;
+        out.status = result.status;
+        out.code = result.error == dav::Error::Ok ? "" : dav::error_name(result.error);
+        if (result.error == dav::Error::Ok && result.status == 200) {
+            if (result.body.size() > max_bytes) {
+                out.code = "too_large";
+                return out;
+            }
+            if (body) *body = result.body;
+        }
+        return out;
+    }
+
+    DavResult put_small(const std::string& url, const std::string& body) override {
+        dav::Url parsed;
+        std::string err;
+        if (!dav::parse_url(url, &parsed, &err)) return DavResult{0, "bad_url", -1, "", ""};
+        apply_auth(&parsed);
+        dav::Options options = small_options();
+        // Some providers create parents on PUT even if MKCOL is unsupported.
+        (void)dav::ensure_sidecar_parent(parsed, options);
+        dav::Request req;
+        req.method = "PUT";
+        req.url = parsed;
+        req.headers.emplace_back("Content-Type", "application/json");
+        req.body = body.data();
+        req.body_len = body.size();
+        const dav::Result result = dav::request(req, options);
+        DavResult out;
+        out.status = result.status;
+        out.code = result.error == dav::Error::Ok ? "" : dav::error_name(result.error);
+        out.bytes_sent = result.bytes_sent;
+        return out;
+    }
+
   private:
+    class PutHandleImpl final : public DavOps::PutHandle {
+      public:
+        PutHandleImpl(std::unique_ptr<dav::PutSession> s, int fd) : session(std::move(s)), fd_(fd) {}
+        ~PutHandleImpl() override {
+            if (fd_ >= 0) ::close(fd_);
+        }
+        std::unique_ptr<dav::PutSession> session;
+
+      private:
+        int fd_ = -1;
+    };
+
+    static DavResult to_dav_result(const dav::Result& result) {
+        DavResult out;
+        out.status = result.status;
+        out.code = result.error == dav::Error::Ok ? "" : dav::error_name(result.error);
+        out.sha256_hex = result.sha256_hex;
+        out.retry_after = result.head.header("Retry-After");
+        out.bytes_read = result.bytes_read;
+        out.bytes_sent = result.bytes_sent;
+        return out;
+    }
+
+    dav::Options put_options(std::atomic<bool>* cancel, const std::string& local_abs) {
+        dav::Options options = options_;
+        options.cancel = cancel;
+        PutProgressFn sink;
+        {
+            std::lock_guard<std::mutex> lock(progress_mu_);
+            sink = put_progress_;
+        }
+        options.progress = [cancel, sink, local_abs](int64_t sent, int64_t total) {
+            if (sink) sink(local_abs, sent, total);
+            return !(cancel && cancel->load());
+        };
+        return options;
+    }
+
     void apply_auth(dav::Url* url) const {
         if (user_.empty()) return;
         url->has_userinfo = true;
@@ -438,7 +570,7 @@ Queue::Queue(QueueConfig config, DavOps* dav, QueueClock* clock, QueueSleeper* s
              WifiCheck* wifi)
     : config_(std::move(config)), dav_(dav), clock_(clock), sleeper_(sleeper), wifi_(wifi) {
     if (config_.concurrency < 1) config_.concurrency = 1;
-    if (config_.concurrency > 4) config_.concurrency = 4;
+    if (config_.concurrency > 8) config_.concurrency = 8;
     data_dir_ = config_.data_dir;
     jsonl_path_ = join_path(data_dir_, "queue.jsonl");
     snap_path_ = join_path(data_dir_, "queue.snap");
@@ -458,7 +590,9 @@ Queue::~Queue() { close(); }
 int64_t Queue::now_ms() const { return clock_ ? clock_->now_ms() : 0; }
 
 uint32_t Queue::next_random() {
-    // xorshift32, seeded per queue; deterministic for tests.
+    // xorshift32, seeded per queue; deterministic for tests. Guarded: the
+    // scheduler and the post pool both draw jitter samples.
+    std::lock_guard<std::mutex> lock(rng_mu_);
     uint32_t x = rng_;
     x ^= x << 13;
     x ^= x >> 17;
@@ -570,13 +704,40 @@ std::string event_path(const std::string& path) {
 
 Queue::Counters Queue::counters() const {
     std::lock_guard<std::mutex> lock(mu_);
+    return counters_locked(false);
+}
+
+Queue::Counters Queue::session_counters() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return counters_locked(true);
+}
+
+bool Queue::origin_downloaded(const std::string& abs, int64_t size) const {
+    return origin::has_downloaded(origin_index_, abs, size);
+}
+
+void Queue::begin_session() {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto& kv : items_) {
+        Item& item = kv.second;
+        const bool live = item.state == ItemState::Pending || item.state == ItemState::Uploading ||
+                          item.state == ItemState::PostProcessing;
+        // Stale pending entries for files we downloaded ourselves are not part
+        // of this round and must not inflate its counters.
+        item.session = !config_.scanned_only && live && !origin_downloaded(local_abs(item.path), item.size);
+    }
+}
+
+Queue::Counters Queue::counters_locked(bool session_only) const {
     Counters next;
     int64_t live = 0;
     for (const auto& kv : items_) {
         const Item& item = kv.second;
+        if (session_only && !item.session) continue;
         switch (item.state) {
             case ItemState::Pending: ++next.pending; break;
             case ItemState::Uploading: ++next.uploading; break;
+            case ItemState::PostProcessing: ++next.post_processing; break;
             case ItemState::Ok: ++next.done; break;
             case ItemState::Skip:
                 ++next.done;
@@ -586,7 +747,9 @@ Queue::Counters Queue::counters() const {
         }
         // Real network traffic, kept even when the item ends as remote_same:
         // the bytes were already uploaded before the skip was detected.
-        next.bytes_sent += item.sent;
+        // t2: retries may re-send body bytes, but a single object can never
+        // contribute more than its size to the progress totals (no inflation).
+        next.bytes_sent += (item.size > 0 && item.sent > item.size) ? item.size : item.sent;
         live += item.live;
         next.bytes_total += item.size;
         if (item.ts > next.updated_at_ms) next.updated_at_ms = item.ts;
@@ -616,10 +779,20 @@ int64_t Queue::sample_speed_locked(int64_t now_ms_value, int64_t bytes_done) con
 
 std::vector<QueueItemView> Queue::items() const {
     std::lock_guard<std::mutex> lock(mu_);
+    return items_locked(false);
+}
+
+std::vector<QueueItemView> Queue::session_items() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return items_locked(true);
+}
+
+std::vector<QueueItemView> Queue::items_locked(bool session_only) const {
     std::vector<QueueItemView> out;
     out.reserve(items_.size());
     for (const auto& kv : items_) {
         const Item& item = kv.second;
+        if (session_only && !item.session) continue;
         QueueItemView view;
         view.path = item.path;
         view.size = item.size;
@@ -629,7 +802,7 @@ std::vector<QueueItemView> Queue::items() const {
         view.retry_at_ms = item.retry_at_ms;
         view.reason = item.reason;
         view.ts = item.ts;
-        view.progress = item.live;
+        view.progress = item.state == ItemState::PostProcessing ? item.size : item.live;
         view.name = dav::path_basename(item.path);
         out.push_back(std::move(view));
     }
@@ -691,7 +864,11 @@ bool Queue::compact_locked(std::string* err) {
         first = false;
         body += "{\"path\":\"" + journal_escape(item.path) + "\",\"size\":" +
                 std::to_string(item.size) + ",\"mtime\":" + std::to_string(item.mtime) +
-                ",\"state\":\"" + state_text(item.state) + "\",\"attempts\":" +
+                ",\"recheck_id\":" + std::to_string(item.recheck_id) +
+                ",\"state\":\"" +
+                        state_text(item.state == ItemState::PostProcessing ? ItemState::Pending
+                                                                           : item.state) +
+                        "\",\"attempts\":" +
                 std::to_string(item.attempts) + ",\"retry_at\":" +
                 std::to_string(item.retry_at_ms) + ",\"reason\":\"" +
                 journal_escape(item.reason) + "\",\"sha256\":\"" +
@@ -782,6 +959,7 @@ bool Queue::load_snapshot(std::string* err) {
         }
         Item item;
         item.path = path;
+        item.recheck_id = json_number(entry.find("recheck_id"), 0);
         item.size = json_number(entry.find("size"), 0);
         item.mtime = json_number(entry.find("mtime"), 0);
         item.state = parse_state(json_string(entry.find("state"), "pending"));
@@ -828,17 +1006,23 @@ bool Queue::replay_line(const std::string& line, bool* ok) {
         return it->second;
     };
     if (op_name == "enqueue") {
+        const int64_t generation = json_number(value.find("recheck_id"), 0);
         const int64_t size = json_number(value.find("size"), 0);
         const int64_t mtime = json_number(value.find("mtime"), 0);
         auto it = items_.find(rel);
         if (it == items_.end()) {
             Item item;
             item.path = rel;
+            item.recheck_id = generation;
             item.size = size;
             item.mtime = mtime;
             item.ts = json_number(value.find("ts"), 0);
             items_.emplace(rel, std::move(item));
-        } else if (it->second.size != size || it->second.mtime != mtime) {
+        } else if (it->second.size != size || it->second.mtime != mtime ||
+                   it->second.recheck_id != generation) {
+            it->second.recheck_id = generation;
+            it->second.sha256.clear();
+            it->second.remote_size = -1;
             it->second.size = size;
             it->second.mtime = mtime;
             it->second.state = ItemState::Pending;
@@ -943,6 +1127,7 @@ bool Queue::open(std::string* err) {
     close();
     std::lock_guard<std::mutex> lock(mu_);
     data_dir_ = config_.data_dir;
+    origin_index_.clear();
     if (data_dir_.empty()) {
         set_err(err, "queue data dir empty");
         return false;
@@ -991,6 +1176,15 @@ bool Queue::open(std::string* err) {
             engine_log(data_dir_.c_str(), "slim_ledger unavailable reason=%s", slim_err.c_str());
         }
     }
+    // Origin ledger: files landed by our download/restore/slim lanes must not be
+    // offered back to WebDAV. A missing ledger is empty; an unreadable one is
+    // ignored (fail open, uploads behave as before).
+    {
+        if (!origin::load_downloaded(data_dir_, &origin_index_)) {
+            origin_index_.clear();
+            engine_log(data_dir_.c_str(), "origin_ledger unavailable");
+        }
+    }
     return compact_locked(err);
 }
 
@@ -1002,6 +1196,7 @@ void Queue::close() {
         jsonl_fd_ = -1;
     }
     items_.clear();
+    origin_index_.clear();
     records_ = 0;
     unsynced_ = 0;
     {
@@ -1012,18 +1207,37 @@ void Queue::close() {
     }
 }
 
+bool Queue::admit_known(const std::string& path, int64_t size, int64_t mtime) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = items_.find(path);
+    if (it == items_.end()) return false;
+    Item& item = it->second;
+    if (item.size != size || item.mtime != mtime || item.recheck_id != config_.recheck_id)
+        return false;
+    // An atomic replacement can preserve both length and second-resolution mtime.
+    if (item.state == ItemState::Fail && item.reason == "local_changed") return false;
+    // Preserve retry deadlines and terminal failures until an explicit recheck.
+    if (item.state == ItemState::Pending) item.session = true;
+    return true;
+}
+
 bool Queue::enqueue(const std::string& rel_path, int64_t size, int64_t mtime, std::string* err) {
-    if (!valid_rel_path(rel_path)) {
-        set_err(err, "queue enqueue: invalid path");
+    if (!valid_rel_path(rel_path) || size <= 0) {
+        set_err(err, "queue enqueue: invalid path or empty source");
         return false;
     }
     std::lock_guard<std::mutex> lock(mu_);
     auto it = items_.find(rel_path);
     const bool is_new = it == items_.end();
-    const bool changed = !is_new && (it->second.size != size || it->second.mtime != mtime);
+    const bool changed = !is_new && ((it->second.state == ItemState::Fail &&
+                                     it->second.reason == "local_changed") || it->second.size != size || it->second.mtime != mtime ||
+                                     it->second.recheck_id != config_.recheck_id);
     if (!is_new && !changed) return true;
     Item& item = is_new ? items_[rel_path] : it->second;
+    const Item previous = item;
     if (is_new) item.path = rel_path;
+    item.recheck_id = config_.recheck_id;
+    item.session = true;
     item.size = size;
     item.mtime = mtime;
     item.state = ItemState::Pending;
@@ -1036,8 +1250,12 @@ bool Queue::enqueue(const std::string& rel_path, int64_t size, int64_t mtime, st
     item.ts = now_ms();
     const std::string line = "{\"op\":\"enqueue\"," + event_path(rel_path) + ",\"size\":" +
                              std::to_string(size) + ",\"mtime\":" + std::to_string(mtime) +
+                             ",\"recheck_id\":" + std::to_string(item.recheck_id) +
                              ",\"ts\":" + std::to_string(item.ts) + "}\n";
-    return append_event(line, err);
+    if (append_event(line, err)) return true;
+    if (is_new) items_.erase(rel_path);
+    else item = previous;
+    return false;
 }
 
 Queue::RemoteProbe Queue::probe_remote(const std::string& url, int64_t local_size,
@@ -1056,7 +1274,7 @@ Queue::RemoteProbe Queue::probe_remote(const std::string& url, int64_t local_siz
     const bool head_rejected = head.status == 403 || head.status == 405 || head.status == 501 ||
                                head_redirect;
     const bool head_no_length =
-            head.status >= 200 && head.status < 300 && head.content_length < 0;
+            head.status >= 200 && head.status < 300 && head.content_length <= 0;
     // A HEAD timeout/transport failure is not authoritative: right after a PUT
     // some servers stall HEAD (on-demand processing of the new object) while
     // PROPFIND answers immediately. Retrying the same HEAD would just burn
@@ -1130,9 +1348,22 @@ void Queue::process(Item* item, std::atomic<bool>* cancel, RunStats* stats,
     int64_t size = 0;
     int64_t mtime = 0;
     const std::string abs = local_abs(item->path);
-    if (!stat_file(abs, &size, &mtime)) {
+    FileRevision revision;
+    if (!stat_file(abs, &size, &mtime, &revision)) {
         terminal(item, "local_gone");
         ++*failed;
+        return;
+    }
+    // P2.8 / downloaded-origin exclusion: a file landed by the download,
+    // restore or slim lane is already on WebDAV. Never probe or PUT it again,
+    // even when it was queued before the origin ledger existed.
+    if (origin_downloaded(abs, size)) {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            item->session = false;
+        }
+        skip_item(item, "downloaded_origin");
+        ++*skipped;
         return;
     }
     // P2.9: the system gallery keeps a downscaled preview for some cloud photos.
@@ -1141,16 +1372,22 @@ void Queue::process(Item* item, std::atomic<bool>* cancel, RunStats* stats,
     // through a read-only snapshot (0 writes) and fails open: a database that
     // cannot be read never blocks a normal upload.
     if (mi_guard_ != nullptr) {
+        const int before = mi_guard_->misses();
         const char* mi_reason = mi_guard_->check(abs, size);
+        const int misses = mi_guard_->misses();
+        if (misses > before && (misses == 1 || misses % 512 == 0)) {
+            engine_log(data_dir_.c_str(), "event=mi_preview_guard_miss reason=%s count=%d",
+                       mi_guard_->last_error().empty() ? "no_row" : "lookup", misses);
+        }
         if (mi_reason != nullptr && mi_reason[0] != '\0') {
-            engine_log(data_dir_.c_str(), "event=upload_skip reason=%s path=%s size=%lld",
-                       mi_reason, item->path.c_str(), static_cast<long long>(size));
+            engine_log(data_dir_.c_str(), "event=upload_skip reason=%s size=%lld",
+                       mi_reason, static_cast<long long>(size));
             skip_item(item, mi_reason);
             ++*skipped;
             return;
         }
     }
-    if (size != item->size || mtime != item->mtime) {
+    if (size <= 0 || size != item->size || mtime != item->mtime) {
         // A P2.8 slim pass rewrites the file in place, so the queued
         // (size,mtime) no longer match. When the new bytes are the recorded
         // preview, skip instead of failing: the original is already uploaded.
@@ -1217,7 +1454,11 @@ void Queue::process(Item* item, std::atomic<bool>* cancel, RunStats* stats,
             continue;
         }
         if (probe.size_known) {
-            if (probe.size == item->size) {
+            if (probe.size == 0 && probe.via_propfind && item->size > 0) {
+                // HEAD alone may omit the length. Only a confirmed zero-length
+                // DAV object can be repaired without replacing a nonempty original.
+                log_remote_check(data_dir_, "propfind", 0, "empty_reupload");
+            } else if (probe.size == item->size) {
                 // HEAD only dedupes on 200 (unchanged); PROPFIND 207 is enough.
                 if (!config_.overwrite && (probe.via_propfind || probe.status == 200)) {
                     if (item->sent > 0) {
@@ -1230,9 +1471,42 @@ void Queue::process(Item* item, std::atomic<bool>* cancel, RunStats* stats,
                             std::lock_guard<std::mutex> lock(mu_);
                             sha = item->sha256;
                         }
+                        if (sha.empty()) meta_sha256_file(abs, &sha, nullptr);
+                        if (!dav_->verify_uploaded(url, item->size, sha, cancel)) {
+                            if (!handle_failure(item, attempt, "integrity_fail", 0)) {
+                                ++*failed;
+                                return;
+                            }
+                            continue;
+                        }
+                        if (!unchanged(abs, size, mtime, revision)) {
+                            terminal(item, "local_changed");
+                            ++*failed;
+                            return;
+                        }
                         ok_item(item, sha);
                         capture_meta_snapshot(item->path, item->size, item->mtime, sha);
+                        write_upload_sidecar(item->path, item->size, item->mtime, sha);
                         ++*uploaded;
+                        return;
+                    }
+                    // An existing object of the same size can still contain different bytes.
+                    std::string local_sha;
+                    if (!meta_sha256_file(abs, &local_sha, nullptr) ||
+                        !dav_->verify_uploaded(url, item->size, local_sha, cancel)) {
+                        if (cancel_requested(cancel)) {
+                            cancel_attempt(item, attempt);
+                            return;
+                        }
+                        if (!handle_failure(item, attempt, "integrity_fail", 0)) {
+                            ++*failed;
+                            return;
+                        }
+                        continue;
+                    }
+                    if (!unchanged(abs, size, mtime, revision)) {
+                        terminal(item, "local_changed");
+                        ++*failed;
                         return;
                     }
                     skip_item(item, "remote_same");
@@ -1284,12 +1558,20 @@ void Queue::process(Item* item, std::atomic<bool>* cancel, RunStats* stats,
         }
 
         DavResult put;
+        std::unique_ptr<DavOps::PutHandle> handle;
         for (;;) {
             if (!acquire_put_slot(cancel)) {
                 cancel_attempt(item, attempt);
                 return;
             }
-            put = dav_->put(url, abs, item->size, cancel);
+            dav::Url dbg_u; std::string dbg_e; dav::parse_url(url, &dbg_u, &dbg_e);
+            if (!unchanged(abs, size, mtime, revision)) {
+                release_put_slot();
+                terminal(item, "local_changed");
+                ++*failed;
+                return;
+            }
+            put = dav_->put_begin(url, abs, item->size, cancel, &handle);
             release_put_slot();
             {
                 // Count every attempt, including ones that end in an error: the
@@ -1299,6 +1581,7 @@ void Queue::process(Item* item, std::atomic<bool>* cancel, RunStats* stats,
                 if (put.bytes_sent > 0) item->sent += put.bytes_sent;
                 item->live = 0;
             }
+            if (handle) break;  // body 100% sent; the response wait runs async
             if (cancel_requested(cancel) || (put.status == 0 && put.code == "Cancelled")) {
                 cancel_attempt(item, attempt);
                 return;
@@ -1318,6 +1601,36 @@ void Queue::process(Item* item, std::atomic<bool>* cancel, RunStats* stats,
                 return;
             }
             break;
+        }
+        if (handle) {
+            // t2: the full body left the device and the PUT slot is already
+            // released. Hand the response wait + post-write verify + journal +
+            // meta snapshot to the background post pool so this worker can pick
+            // the next file immediately.
+            PostJob job;
+            job.revision = revision;
+            job.path = item->path;
+            job.url = url;
+            job.size = item->size;
+            job.mtime = item->mtime;
+            job.attempt = attempt;
+            job.mkcol_done = mkcol_done;
+            job.sha256 = put.sha256_hex;
+            job.result = put;
+            job.handle = std::move(handle);
+            job.cancel = cancel;
+            job.uploaded = uploaded;
+            job.failed = failed;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (!put.sha256_hex.empty()) item->sha256 = put.sha256_hex;
+                item->state = ItemState::PostProcessing;
+                item->retry_at_ms = 0;
+                item->reason.clear();
+                item->ts = now_ms();
+            }
+            enqueue_post(std::move(job));
+            return;
         }
         if (put.status == 404 || put.status == 409) {
             // The parents are known to exist now, so this is a real rejection.
@@ -1370,9 +1683,22 @@ void Queue::process(Item* item, std::atomic<bool>* cancel, RunStats* stats,
                 cancel_attempt(item, attempt);
                 return;
             }
-            if (verify.status == 207 && verify.content_length == item->size) {
+            if (verify.status == 207 && verify.content_length > 0 && verify.content_length == item->size) {
+                if (!dav_->verify_uploaded(url, item->size, put.sha256_hex, cancel)) {
+                    if (!handle_failure(item, attempt, "integrity_fail", 0)) {
+                        ++*failed;
+                        return;
+                    }
+                    continue;
+                }
+                if (!unchanged(abs, size, mtime, revision)) {
+                    terminal(item, "local_changed");
+                    ++*failed;
+                    return;
+                }
                 ok_item(item, put.sha256_hex);
                 capture_meta_snapshot(item->path, item->size, item->mtime, put.sha256_hex);
+                write_upload_sidecar(item->path, item->size, item->mtime, put.sha256_hex);
                 ++*uploaded;
                 return;
             }
@@ -1571,6 +1897,231 @@ bool Queue::meta_config_ready() {
     return true;
 }
 
+std::string Queue::meta_url(const std::string& rel_path) const {
+    std::string base = config_.base_url;
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    std::string root = config_.remote_root;
+    if (root.empty() || root.front() != '/') root = "/" + root;
+    while (root.size() > 1 && root.back() == '/') root.pop_back();
+    return base + root + "/.mgs-meta/" + dav::encode_path(rel_path) + ".mgs-meta.json";
+}
+
+void Queue::write_upload_sidecar(const std::string& rel_path, int64_t size, int64_t mtime,
+                                 const std::string& sha256) {
+    using namespace mgs::meta_v2;
+    if (!config_.meta_enabled) {
+        engine_log(data_dir_.c_str(), "event=meta_write_skipped rel_hash=%s reason=meta_disabled",
+                   path_hash(rel_path).c_str());
+        return;
+    }
+    auto fail_soft = [&](const char* reason) {
+        stats().write_failed.fetch_add(1);
+        State st;
+        load_state(data_dir_, &st);
+        state_add_pending(&st, rel_path, sha256, size, now_ms());
+        save_state(data_dir_, st);
+        engine_log(data_dir_.c_str(), "event=meta_write_failed rel_hash=%s size=%lld reason=%s",
+                   path_hash(rel_path).c_str(), static_cast<long long>(size), reason);
+    };
+    if (!valid_rel(rel_path) || rel_path.find(".mgs-meta") != std::string::npos) {
+        fail_soft("bad_rel");
+        return;
+    }
+    std::string kind, format;
+    if (!kind_for_rel(rel_path, &kind, &format)) {
+        engine_log(data_dir_.c_str(), "event=meta_write_skipped rel_hash=%s reason=unknown_kind",
+                   path_hash(rel_path).c_str());
+        return;
+    }
+    if (sha256.size() != 64) {
+        engine_log(data_dir_.c_str(), "event=meta_write_skipped rel_hash=%s reason=bytes_not_verified",
+                   path_hash(rel_path).c_str());
+        return;
+    }
+    const std::string abs = local_abs(rel_path);
+    MetaSnapshot snap;
+    bool have_snap = false;
+    {
+        std::lock_guard<std::mutex> lock(meta_mu_);
+        if (meta_ledger_.is_open()) have_snap = meta_ledger_.lookup(abs, rel_path, &snap);
+    }
+    // Never bind the sidecar to bytes that are not the current local original
+    // (a preview/slim rewrite or a stale job would silently corrupt metadata).
+    {
+        std::string actual;
+        std::string why_sha;
+        if (!meta_sha256_file(abs, &actual, &why_sha) || actual != sha256) {
+            engine_log(data_dir_.c_str(), "event=meta_write_skipped rel_hash=%s reason=bytes_not_verified",
+                       path_hash(rel_path).c_str());
+            return;
+        }
+    }
+    const std::string url = meta_url(rel_path);
+    std::atomic<bool>* cancel = nullptr;
+    // §7.1 / §5.3 / §8.4: read the existing sidecar body first (never compare
+    // only its byte length against the new body). An existing v2 bound to this
+    // upload's length+sha256 is idempotent (0 PUT) and keeps its remote bytes
+    // and fields (gallery/taken/embedded); an existing v1 bound to the same
+    // bytes is upgraded with the v1 time baseline; a valid sidecar bound to
+    // other bytes is a conflict and is never overwritten. Read/parse failures
+    // keep the pending entry for retry instead of guessing the sidecar absent.
+    MetaV2 baseline_meta;
+    bool have_baseline = false;
+    bool upgrading_v1 = false;
+    {
+        const DavResult probe = dav_->propfind_size(url);
+        bool missing = false;
+        if (probe.status == 404 || probe.status == 410) {
+            missing = true;
+        } else if (probe.status == 207 && probe.content_length > static_cast<int64_t>(kMaxMetaBytes)) {
+            stats().invalid.fetch_add(1);
+            engine_log(data_dir_.c_str(), "event=meta_invalid rel_hash=%s reason=invalid_too_large",
+                       path_hash(rel_path).c_str());
+            fail_soft("invalid_too_large");
+            return;
+        } else if (probe.status != 207) {
+            const std::string reason = probe.status == 0
+                                           ? (probe.code.empty() ? std::string("timeout") : probe.code)
+                                           : (probe.code.empty() ? "http_" + std::to_string(probe.status)
+                                                                 : probe.code);
+            stats().read_failed.fetch_add(1);
+            engine_log(data_dir_.c_str(), "event=meta_read_failed rel_hash=%s reason=%s",
+                       path_hash(rel_path).c_str(), reason.c_str());
+            fail_soft(reason.c_str());
+            return;
+        }
+        if (!missing) {
+            std::string old_body;
+            const DavResult got = dav_->get_small(url, kMaxMetaBytes, &old_body);
+            if (got.status == 404 || got.status == 410) {
+                missing = true;
+            } else if (got.status != 200 || !got.code.empty()) {
+                const std::string reason = got.code.empty() ? "http_" + std::to_string(got.status) : got.code;
+                stats().read_failed.fetch_add(1);
+                engine_log(data_dir_.c_str(), "event=meta_read_failed rel_hash=%s reason=%s",
+                           path_hash(rel_path).c_str(), reason.c_str());
+                fail_soft(reason.c_str());
+                return;
+            } else if (old_body.size() > kMaxMetaBytes) {
+                stats().invalid.fetch_add(1);
+                engine_log(data_dir_.c_str(), "event=meta_invalid rel_hash=%s reason=invalid_too_large",
+                           path_hash(rel_path).c_str());
+                fail_soft("invalid_too_large");
+                return;
+            } else {
+                const ReadResult rr = parse_sidecar_body(old_body);
+                if (!rr.ok) {
+                    const std::string reason = rr.reason.empty() ? std::string("bad_json") : rr.reason;
+                    bool unknown_schema = false;
+                    if (reason == "bad_schema") {
+                        json::Value root;
+                        char err[128];
+                        if (json::parse(old_body.c_str(), old_body.size(), &root, err, sizeof(err))) {
+                            const json::Value* sv = root.find("schema");
+                            unknown_schema = sv && sv->type == json::Value::Type::String &&
+                                             sv->str != "mgs-meta/1" && sv->str != "mgs-meta/2";
+                        }
+                    }
+                    stats().invalid.fetch_add(1);
+                    engine_log(data_dir_.c_str(), "event=%s rel_hash=%s reason=%s",
+                               unknown_schema ? "meta_unknown_schema" : "meta_invalid",
+                               path_hash(rel_path).c_str(), reason.c_str());
+                    // Never silently replace a sidecar we cannot parse or do not understand.
+                    fail_soft(unknown_schema ? "bad_schema" : reason.c_str());
+                    return;
+                }
+                const bool has_sha = rr.meta.has_sha && rr.meta.sha256.size() == 64;
+                const bool same_sha = has_sha && rr.meta.sha256 == sha256;
+                if (rr.meta.schema == 2) {
+                    if (rr.meta.length == size && same_sha) {
+                        State st;
+                        load_state(data_dir_, &st);
+                        state_remove_pending(&st, rel_path, sha256);
+                        save_state(data_dir_, st);
+                        engine_log(data_dir_.c_str(),
+                                   "event=meta_write_skipped rel_hash=%s reason=existing_v2",
+                                   path_hash(rel_path).c_str());
+                        return;
+                    }
+                    // A valid v2 bound to other bytes belongs to other data: no PUT.
+                    engine_log(data_dir_.c_str(), "event=meta_conflict rel_hash=%s sidecar=v2 reason=%s",
+                               path_hash(rel_path).c_str(),
+                               rr.meta.length != size ? "mismatch_length" : "mismatch_sha256");
+                    return;
+                }
+                // v1: upgrade only when its length+sha256 (sha optional) bind to
+                // the bytes just uploaded. A v1 whose sha is explicitly different
+                // must not graft its old time onto this file.
+                if (rr.meta.length != size || (has_sha && !same_sha)) {
+                    engine_log(data_dir_.c_str(), "event=meta_conflict rel_hash=%s sidecar=v1 reason=%s",
+                               path_hash(rel_path).c_str(),
+                               rr.meta.length != size ? "mismatch_length" : "mismatch_sha256");
+                    return;
+                }
+                baseline_meta = rr.meta;
+                have_baseline = true;
+                upgrading_v1 = true;
+            }
+        }
+    }
+    MetaV2 meta;
+    std::string why;
+    int64_t mtime_ms = mtime > 0 ? (mtime > 100000000000LL ? mtime : mtime * 1000LL) : 0;
+    if (mtime_ms <= 0) {
+        struct stat stt;
+        if (::stat(abs.c_str(), &stt) == 0) mtime_ms = static_cast<int64_t>(stt.st_mtime) * 1000LL;
+    }
+    if (!build_for_local(abs, rel_path, size, sha256, mtime_ms, have_snap ? &snap : nullptr,
+                         have_baseline ? &baseline_meta : nullptr, &meta, &why)) {
+        fail_soft(why.c_str());
+        return;
+    }
+    std::string body;
+    if (!encode(meta, &body, &why)) {
+        fail_soft(why.c_str());
+        return;
+    }
+    const int64_t delays[3] = {1000, 5000, 15000};
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (cancel && cancel->load()) break;
+        const DavResult put = dav_->put_small(url, body);
+        bool ok = put.status >= 200 && put.status < 300 && put.code.empty();
+        if (ok) {
+            const DavResult verify = dav_->propfind_size(url);
+            ok = verify.status == 207 && verify.content_length == static_cast<int64_t>(body.size());
+            if (ok) {
+                std::string stored;
+                const auto checked = dav_->get_small(url, kMaxMetaBytes, &stored);
+                if (checked.status != 200 || !checked.code.empty() || stored != body) {
+                    fail_soft("verify_content");
+                    return;
+                }
+            }
+        }
+        if (ok) {
+            State st;
+            load_state(data_dir_, &st);
+            state_remove_pending(&st, rel_path, sha256);
+            save_state(data_dir_, st);
+            if (upgrading_v1) {
+                stats().v1_upgraded.fetch_add(1);
+                engine_log(data_dir_.c_str(),
+                           "event=meta_v1_upgraded rel_hash=%s size=%lld bytes=%zu source=upload "
+                           "previous=mgs-meta/1",
+                           path_hash(rel_path).c_str(), static_cast<long long>(size), body.size());
+            } else {
+                stats().v2_written.fetch_add(1);
+                engine_log(data_dir_.c_str(),
+                           "event=meta_v2_written rel_hash=%s size=%lld bytes=%zu source=upload",
+                           path_hash(rel_path).c_str(), static_cast<long long>(size), body.size());
+            }
+            return;
+        }
+        if (attempt < 2 && sleeper_) sleeper_->sleep_ms(delays[attempt]);
+    }
+    fail_soft("write_failed");
+}
+
 void Queue::capture_meta_snapshot(const std::string& rel_path, int64_t size, int64_t mtime,
                                   const std::string& sha256) {
     std::lock_guard<std::mutex> lock(meta_mu_);
@@ -1642,6 +2193,204 @@ bool Queue::ensure_parent_dirs(const std::string& rel_path) {
     return true;
 }
 
+void Queue::enqueue_post(PostJob job) {
+    post_outstanding_.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lock(post_mu_);
+        post_jobs_.push_back(std::move(job));
+    }
+    post_cv_.notify_one();
+}
+
+bool Queue::post_late_landing(Item* item, PostJob* job) {
+    (void)item;
+    // The whole body was already sent: a timeout / 423 / 5xx on the response
+    // does not prove the server did not commit it. HEAD (PROPFIND fallback)
+    // confirms the size; a match means our upload landed and must not be re-sent.
+    const RemoteProbe probe = probe_remote(job->url, job->size, job->cancel);
+    return probe.size_known && probe.size > 0 && probe.size == job->size;
+}
+
+void Queue::post_fail(Item* item, PostJob* job, const std::string& code,
+                      int64_t forced_delay_ms) {
+    if (job->cancel && job->cancel->load()) {
+        cancel_attempt(item, job->attempt);
+        return;
+    }
+    if (job->attempt >= kMaxAttempts || is_tls_cert_error(code)) {
+        terminal(item, code);
+        ++*job->failed;
+        return;
+    }
+    int64_t delay = forced_delay_ms;
+    if (delay <= 0) {
+        delay = retry_jitter_ms(retry_backoff_ms(job->attempt), next_random() % 10000);
+    }
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        item->state = ItemState::Pending;
+        item->retry_at_ms = now_ms() + delay;
+        item->reason = code;
+        item->ts = now_ms();
+        std::string write_err;
+        append_event("{\"op\":\"fail\"," + event_path(item->path) + ",\"n\":" +
+                             std::to_string(job->attempt) + ",\"err\":\"" +
+                             journal_escape(code) + "\",\"sent\":" +
+                             std::to_string(item->sent) + ",\"retry_at\":" +
+                             std::to_string(item->retry_at_ms) + ",\"ts\":" +
+                             std::to_string(item->ts) + "}\n",
+                     &write_err);
+    }
+    // No sleep here: this runs on a post-pool thread. The scheduler re-picks
+    // the pending item once retry_at is reached.
+}
+
+
+void Queue::run_post(PostJob* job) {
+    DavResult fin = job->result;
+    if (job->handle) fin = dav_->put_finish(std::move(job->handle), job->cancel);
+    Item* item = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = items_.find(job->path);
+        if (it == items_.end()) return;
+        item = &it->second;
+        if (!fin.sha256_hex.empty()) item->sha256 = fin.sha256_hex;
+    }
+    const bool cancelled = job->cancel && job->cancel->load();
+    std::string sha;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        sha = item->sha256;
+    }
+    auto finish_ok = [&]() {
+        if (!dav_->verify_uploaded(job->url, job->size, sha, job->cancel)) {
+            post_fail(item, job, "integrity_fail");
+            return;
+        }
+        if (!unchanged(local_abs(job->path), job->size, job->mtime, job->revision)) {
+            terminal(item, "local_changed");
+            ++*job->failed;
+            return;
+        }
+        ok_item(item, sha);
+        capture_meta_snapshot(item->path, job->size, job->mtime, sha);
+        write_upload_sidecar(item->path, job->size, job->mtime, sha);
+        ++*job->uploaded;
+    };
+    if (fin.status >= 200 && fin.status < 300) {
+        // Verify with PROPFIND Depth:0 only (same rule as the inline path:
+        // HEAD is unreliable right after a write and PROPFIND is authoritative).
+        const DavResult verify = dav_->propfind_size(job->url);
+        if (verify.status == 0) {
+            log_remote_check(data_dir_, "propfind", -1,
+                             verify.code.empty() ? "transport" : verify.code);
+        } else if (verify.status == 207 && verify.content_length >= 0) {
+            log_remote_check(data_dir_, "propfind", verify.content_length,
+                             verify.content_length == job->size ? "same" : "differs");
+        } else {
+            log_remote_check(data_dir_, "propfind", verify.content_length,
+                             verify.code.empty() ? "http_" + std::to_string(verify.status)
+                                                 : verify.code);
+        }
+        if (verify.status == 207 && verify.content_length > 0 && verify.content_length == job->size) {
+            finish_ok();
+            return;
+        }
+        if (verify.status == 207 || verify.status == 404) {
+            // A differing length, or an object that vanished right after the
+            // 2xx, is never accepted: retry rather than silently keeping it.
+            post_fail(item, job, "integrity_fail");
+            return;
+        }
+        if (!cancelled && post_late_landing(item, job)) {
+            finish_ok();
+            return;
+        }
+        if (verify.status == 0) {
+            const std::string code = verify.code.empty() ? "transport" : verify.code;
+            if (is_tls_cert_error(code)) {
+                terminal(item, code);
+                ++*job->failed;
+                return;
+            }
+            post_fail(item, job, code);
+            return;
+        }
+        if (verify.status == 429) {
+            int64_t delay = 0;
+            if (!parse_retry_after(verify.retry_after, now_ms(), &delay)) delay = 0;
+            post_fail(item, job, "http_429", delay);
+            return;
+        }
+        const std::string code =
+                verify.code.empty() ? "http_" + std::to_string(verify.status) : verify.code;
+        if (classify_status(verify.status) == StatusClass::Retryable) {
+            post_fail(item, job, code);
+            return;
+        }
+        terminal(item, code);
+        ++*job->failed;
+        return;
+    }
+    // Non-2xx / transport failure after the full body was sent.
+    const std::string code =
+            fin.code.empty()
+                    ? (fin.status == 0 ? std::string("transport")
+                                       : "http_" + std::to_string(fin.status))
+                    : fin.code;
+    // t2's async PUT waits for the response on this post pool, so a missing
+    // parent collection (409/404 from nginx dav after the body was sent) has
+    // to create the parents here too; the inline branch in process() only
+    // covers failures before the body finished. Keep it inside the same
+    // attempt counter and re-pick almost immediately.
+    if ((fin.status == 404 || fin.status == 409) && !job->mkcol_done) {
+        job->mkcol_done = true;
+        if (!ensure_parent_dirs(job->path)) {
+            terminal(item, "mkcol_failed");
+            ++*job->failed;
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        if (item->attempts > 0) --item->attempts;
+        item->state = ItemState::Pending;
+        item->retry_at_ms = now_ms() + 100;
+        item->reason = code;
+        item->ts = now_ms();
+        return;
+    }
+    const bool retryableish = fin.status == 0 || fin.status == 408 || fin.status == 423 ||
+                              fin.status == 425 || fin.status == 429 || fin.status >= 500;
+    if (cancelled) {
+        cancel_attempt(item, job->attempt);
+        return;
+    }
+    if (retryableish) {
+        if (post_late_landing(item, job)) {
+            finish_ok();
+            return;
+        }
+    }
+    if (is_tls_cert_error(code)) {
+        terminal(item, code);
+        ++*job->failed;
+        return;
+    }
+    if (fin.status == 429) {
+        int64_t delay = 0;
+        if (!parse_retry_after(fin.retry_after, now_ms(), &delay)) delay = 0;
+        post_fail(item, job, "http_429", delay);
+        return;
+    }
+    if (fin.status != 0 && classify_status(fin.status) == StatusClass::Terminal &&
+        fin.status != 404 && fin.status != 409) {
+        terminal(item, code);
+        ++*job->failed;
+        return;
+    }
+    post_fail(item, job, code);
+}
+
 Queue::RunStats Queue::run(std::atomic<bool>* cancel) {
     RunStats stats;
     std::atomic<int> uploaded{0};
@@ -1652,7 +2401,15 @@ Queue::RunStats Queue::run(std::atomic<bool>* cancel) {
     {
         std::lock_guard<std::mutex> lock(mu_);
         for (auto& kv : items_) {
-            if (kv.second.state == ItemState::Pending) order.push_back(&kv.second);
+            // A retry handed back by the post pool is still owned by this run:
+            // it keeps its (already counted) budget slot and is re-picked below
+            // once retry_at is reached. A fresh pending item is counted once.
+            if (config_.scanned_only && !kv.second.session) continue;
+            kv.second.budget_counted = false;
+            if (kv.second.state == ItemState::Pending ||
+                kv.second.state == ItemState::PostProcessing || kv.second.in_flight) {
+                order.push_back(&kv.second);
+            }
         }
     }
     std::sort(order.begin(), order.end(), [](const Item* a, const Item* b) {
@@ -1666,9 +2423,37 @@ Queue::RunStats Queue::run(std::atomic<bool>* cancel) {
     bool stop = false;
     int in_flight = 0;
 
-    // Single host: the design caps concurrent PUTs at 2 even when the config
-    // asks for more workers (HEAD/MKCOL ride along in the same workers).
-    const int pool = std::max(1, std::min(config_.concurrency, 4));
+    // Concurrent PUT workers follow upload.concurrency (clamped 1..8; Settings
+    // default 3) and match the UI slider range.
+    const int pool = std::max(1, std::min(config_.concurrency, 8));
+    // t2: background post-processing pool (bounded 2..4 threads). It waits for
+    // the PUT response, verifies, journals and captures the meta snapshot while
+    // the upload worker is already free for the next file.
+    const int post_pool = std::max(2, std::min(8, config_.concurrency));
+    post_stop_ = false;
+    post_outstanding_.store(0);
+    post_threads_.clear();
+    post_threads_.reserve(static_cast<size_t>(post_pool));
+    for (int i = 0; i < post_pool; ++i) {
+        post_threads_.emplace_back([this] {
+            for (;;) {
+                PostJob job;
+                {
+                    std::unique_lock<std::mutex> lock(post_mu_);
+                    post_cv_.wait(lock, [this] { return post_stop_ || !post_jobs_.empty(); });
+                    if (post_jobs_.empty()) {
+                        if (post_stop_) return;
+                        continue;
+                    }
+                    job = std::move(post_jobs_.front());
+                    post_jobs_.pop_front();
+                }
+                run_post(&job);
+                post_outstanding_.fetch_sub(1);
+            }
+        });
+    }
+
     std::vector<std::thread> workers;
     workers.reserve(static_cast<size_t>(pool));
     for (int i = 0; i < pool; ++i) {
@@ -1740,20 +2525,46 @@ Queue::RunStats Queue::run(std::atomic<bool>* cancel) {
                     continue;
                 }
             }
+            // Stay alive while a worker is still finishing or a post job is
+            // running: either may hand an item back as pending (retry) or mark
+            // it done. Real-time poll (not sleeper_) so virtual clocks/tests
+            // do not observe polling as a backoff sleep.
+            bool busy = false;
+            {
+                std::lock_guard<std::mutex> lock(work_mu);
+                busy = in_flight > 0;
+            }
+            if (busy || post_outstanding_.load() > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
             break;
         }
-        if (config_.max_files_per_run > 0 && files_started >= config_.max_files_per_run) {
-            stats.budget_hit = true;
-            break;
+        bool counted = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            counted = pick->budget_counted;
         }
-        if (config_.max_bytes_per_run > 0 &&
-            bytes_started + pick->size > config_.max_bytes_per_run) {
-            stats.budget_hit = true;
-            break;
+        if (!counted) {
+            if (config_.max_files_per_run > 0 && files_started >= config_.max_files_per_run) {
+                stats.budget_hit = true;
+                break;
+            }
+            if (config_.max_bytes_per_run > 0 &&
+                bytes_started + pick->size > config_.max_bytes_per_run) {
+                stats.budget_hit = true;
+                break;
+            }
         }
         {
             std::lock_guard<std::mutex> lock(mu_);
             pick->in_flight = true;
+            if (!counted) {
+                pick->budget_counted = true;
+                ++files_started;
+                bytes_started += pick->size;
+                ++stats.attempted;
+            }
         }
         {
             std::lock_guard<std::mutex> lock(work_mu);
@@ -1761,9 +2572,6 @@ Queue::RunStats Queue::run(std::atomic<bool>* cancel) {
             ++in_flight;
         }
         work_cv.notify_one();
-        ++files_started;
-        bytes_started += pick->size;
-        ++stats.attempted;
     }
     {
         std::lock_guard<std::mutex> lock(work_mu);
@@ -1771,6 +2579,17 @@ Queue::RunStats Queue::run(std::atomic<bool>* cancel) {
     }
     work_cv.notify_all();
     for (auto& worker : workers) worker.join();
+    // Drain the post pool: every queued response wait / verify / journal /
+    // meta snapshot must finish before run() returns (and before the caller
+    // clears the status queue). Jobs already queued keep running to completion.
+    {
+        std::lock_guard<std::mutex> lock(post_mu_);
+        post_stop_ = true;
+    }
+    post_cv_.notify_all();
+    for (auto& thread : post_threads_) thread.join();
+    post_threads_.clear();
+    post_outstanding_.store(0);
     if (cancel_requested(cancel)) stats.cancelled = true;
     if (safe_lock_present()) stats.safe_lock = true;
     stats.uploaded = uploaded.load();

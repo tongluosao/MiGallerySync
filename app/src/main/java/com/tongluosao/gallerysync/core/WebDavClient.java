@@ -1087,8 +1087,14 @@ public final class WebDavClient {
 
     /** 上传文件；父目录不存在时补建目录并重试一次 */
     public boolean put(String remotePath, File localFile) throws IOException {
+        long length = localFile.length();
+        if (length <= 0) throw new IOException("empty upload source");
+        String sha = OriginalStore.sha256(localFile);
         String actualPath = putSendResolved(remotePath, localFile);
-        requireStoredAs(actualPath, localFile.length());
+        requireStoredAs(actualPath, length);
+        if (!RemoteByteCheck.verifyComplete(this, actualPath, length, sha)) {
+            throw new IOException("uploaded object failed SHA-256 verification");
+        }
         return true;
     }
 

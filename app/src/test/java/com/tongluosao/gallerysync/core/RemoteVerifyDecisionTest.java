@@ -122,9 +122,9 @@ public class RemoteVerifyDecisionTest {
 
     // ------------------------------------------------------------ 校验分支
 
-    /** 命中：只碰 storedAs，整份回读一次都不做，也不重写旁车。 */
+    /** 历史摘要命中时仍核对原图的当前内容。 */
     @Test
-    public void hitTakesShortcutWithoutDownload() throws Exception {
+    public void hitStillRequiresCurrentRemoteBytes() throws Exception {
         FakeIo io = new FakeIo();
         io.files.put(sidecarPath(), chunkedSidecar(SHA, LENGTH));
         FakeGateway gateway = new FakeGateway();
@@ -135,8 +135,10 @@ public class RemoteVerifyDecisionTest {
 
         assertTrue(result.verified);
         assertTrue(result.hashHit);
-        assertEquals(0, gateway.byteChecks);
-        assertEquals(1, gateway.stillStoredCalls);
+        assertEquals(1, gateway.byteChecks);
+        assertEquals(0, gateway.stillStoredCalls);
+        gateway.bytesMatch = false;
+        assertFalse(OriginalStore.verifyRemote(PATH, SHA, LENGTH, hashes, gateway).verified);
     }
 
     /** 过期：重验通过后，旁车被换成带头尾证据的 v2（否则下一次还会再回读一遍）。 */

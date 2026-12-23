@@ -15,7 +15,7 @@ package com.tongluosao.gallerysync.core;
 final class UploadVerifyPolicy {
 
     /**
-     * 异步复核的总时限：超过就按"长度已确认、字节未回读"记成功，避免慢服务器把复核线程占死。
+     * 异步复核的慢响应日志阈值。超过后仍须核验内容。
      *
      * <p>计时的两端必须同源（{@link UploadQueue} 里的 {@code nowMs()}，即
      * {@link System#nanoTime()}）：那是单调钟，不含深睡、也不会被校时拉成负数。
@@ -37,7 +37,7 @@ final class UploadVerifyPolicy {
     /**
      * 复核成功之后能不能写远端旁车：**只有字节被回读核对过**才行。
      *
-     * <p>超时成功（{@code bytesVerified=false}）与"只做 HEAD 比长度"的成功都不写：
+     * <p>未完成验证（{@code bytesVerified=false}）与"只做 HEAD 比长度"的成功都不写：
      * 旁车是给下一次空间优化前的校验用的快速通道，写错了就再也没有第二份可比对。
      */
     static boolean mayWriteRemoteHash(boolean bytesVerified) {

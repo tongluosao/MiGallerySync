@@ -84,10 +84,14 @@ public class ProbeDeadlineFailClosedTest {
                 ProbeDecision.decide(ProbeDecision.Outcome.PRESENT, true, 900L));
     }
 
-    /** 远端确认有、字节不一致：覆盖写（大小不同就是"换了一份"，闸门另有判断） */
+    /** 默认启用跳过已验证备份时，内容不一致和回读失败都不能授权覆盖。 */
     @Test
-    public void presentWithDifferentBytesSendsOnePut() {
-        assertEquals(1, upload(ProbeDecision.Outcome.PRESENT, false, 900L).puts);
+    public void presentWithDifferentBytesProtectsRemoteAndDoesNotMarkSuccess() {
+        Sender sender = upload(ProbeDecision.Outcome.PRESENT, false, 900L);
+        assertEquals(0, sender.puts);
+        assertEquals(0L, sender.bytesSent);
+        assertEquals(ProbeDecision.Action.RETRY_FAIL_CLOSED,
+                ProbeDecision.decide(ProbeDecision.Outcome.PRESENT, false, 900L));
     }
 
     /**

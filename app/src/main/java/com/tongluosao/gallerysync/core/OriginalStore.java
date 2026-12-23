@@ -66,8 +66,13 @@ public final class OriginalStore {
     private int mBatchDepth;
     private boolean mBatchDirty;
 
+    /** Host data dir (files dir), kept so meta_local_digests.json can be resolved. */
+    private final File mDataDir;
+
     private OriginalStore(Context context) {
-        File dir = new File(context.getApplicationContext().getFilesDir(), DIR);
+        File dataDir = context.getApplicationContext().getFilesDir();
+        mDataDir = dataDir;
+        File dir = new File(dataDir, DIR);
         if (!dir.exists() && !dir.mkdirs()) {
             mHealthy = false;
             Logger.w("event=original_store_dir_failed dir=" + dir.getAbsolutePath());
@@ -78,6 +83,7 @@ public final class OriginalStore {
 
     /** Package-private for deterministic persistence tests. */
     OriginalStore(File directory) {
+        mDataDir = directory == null ? null : directory.getParentFile();
         if (!directory.exists() && !directory.mkdirs()) {
             mHealthy = false;
         }
@@ -733,7 +739,7 @@ public final class OriginalStore {
      * 以内整份回读，更大的文件只读头尾各 {@link RemoteByteCheck#SAMPLE_CHUNK}——截断、补零、
      * 只写了开头这几种现实损坏都能抓住，而一万多张老照片不必每张都整份下一遍。
      *
-     * <p>通过后顺手写下旁车，下一次优化前的校验就只剩一个 HEAD。
+     * <p>通过后顺手写下旁车，优化时仍重新读取当前远端原图。
      */
     public boolean backfillFromRemote(Config config, String remotePath, File localOriginal,
             String rowId, String sha1) throws IOException {
@@ -763,13 +769,14 @@ public final class OriginalStore {
             if (!present) {
                 return false;
             }
-            if (!RemoteByteCheck.verify(client, remotePath, localOriginal, length, localDigest)) {
+            if (!RemoteByteCheck.verifyComplete(client, remotePath, length, localDigest)
+                    || localOriginal.length() != length || !localDigest.equals(sha256(localOriginal))) {
                 return false;
             }
             persist(new Record(targetKey(config), remotePath, length, localDigest,
                     canonical(localOriginal), null, rowId, sha1,
                     localOriginal.lastModified(), Collections.emptySet()));
-            // 刚核对过的就是头尾这两段，直接写成 v2 证据：下一次校验只需一次 HEAD。
+            // 刚核对过的就是头尾这两段，直接写成 v2 证据：不能用作下次替换原图的唯一依据。
             RemoteHashes hashes = new RemoteHashes(config.getRemoteRoot(),
                     RemoteHashes.forClient(client, tempDir));
             RemoteHashes.Entry evidence = RemoteByteCheck.chunkedEntry(localOriginal, localDigest);
@@ -1090,6 +1097,11 @@ public final class OriginalStore {
         PathLease restoreLease = lockPath(destination, true);
         try {
         RestoreDestinationSnapshot initial = snapshotRestoreDestination(record, destination);
+        if (initial.localRestored) {
+            // Already this record's post-restore local bytes (EXIF/mtime applied): retry only the
+            // sidecar/gallery steps, never re-download or reset the restored timestamp (J4).
+            return destination;
+        }
         if (initial.original) {
             restoreOriginalTimestamp(record, destination);
             saveRestoredLocal(config, record, destination);
@@ -1104,12 +1116,20 @@ public final class OriginalStore {
                 config.getPassword());
         try {
             client.get(record.remotePath, staged);
+            // 规格 §10.4：远端注册仍保持原始(rawDigest)语义；若落地含 EXIF 写后本地摘要，也接受
+            // 其作为完整性证明（与 record.sha256 并列，二者必居其一）。
             if (staged.length() != record.originalLength
                     || !record.sha256.equals(sha256(staged))) {
-                throw new IOException("remote original failed length or SHA-256 verification");
+                String localSha = localRestoredDigest(record, staged);
+                if (localSha == null) {
+                    throw new IOException("remote original failed length or SHA-256 verification");
+                }
             }
             RestoreDestinationSnapshot beforePublish = snapshotRestoreDestination(record,
                     destination);
+            if (beforePublish.localRestored) {
+                return destination;
+            }
             if (beforePublish.original) {
                 restoreOriginalTimestamp(record, destination);
                 saveRestoredLocal(config, record, destination);
@@ -1155,8 +1175,31 @@ public final class OriginalStore {
         }
     }
 
+    /** Local digest recorded by the meta restore path (meta_local_digests.json), if it matches. */
+    private String localRestoredDigest(Record record, File staged) {
+        try {
+            File dataDir = mDataDir;
+            if (dataDir == null) return null;
+            String[] digest = MetaV2Support.readLocalDigest(dataDir, record.target,
+                    record.remotePath, record.sha256);
+            if (digest == null || digest.length < 1 || digest[0] == null) return null;
+            if (!digest[0].equalsIgnoreCase(sha256(staged))) return null;
+            if (digest.length > 1 && digest[1] != null) {
+                try {
+                    long expectedLength = Long.parseLong(digest[1]);
+                    if (expectedLength > 0L && staged.length() != expectedLength) return null;
+                } catch (NumberFormatException ignored) {
+                    // no length recorded: digest match is the only proof available
+                }
+            }
+            return digest[0];
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     /** Snapshot only missing paths or exact registered bytes before a restore can replace them. */
-    private static RestoreDestinationSnapshot snapshotRestoreDestination(Record record,
+    private RestoreDestinationSnapshot snapshotRestoreDestination(Record record,
             File destination) throws IOException {
         if (!Files.exists(destination.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             return RestoreDestinationSnapshot.missing();
@@ -1174,6 +1217,10 @@ public final class OriginalStore {
         if (length == record.originalLength && record.sha256.equals(digest)) {
             return RestoreDestinationSnapshot.original();
         }
+        String localDigest = localRestoredDigest(record, destination);
+        if (localDigest != null && localDigest.equalsIgnoreCase(digest)) {
+            return RestoreDestinationSnapshot.localRestored(digest, length, modified);
+        }
         Long derivedLength = record.derivedHashes.get(digest);
         if (!containsLocalPath(record, canonical(destination)) || derivedLength == null
                 || derivedLength.longValue() != length) {
@@ -1183,10 +1230,10 @@ public final class OriginalStore {
     }
 
     /** Recheck immediately before each move, accepting only unchanged bytes or a finished restore. */
-    private static boolean recheckRestoreDestinationBeforePublish(Record record, File destination,
+    private boolean recheckRestoreDestinationBeforePublish(Record record, File destination,
             RestoreDestinationSnapshot expected) throws IOException {
         RestoreDestinationSnapshot current = snapshotRestoreDestination(record, destination);
-        if (current.original) return true;
+        if (current.original || current.localRestored) return true;
         if (!sameRestoreDestination(expected, current)) {
             throw new IOException("restore destination changed before publish");
         }
@@ -1197,7 +1244,7 @@ public final class OriginalStore {
             RestoreDestinationSnapshot current) {
         if (initial.missing) {
             // A concurrently created copy is replaceable only when it is already registered.
-            return current.missing || current.derived;
+            return current.missing || current.derived || current.localRestored;
         }
         return sameRestoreDestination(initial, current);
     }
@@ -1205,6 +1252,10 @@ public final class OriginalStore {
     private static boolean sameRestoreDestination(RestoreDestinationSnapshot first,
             RestoreDestinationSnapshot second) {
         if (first.missing || second.missing) return first.missing && second.missing;
+        if (first.localRestored || second.localRestored) {
+            return first.localRestored && second.localRestored && first.length == second.length
+                    && first.modified == second.modified && first.sha256.equals(second.sha256);
+        }
         return first.derived && second.derived && first.length == second.length
                 && first.modified == second.modified && first.sha256.equals(second.sha256);
     }
@@ -1213,30 +1264,39 @@ public final class OriginalStore {
         final boolean missing;
         final boolean original;
         final boolean derived;
+        final boolean localRestored;
         final long length;
         final long modified;
         final String sha256;
 
         private RestoreDestinationSnapshot(boolean missing, boolean original, boolean derived,
-                long length, long modified, String sha256) {
+                boolean localRestored, long length, long modified, String sha256) {
             this.missing = missing;
             this.original = original;
             this.derived = derived;
+            this.localRestored = localRestored;
             this.length = length;
             this.modified = modified;
             this.sha256 = sha256;
         }
 
         static RestoreDestinationSnapshot missing() {
-            return new RestoreDestinationSnapshot(true, false, false, 0L, 0L, "");
+            return new RestoreDestinationSnapshot(true, false, false, false, 0L, 0L, "");
         }
 
         static RestoreDestinationSnapshot original() {
-            return new RestoreDestinationSnapshot(false, true, false, 0L, 0L, "");
+            return new RestoreDestinationSnapshot(false, true, false, false, 0L, 0L, "");
         }
 
         static RestoreDestinationSnapshot derived(String sha256, long length, long modified) {
-            return new RestoreDestinationSnapshot(false, false, true, length, modified, sha256);
+            return new RestoreDestinationSnapshot(false, false, true, false, length, modified,
+                    sha256);
+        }
+
+        static RestoreDestinationSnapshot localRestored(String sha256, long length,
+                long modified) {
+            return new RestoreDestinationSnapshot(false, false, false, true, length, modified,
+                    sha256);
         }
     }
 
@@ -2489,35 +2549,17 @@ public final class OriginalStore {
         }
     }
 
-    /**
-     * 旁车优先的校验执行体（包级可见，便于单测注入假 Io 与假 gateway）。
-     *
-     * <p>三条分支：
-     * <ul>
-     *   <li>HIT：旁车摘要/长度与登记值一致，再确认对象还在、大小没变 → 直接通过，
-     *       <b>不做整份 GET</b>；</li>
-     *   <li>STALE：旁车过期（换了文件、旁车被手改）→ 走一次整份回读，通过后用真实摘要重写旁车；</li>
-     *   <li>MISS：没有旁车 → 走一次整份回读，通过后回填旁车。</li>
-     * </ul>
-     * 任何一步失败都返回 {@code verified=false}；旁车写入失败不影响结论（它只是缓存）。
-     */
+    /** 空间优化将替换原图。每次都要核对当前远端完整字节，历史摘要只决定是否需要补写。 */
     static RemoteVerifyResult verifyRemote(String remotePath, String expectedSha256,
             long expectedLength, RemoteHashes hashes, RemoteGateway gateway) throws IOException {
         RemoteHashes.Entry entry = hashes == null ? null : hashes.readOrNull(remotePath);
         Decision decision = decideRemoteHash(entry, expectedSha256, expectedLength);
-        // 旁车命中还不够：旁车描述的是“上次核对过的那一份”，原图可能已经被改名/删除/
-        // 被别的工具覆盖。storedAs 用 HEAD 取长度、长度问不到时回退 PROPFIND Depth 0，
-        // 它自己的重试逻辑已经够用，这里不再叠一层探测。
-        //
-        // 而且只认 v2 旁车（带被核对过的头尾摘要）：v1 只记了“上传时算过的整份摘要”，
-        // 拿它当证据等于用“未核对过”的判断做放行，这正是这次要修掉的漏洞。
-        if (decision == Decision.HIT && entry.hasChunks()
-                && stillStored(gateway, remotePath, expectedLength)) {
-            return new RemoteVerifyResult(true, true, false);
-        }
         if (gateway == null
                 || !gateway.matchesRemoteBytes(remotePath, expectedSha256, expectedLength)) {
             return RemoteVerifyResult.failed();
+        }
+        if (decision == Decision.HIT && entry.hasChunks()) {
+            return new RemoteVerifyResult(true, true, false);
         }
         // 只有真正验证通过才回写旁车：验证失败时写进去的是一条假证据，下一次就会拿它放行。
         // 写的是 v2（带头尾摘要）——回写 v1 没有意义，因为它已经不被信任了。
@@ -2578,8 +2620,7 @@ public final class OriginalStore {
         }
 
         /**
-         * 核对远端字节。本地原图还在时按 {@link RemoteByteCheck} 的策略比（照片小的整份、
-         * 大的头尾各 {@link RemoteByteCheck#SAMPLE_CHUNK}），并把这次比过的两段留成旁车证据；
+         * 核对远端字节。本地原图还在时流式读取完整远端字节，再复核本地摘要。
          * 本地文件不在（镜像/已瘦身）时才退回整份 GET。
          */
         @Override
@@ -2587,8 +2628,8 @@ public final class OriginalStore {
                 long expectedLength) throws IOException {
             File local = mLocalOriginal;
             if (local != null && local.isFile() && local.length() == expectedLength) {
-                if (!RemoteByteCheck.verify(mClient, remotePath, local, expectedLength,
-                        expectedSha256)) {
+                if (!RemoteByteCheck.verifyComplete(mClient, remotePath, expectedLength,
+                        expectedSha256) || !expectedSha256.equalsIgnoreCase(sha256(local))) {
                     return false;
                 }
                 mEvidence = RemoteByteCheck.chunkedEntry(local, expectedSha256);
