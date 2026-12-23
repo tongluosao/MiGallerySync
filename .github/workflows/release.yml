@@ -115,5 +115,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*.apk
-          generate_release_notes: true
+          body_path: ${{ hashFiles(format('docs/releases/{0}.md', github.ref_name)) && format('docs/releases/{0}.md', github.ref_name) || '' }}
+          generate_release_notes: ${{ !hashFiles(format('docs/releases/{0}.md', github.ref_name)) }}
           fail_on_unmatched_files: true
