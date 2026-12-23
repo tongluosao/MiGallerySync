@@ -1,5 +1,6 @@
 // Cloud .mgs-previews mirror (P2.9): see preview_cloud.h for the contract.
 #include "preview_cloud.h"
+#include "dav_verify.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -35,14 +36,6 @@ constexpr int64_t kMaxPreviewBytes = 64LL * 1024 * 1024;
 
 void set_reason(std::string* reason, const std::string& text) {
     if (reason != nullptr) *reason = text;
-}
-
-std::string parent_path_of(const std::string& path) {
-    std::string trimmed = path;
-    while (trimmed.size() > 1 && trimmed.back() == '/') trimmed.pop_back();
-    const size_t slash = trimmed.find_last_of('/');
-    if (slash == std::string::npos || slash == 0) return "/";
-    return trimmed.substr(0, slash);
 }
 
 bool stat_regular(const std::string& path, int64_t* size, int64_t* mtime) {
@@ -128,10 +121,7 @@ bool put_preview(const DavMirrorOptions& options, const std::string& rel,
     if (!preview_url(options, rel, &url, reason)) return false;
     // <root>/.mgs-previews/<dirs> may not exist yet: MKCOL the parent chain first,
     // otherwise WebDAV answers 409 Conflict for the PUT.
-    dav::Url parent = url;
-    parent.path = parent_path_of(url.path);
-    parent.query.clear();
-    const dav::Result ensured = dav::ensure_collection_path(parent, options.dav_options);
+    const dav::Result ensured = dav::ensure_sidecar_parent(url, options.dav_options);
     if (ensured.error != dav::Error::Ok) {
         set_reason(reason, std::string("mkcol_") + dav::error_name(ensured.error));
         return false;
@@ -151,7 +141,7 @@ bool put_preview(const DavMirrorOptions& options, const std::string& rel,
         // collection can disappear between the MKCOL and the PUT. Rebuild the
         // parent chain once and retry with a freshly opened descriptor (the
         // previous one is positioned at EOF after the failed body send).
-        const dav::Result again = dav::ensure_collection_path(parent, options.dav_options);
+        const dav::Result again = dav::ensure_sidecar_parent(url, options.dav_options);
         if (again.error == dav::Error::Ok) {
             const int retry_fd = ::open(local_path.c_str(), O_RDONLY | O_CLOEXEC);
             if (retry_fd >= 0) {
@@ -170,6 +160,12 @@ bool put_preview(const DavMirrorOptions& options, const std::string& rel,
                                        ? std::string(dav::error_name(put.error))
                                        : "http_0");
         }
+        return false;
+    }
+    std::string verified;
+    if (!dav::read_original_digest(url, options.dav_options, size, &verified, reason) ||
+        verified != put.sha256_hex) {
+        set_reason(reason, "preview_integrity_fail");
         return false;
     }
     return true;

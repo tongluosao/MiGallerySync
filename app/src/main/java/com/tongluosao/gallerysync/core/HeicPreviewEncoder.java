@@ -133,7 +133,6 @@ public final class HeicPreviewEncoder {
         Bitmap decoded = null;
         Bitmap oriented = null;
         Bitmap rgb = null;
-        HeifWriter writer = null;
         try {
             if (original.getCanonicalFile().equals(output.getCanonicalFile())) {
                 throw new IOException("source and destination refer to the same file");
@@ -216,20 +215,19 @@ public final class HeicPreviewEncoder {
             canvas.drawColor(Color.WHITE);
             canvas.drawBitmap(oriented, 0f, 0f, new Paint(Paint.FILTER_BITMAP_FLAG));
 
-            writer = new HeifWriter.Builder(stage.getAbsolutePath(), rgb.getWidth(),
+            try (HeifWriter writer = new HeifWriter.Builder(stage.getAbsolutePath(), rgb.getWidth(),
                     rgb.getHeight(), HeifWriter.INPUT_MODE_BITMAP)
                     .setQuality(quality)
                     .setMaxImages(1)
                     .setGridEnabled(true)
-                    .build();
-            writer.start();
-            if (exifBlock != null) {
-                writer.addExifData(0, exifBlock, 0, exifBlock.length);
+                    .build()) {
+                writer.start();
+                if (exifBlock != null) {
+                    writer.addExifData(0, exifBlock, 0, exifBlock.length);
+                }
+                writer.addBitmap(rgb);
+                writer.stop(STOP_TIMEOUT_MS);
             }
-            writer.addBitmap(rgb);
-            writer.stop(STOP_TIMEOUT_MS);
-            writer.close();
-            writer = null;
 
             verifyOutput(stage, rgb.getWidth(), rgb.getHeight(), expectedExif,
                     preserveMetadata);
@@ -253,12 +251,6 @@ public final class HeicPreviewEncoder {
             Logger.d("event=heic_preview_failed reason=" + sLastFailureReason);
             return false;
         } finally {
-            if (writer != null) {
-                try {
-                    writer.close();
-                } catch (Throwable ignored) {
-                }
-            }
             recycle(rgb);
             if (oriented != decoded) {
                 recycle(oriented);

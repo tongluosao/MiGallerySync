@@ -102,7 +102,8 @@ class NativePreviewStager(
         var bytes = 0L
         var cacheFilled = false
         for (candidate in candidates.sortedByDescending { it.modified }) {
-            if (staged >= request.maxFiles) break
+            // maxFiles=0 means unlimited, matching the engine's max_files/max_bytes convention
+            if (request.maxFiles > 0 && staged >= request.maxFiles) break
             if (!eligible(now, candidate.modified, candidate.size, request)) {
                 skipped++
                 continue
@@ -202,8 +203,15 @@ class NativePreviewStager(
                 val sizeIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
                 val modifiedIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
                 val mimeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
-                while (cursor.moveToNext() && out.size < request.maxFiles * CANDIDATE_FACTOR) {
-                    val path = cursor.getString(dataIdx) ?: continue
+                while (cursor.moveToNext() &&
+                    (request.maxFiles <= 0 || out.size.toLong() < request.maxFiles.toLong() * CANDIDATE_FACTOR)
+                ) {
+                    val rawPath = cursor.getString(dataIdx) ?: continue
+                    // MediaStore can report /sdcard or /storage/self/primary; the engine walks
+                    // /storage/emulated/0 and derives staged paths from that prefix. Use the same
+                    // canonical form so the handoff file lands where the engine looks for it.
+                    val path = normalizeStoragePath(rawPath)
+                    if (!isCandidatePath(path)) continue
                     if (!matchesRoot(path, roots)) continue
                     val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
                     out.add(
@@ -273,7 +281,7 @@ class NativePreviewStager(
 
         private companion object {
             const val CACHE_DIR = "preview-staging"
-            const val CANDIDATE_FACTOR = 4
+            const val CANDIDATE_FACTOR = 4L
         }
     }
 
@@ -296,8 +304,11 @@ class NativePreviewStager(
         const val DEFAULT_MAX_EDGE = 2560
         const val DEFAULT_QUALITY = 85
 
-        /** 没有配扫描根时按相册默认位置找：与引擎 slim 的默认范围一致 */
-        val DEFAULT_ROOTS = listOf("/sdcard/DCIM", "/sdcard/Pictures")
+        /** 引擎的 storage_root（slim_engine.cpp） */
+        const val STORAGE_ROOT = AlbumScope.STORAGE_ROOT
+
+        /** 默认上传/优化范围：DCIM / Pictures / Movies（与引擎扫描默认值和相册勾选对齐） */
+        val DEFAULT_ROOTS = AlbumScope.DEFAULT_ROOTS
 
         const val REASON_CANDIDATES = "candidates_failed"
         const val REASON_CACHE = "cache_failed"
@@ -322,19 +333,54 @@ class NativePreviewStager(
             return ageDays >= request.minAgeDays
         }
 
-        /** 从 config.json 的 slim 节读一轮请求：策略键由 App 与人共用，缺键落默认值 */
+        /**
+         * 从 config.json 的 slim 节读一轮请求：策略键由 App 与人共用，缺键落默认值。
+         *
+         * <p>roots 与引擎 slim_run 的范围对齐：优先显式传入；否则继承上传范围
+         * （scan.albums > scan.dirs > 默认 DCIM/Pictures/Movies），slim.albums 只做交集，
+         * 不会比上传范围更宽；明确空范围就一张都不预置，不再回退整库。
+         */
         fun parseRequest(document: Map<String, Any?>?, roots: List<String>? = null): Request {
             val slim = document?.get("slim") as? Map<*, *>
-            val scan = document?.get("scan") as? Map<*, *>
-            val configured = roots ?: dirsOf(scan?.get("dirs"))
+            val configured = roots?.let { raw ->
+                raw.mapNotNull { entry ->
+                    AlbumScope.normalizeStoragePath(entry.trim()).trimEnd('/')
+                        .takeIf { isSafeCoverageRoot(it) }
+                }.distinct()
+            } ?: AlbumScope.effectiveSlimRoots(document).filter { isSafeCoverageRoot(it) }
             return Request(
                 minAgeDays = intOf(slim, "min_age_days", DEFAULT_MIN_AGE_DAYS).coerceIn(0, 3650),
                 minBytes = longOf(slim, "min_bytes", DEFAULT_MIN_BYTES).coerceAtLeast(0L),
                 maxFiles = intOf(slim, "max_files", DEFAULT_MAX_FILES).coerceIn(0, 10_000),
                 maxEdge = intOf(slim, "preview_max_edge", DEFAULT_MAX_EDGE).coerceIn(320, 8192),
                 quality = intOf(slim, "preview_quality", DEFAULT_QUALITY).coerceIn(1, 100),
-                roots = configured.ifEmpty { DEFAULT_ROOTS }
+                roots = configured
             )
+        }
+
+        /** MediaStore 路径归一到引擎 storage_root 的写法（/sdcard、/storage/self/primary 等）。 */
+        fun normalizeStoragePath(path: String): String = AlbumScope.normalizeStoragePath(path)
+
+        /** 只接受 storage_root 之下的绝对路径：别的卷/相对路径/.. 不进预置范围。 */
+        private fun isSafeCoverageRoot(path: String): Boolean =
+            isUnderStorageRoot(path) && !path.contains("..")
+
+        private fun isUnderStorageRoot(path: String): Boolean =
+            path == STORAGE_ROOT || path.startsWith(STORAGE_ROOT + "/")
+
+        /**
+         * 候选必须是引擎会扫的照片：JPEG/HEIC，且不是隐藏/中间/预置文件名。
+         * 引擎只认 jpg/jpeg/heic/heif；PNG/WebP 等就算压了也只会被跳过，白耗电还留垃圾。
+         */
+        fun isCandidatePath(path: String): Boolean {
+            val name = path.substringAfterLast('/')
+            if (name.isEmpty() || name.startsWith('.')) return false
+            if (name.contains(".mgs-") || name.contains(".part-") ||
+                name.contains(".exif-") || name.contains(".tmp")
+            ) return false
+            val lower = name.lowercase()
+            return lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+                lower.endsWith(".heic") || lower.endsWith(".heif")
         }
 
         /**
@@ -399,26 +445,20 @@ class NativePreviewStager(
 
         private fun quote(value: String): String = "\"" + value + "\""
 
-        private fun matchesRoot(path: String, roots: List<String>): Boolean =
-            roots.isEmpty() || roots.any { path.startsWith(it.trimEnd('/') + "/") }
+        private fun matchesRoot(path: String, roots: List<String>): Boolean {
+            if (roots.isEmpty()) return false
+            val normalized = normalizeStoragePath(path)
+            return roots.any { raw ->
+                val root = normalizeStoragePath(raw).trimEnd('/')
+                root.isNotEmpty() && (normalized == root || normalized.startsWith(root + "/"))
+            }
+        }
 
         private fun isHeic(mime: String?, path: String): Boolean {
             val type = mime?.lowercase()
             if (type != null) return type.contains("heic") || type.contains("heif")
             val lower = path.lowercase()
             return lower.endsWith(".heic") || lower.endsWith(".heif")
-        }
-
-        private fun dirsOf(value: Any?): List<String> {
-            val raw = value as? List<*> ?: return emptyList()
-            val out = ArrayList<String>(raw.size)
-            for (entry in raw) {
-                val path = entry as? String ?: continue
-                if (!path.startsWith("/") || path.contains("..")) continue
-                if (out.contains(path)) continue
-                out += path
-            }
-            return out
         }
 
         private fun intOf(section: Map<*, *>?, key: String, fallback: Int): Int =

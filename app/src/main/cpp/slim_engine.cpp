@@ -1,6 +1,8 @@
 // P2.8 native slim engine (see slim_engine.h).
 #include "slim_engine.h"
 
+#include "heif_exif.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <climits>
@@ -122,7 +124,11 @@ bool is_staging_name(const std::string& name) {
 
 bool stat_regular(const std::string& path, int64_t* size, int64_t* mtime) {
     struct stat st {};
+#ifdef _WIN32
     if (::stat(path.c_str(), &st) != 0) return false;
+#else
+    if (::lstat(path.c_str(), &st) != 0) return false;
+#endif
     if (!S_ISREG(st.st_mode)) return false;
     if (size) *size = static_cast<int64_t>(st.st_size);
     if (mtime) *mtime = static_cast<int64_t>(st.st_mtime);
@@ -137,6 +143,25 @@ bool file_exists(const std::string& path) {
 bool file_sha256(const std::string& path, std::string* hex) {
     std::string why;
     return meta_sha256_file(path, hex, &why);
+}
+
+bool still_matches(const std::string& path, int64_t size, const std::string& sha) {
+    int64_t current = 0;
+    std::string actual;
+    return sha.size() == 64 && stat_regular(path, &current, nullptr) &&
+           current == size && file_sha256(path, &actual) && actual == sha;
+}
+
+// An existing file may only be replaced if it is still the registered preview.
+// A missing destination is allowed when restoring to a fresh device.
+bool can_restore_over(const LedgerEntry& entry) {
+    struct stat st {};
+#ifdef _WIN32
+    if (::stat(entry.orig_path.c_str(), &st) != 0) return errno == ENOENT;
+#else
+    if (::lstat(entry.orig_path.c_str(), &st) != 0) return errno == ENOENT;
+#endif
+    return still_matches(entry.orig_path, entry.preview_size, entry.preview_sha256);
 }
 
 bool fsync_path(const std::string& path) {
@@ -203,7 +228,8 @@ bool is_abs_path(const std::string& path) {
 
 // Album whitelist entries may be absolute or relative to storage_root.
 bool under_albums(const SlimConfig& config, const std::string& abs) {
-    if (config.albums.empty()) return true;
+    // 相册选择页一个都没勾：scope_empty 必须挡住，不能把空列表当成"全部"。
+    if (config.albums.empty()) return !config.scope_empty;
     for (const std::string& album : config.albums) {
         if (album.empty()) continue;
         std::string prefix = trim_slashes(album);
@@ -258,6 +284,9 @@ bool verify_jpeg_metadata(const std::string& orig, const std::string& preview,
     int icc = 0;
     std::string why;
     if (!exif_copy_metadata(orig, preview, &icc, &why)) {
+        // A screenshot with neither EXIF nor ICC has no metadata to preserve;
+        // the copy is a no-op, not a failure.
+        if (why == "no_metadata") return true;
         set_reason(reason, why.empty() ? "meta_copy" : why.c_str());
         return false;
     }
@@ -266,6 +295,10 @@ bool verify_jpeg_metadata(const std::string& orig, const std::string& preview,
     std::string e1;
     std::string e2;
     if (!exif_read_fields(orig, &before, &e1)) {
+        // A JPEG without EXIF (ICC-only screenshots are common) has no date /
+        // orientation / GPS facts to compare; exif_copy_metadata already
+        // preserved its ICC. A malformed EXIF is still rejected.
+        if (e1 == "no_exif") return true;
         set_reason(reason, "orig_exif");
         return false;
     }
@@ -317,7 +350,9 @@ bool verify_heic_metadata(const std::string& orig, const std::string& preview,
         set_reason(reason, "preview_container");
         return false;
     }
-    if (contains_bytes(orig_head, "Exif\0\0", 6) && !contains_bytes(prev_head, "Exif\0\0", 6)) {
+    const bool orig_has_exif = mgs::heif::has_exif(orig) || contains_bytes(orig_head, "Exif\0\0", 6);
+    const bool prev_has_exif = mgs::heif::has_exif(preview) || contains_bytes(prev_head, "Exif\0\0", 6);
+    if (orig_has_exif && !prev_has_exif) {
         set_reason(reason, "heic_exif");
         return false;
     }
@@ -381,7 +416,13 @@ ItemOutcome slim_one(const SlimConfig& config, const std::string& abs, int64_t s
         out.reason = "hash_io";
         return out;
     }
-    if (!info.sha256.empty() && info.sha256 != orig_sha) {
+    if (info.sha256.empty() && !config.dry_run &&
+        !remote->original_digest(rel, size, &info.sha256, &why)) {
+        out.kind = ItemOutcome::Kind::Failed;
+        out.reason = "remote_unverified";
+        return out;
+    }
+    if ((!info.sha256.empty() || !config.dry_run) && info.sha256 != orig_sha) {
         out.reason = "remote_hash";
         return out;
     }
@@ -451,6 +492,11 @@ ItemOutcome slim_one(const SlimConfig& config, const std::string& abs, int64_t s
         out.reason = "preview_io";
         return out;
     }
+    if (!still_matches(abs, size, orig_sha)) {
+        unlink_if_exists(staging);
+        out.reason = "original_changed";
+        return out;
+    }
     LedgerEntry entry;
     entry.orig_path = abs;
     entry.orig_sha256 = orig_sha;
@@ -471,7 +517,7 @@ ItemOutcome slim_one(const SlimConfig& config, const std::string& abs, int64_t s
         out.reason = ledger_err.empty() ? "ledger" : ledger_err;
         return out;
     }
-    if (!atomic_replace(staging, abs)) {
+    if (!still_matches(abs, size, orig_sha) || !atomic_replace(staging, abs)) {
         unlink_if_exists(staging);
         entry.state = SlimState::Restored;
         entry.reason = "replace_failed";
@@ -573,7 +619,9 @@ void walk_dir(Walk* walk, const std::string& dir, int depth) {
         if (config.min_age_days > 0 && walk->now_s - mtime < config.min_age_days * kSecondsPerDay) {
             continue;
         }
-        if (walk->files_seen >= config.max_files) {
+        // max_files=0 means unlimited (same convention as max_bytes and restore/upload
+        // caps): without the >0 guard the very first candidate stops the walk.
+        if (config.max_files > 0 && walk->files_seen >= config.max_files) {
             walk->stopped = true;
             break;
         }
@@ -584,6 +632,14 @@ void walk_dir(Walk* walk, const std::string& dir, int depth) {
         if (walk->cancel != nullptr && walk->cancel->load()) {
             walk->stopped = true;
             break;
+        }
+        // Real runs only adopt previews the App has staged; check that cheaply
+        // before remote PROPFIND and full-original SHA-256. Otherwise every
+        // unstaged photo in the album pays two expensive checks just to fail
+        // with no_staged_preview. Dry-run plans without touching the maker.
+        if (!config.dry_run && walk->maker != nullptr &&
+            !walk->maker->available(child, nullptr)) {
+            continue;
         }
         walk->stats.candidates += 1;
         const ItemOutcome outcome =
@@ -716,6 +772,10 @@ bool restore_entry(const SlimConfig& config, SlimRemote* remote, SlimPreviewMake
         return false;
     }
     const std::string& abs = entry.orig_path;
+    if (!can_restore_over(entry)) {
+        set_reason(reason, "local_changed");
+        return false;
+    }
     if (preview_only) {
         // P2.9: the device that tightened this original mirrored its preview, so
         // land that instead of the original. This is where the traffic saving
@@ -748,7 +808,7 @@ bool restore_entry(const SlimConfig& config, SlimRemote* remote, SlimPreviewMake
                     set_reason(reason, ledger_err.empty() ? "ledger" : ledger_err.c_str());
                     return false;
                 }
-                if (!atomic_replace(mirror, abs)) {
+                if (!can_restore_over(entry) || !atomic_replace(mirror, abs)) {
                     unlink_if_exists(mirror);
                     LedgerEntry undo = entry;
                     undo.state = SlimState::Restored;
@@ -779,7 +839,7 @@ bool restore_entry(const SlimConfig& config, SlimRemote* remote, SlimPreviewMake
         return false;
     }
     if (!preview_only) {
-        if (!fsync_path(tmp) || !atomic_replace(tmp, abs)) {
+        if (!fsync_path(tmp) || !can_restore_over(entry) || !atomic_replace(tmp, abs)) {
             unlink_if_exists(tmp);
             set_reason(reason, "rename");
             return false;
@@ -847,7 +907,7 @@ bool restore_entry(const SlimConfig& config, SlimRemote* remote, SlimPreviewMake
         set_reason(reason, ledger_err.empty() ? "ledger" : ledger_err.c_str());
         return false;
     }
-    if (!atomic_replace(staging, abs)) {
+    if (!can_restore_over(entry) || !atomic_replace(staging, abs)) {
         unlink_if_exists(tmp);
         unlink_if_exists(staging);
         set_reason(reason, "rename");
@@ -987,6 +1047,10 @@ SlimStats slim_run(const SlimConfig& config, SlimRemote* remote, SlimPreviewMake
         stats.err = "not_configured";
         return stats;
     }
+    if (config.scope_empty) {
+        stats.state = "done";
+        return stats;
+    }
     LedgerIndex index;
     std::string ledger_err;
     if (!index.load(config.data_dir, &ledger_err)) {
@@ -1123,7 +1187,7 @@ int slim_restore_album(const SlimConfig& config, SlimRemote* remote,
 // line is written before the rename so a crash can only leave the guard armed.
 bool slim_preview_restore(const SlimConfig& config, SlimPreviewMaker* maker,
                           const std::string& abs_path, const std::string& rel, int64_t now_s,
-                          LedgerEntry* out, std::string* reason) {
+                          LedgerEntry* out, std::string* reason, const std::string& expected_sha) {
     if (!config.enabled) {
         set_reason(reason, "disabled");
         return false;
@@ -1167,6 +1231,10 @@ bool slim_preview_restore(const SlimConfig& config, SlimPreviewMaker* maker,
     std::string orig_sha;
     if (!file_sha256(abs_path, &orig_sha)) {
         set_reason(reason, "hash_io");
+        return false;
+    }
+    if (!expected_sha.empty() && orig_sha != expected_sha) {
+        set_reason(reason, "original_changed");
         return false;
     }
     const int64_t free = free_bytes(config.storage_root);
@@ -1221,6 +1289,11 @@ bool slim_preview_restore(const SlimConfig& config, SlimPreviewMaker* maker,
         set_reason(reason, "preview_io");
         return false;
     }
+    if (!still_matches(abs_path, size, orig_sha)) {
+        unlink_if_exists(staging);
+        set_reason(reason, "original_changed");
+        return false;
+    }
     LedgerEntry entry;
     entry.orig_path = abs_path;
     entry.orig_sha256 = orig_sha;
@@ -1238,7 +1311,7 @@ bool slim_preview_restore(const SlimConfig& config, SlimPreviewMaker* maker,
         set_reason(reason, ledger_err.empty() ? "ledger" : ledger_err);
         return false;
     }
-    if (!atomic_replace(staging, abs_path)) {
+    if (!still_matches(abs_path, size, orig_sha) || !atomic_replace(staging, abs_path)) {
         unlink_if_exists(staging);
         entry.state = SlimState::Restored;
         entry.reason = "replace_failed";
