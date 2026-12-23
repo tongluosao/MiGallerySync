@@ -1642,6 +1642,17 @@ public final class UploadQueue {
         return extra == null || extra.isEmpty() ? "" : " " + extra;
     }
 
+    private boolean deferCameraWrite(Task task, File file) {
+        long delay = CameraSaveGuard.remaining(mContext.getContentResolver(), file);
+        if (delay == 0) return false;
+        synchronized (mLock) {
+            task.nextAttemptAt = System.currentTimeMillis() + delay;
+            saveThrottledLocked();
+        }
+        Logger.i("event=upload_deferred reason=media_processing interval_ms=" + delay);
+        return true;
+    }
+
     private void upload(Task task, Config config, int index) {
         final String taskKey = task.key();
         OriginalStore.PathLease uploadLease = null;
@@ -1662,6 +1673,7 @@ public final class UploadQueue {
                 }
                 return;
             }
+            if (deferCameraWrite(task, file)) return;
             try {
                 // This read lease shares a per-path lock with quality optimization. It remains
                 // held until putSendResolved has finished reading the source file.
@@ -1869,6 +1881,7 @@ public final class UploadQueue {
                     }
                     return;
                 }
+                if (deferCameraWrite(task, file)) return;
                 if (file.length() != uploadedLength || file.lastModified() != uploadedMtime)
                     throw new IOException("local_changed");
                 // 每 64KB 一块回调，下游按 500ms 节流后才发广播 —— lambda 每任务只建一次，
@@ -2397,6 +2410,14 @@ public final class UploadQueue {
             String uploadedSha256, long uploadedLength, long uploadedMtime,
             boolean alreadyRegistered, boolean bytesVerified) {
         final String taskKey = task.key();
+        if (CameraSaveGuard.capture(task.path)) {
+            File source = new File(task.path);
+            if (deferCameraWrite(task, source)) return false;
+            if (source.length() != uploadedLength || source.lastModified() != uploadedMtime) {
+                finalizeFail(task, config, new IOException("local_changed"));
+                return false;
+            }
+        }
         if (!alreadyRegistered) {
             try {
                 mOriginalStore.registerUploadedOriginal(config, remotePath,

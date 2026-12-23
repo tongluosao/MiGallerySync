@@ -794,6 +794,7 @@ void start_scanner_if_enabled() {
     // can stat/read the same files the scan found. The scanner would default
     // this itself; Queue would not, so set both explicitly.
     scan_config.storage_root = "/storage/emulated/0";
+    scan_config.camera_quiet_ms = 15000;
     if (g_guard.scan_albums_configured) {
         scan_config.roots = upload_scope_roots_from_guard();
         scan_config.roots_explicit = true;
