@@ -287,13 +287,14 @@ P1aConfig p1a_config_from_guard(const GuardState& state) {
     // explicit operator decision (events.auto_download / events.enabled).
     config.enabled = state.p1a_enabled && state.config_valid;
     config.dry_run = state.patch_dry_run;
+    config.patch_write_mode = state.patch_enabled && !state.patch_dry_run;
     config.db_path = std::string(kGalleryDbDir) + "/" + kGalleryDbName;
     return config;
 }
 
 bool p1a_hook_gate(const P1aConfig& config, bool version_ok) {
-    // Observe-only hook: dry-run is the switch, the byte check is the guard.
-    return config.hooks_enabled && config.dry_run && version_ok;
+    // Observe-only hook: only write-mode patch (enabled && !dry_run) blocks it.
+    return config.hooks_enabled && !config.patch_write_mode && version_ok;
 }
 
 }  // namespace mgs
@@ -480,12 +481,12 @@ int p1a_install_hooks(const char* data_dir, const P1aConfig& config) {
         g_hook_state.off_reason = "hooks_disabled";
         return 0;
     }
-    if (!config.dry_run) {
-        // patch.dry_run is the switch for observation; write mode is M5's
-        // business and must not silently grow an observer.
+    if (config.patch_write_mode) {
+        // patch.enabled && !patch.dry_run: write mode is M5's business and
+        // must not silently grow an observer.
         g_hook_state.fatal = true;
-        g_hook_state.off_reason = "dry_run_off";
-        engine_log(data_dir, "p1a_hook_off reason=dry_run_off");
+        g_hook_state.off_reason = "patch_write_mode";
+        engine_log(data_dir, "p1a_hook_off reason=patch_write_mode");
         return 0;
     }
 
@@ -596,7 +597,7 @@ int p1a_install_hooks(const char* data_dir, const P1aConfig& config) {
         return 0;
     }
     g_hook_state.installed = 2;
-    engine_log(data_dir, "p1a_hook_on gate=dry_run targets=2 idx=0,1");
+    engine_log(data_dir, "p1a_hook_on gate=observe targets=2 idx=0,1");
     return 2;
 }
 

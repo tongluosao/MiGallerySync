@@ -6,6 +6,7 @@
 // mtime did not move are handed to the journal.
 #pragma once
 
+#include "capture_guard.h"
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -19,6 +20,7 @@ struct PathStat {
     Kind kind = Kind::Missing;
     int64_t size = 0;
     int64_t mtime = 0;
+    FileRevision revision{};
 };
 
 // Filesystem access used by the scanner. The interface exists so host tests can
@@ -40,23 +42,38 @@ FsOps* posix_fs_ops();
 struct ScanConfig {
     // Journal paths are relative to this root (the storage root).
     std::string storage_root = "/storage/emulated/0";
-    // Absolute scan roots. Empty means DCIM/Pictures/Movies under storage_root.
+    // Absolute scan roots. Empty means DCIM/Pictures/Movies under storage_root,
+    // unless roots_explicit is true: then an empty list means "scan nothing"
+    // (the album picker saved an explicit empty selection).
     std::vector<std::string> roots;
+    bool roots_explicit = false;
     // Relative directory paths ("MIUI/Gallery/cloud") or bare component names
     // (".thumbnails", "recycle"). Empty means the default exclusion list.
     std::vector<std::string> excludes;
     int64_t stability_ms = 2000;
+    int64_t camera_quiet_ms = 0;
     int64_t budget_ms = 10 * 60 * 1000;
     // Upper bound per run; a full 13k-item library still fits one pass.
     int max_new_files = 20000;
     int max_depth = 32;
+    int64_t max_file_bytes = 0;
     // Optional M3 hook: called after a journal add record was written, with the
     // relative path and the stable size/mtime. Empty by default (no behaviour
     // change for M1/dry runs).
     std::function<void(const std::string& rel, int64_t size, int64_t mtime)> on_queued;
+    // Upload scans use queue state, never a discovery record, as proof of admission.
+    using Admission = std::function<bool(const std::string&, int64_t, int64_t)>;
+    Admission known;
+    Admission enqueue;
+    // Optional origin exclusion: called before the candidate limit and
+    // the journal lookup/add. True means "already handled by this module
+    // (downloaded/restored/slimmed bytes)": count skipped_origin and stop.
+    // Must not perform writes or change queue/journal state.
+    std::function<bool(const std::string& abs, int64_t size, int64_t mtime)> skip_local;
 };
 
 struct ScanStats {
+    int64_t revisit_ms = 0;
     int dirs = 0;             // directories visited (including roots)
     int files = 0;            // regular files seen
     int candidates = 0;       // files that passed the first-pass filters
@@ -66,6 +83,7 @@ struct ScanStats {
     int skipped_unstable = 0; // size/mtime changed between the two stats
     int skipped_dup = 0;      // already in the journal (path+size+mtime)
     int skipped_excluded = 0; // hidden name or excluded directory
+    int skipped_origin = 0;   // origin::skip_local matched (module-downloaded/slim)
     int errors = 0;           // unreadable directory, journal write failure
     bool budget_hit = false;  // stopped at budget_ms / max_new_files
     bool cancelled = false;   // stopped because the cancel flag was set
@@ -88,6 +106,7 @@ class Scanner {
         std::string rel;
         int64_t size = 0;
         int64_t mtime = 0;
+        FileRevision revision{};
     };
 
     void walk(const std::string& abs, const std::string& rel, int depth, int64_t started_ms,

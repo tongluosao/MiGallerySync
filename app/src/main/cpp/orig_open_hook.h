@@ -72,7 +72,7 @@ const char* gate_name(Gate gate);
 
 struct Config {
     bool enabled = false;     // p31.enabled
-    bool dry_run = true;      // p31.dry_run (true until a dry run proved the hits)
+    bool dry_run = false;     // p31.dry_run (default false)
     bool pull_sync = false;   // p31.pull_sync: false = queue + worker (default)
     int rate_ms = 250;        // p31.rate_ms (50..5000)
     int max_hits = kMaxHitRecords;  // p31.max_hits (1..kMaxHitRecords)

@@ -20,6 +20,7 @@ add_library(mgsnative SHARED
         journal.cpp
         scanner.cpp
         queue.cpp
+        upload_self_drive.cpp
         restore.cpp
         download_queue.cpp
         status_server.cpp

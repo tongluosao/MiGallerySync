@@ -256,7 +256,7 @@ TextOutcome text_observe(uintptr_t text_obj, uintptr_t builder, uintptr_t caller
 
 struct TextRewriteStatus {
     bool enabled = false;
-    bool dry_run = true;
+    bool dry_run = false;
     bool installed = false;
     bool base_ok = false;
     bool thunk_ok = false;

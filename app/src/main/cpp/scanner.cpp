@@ -75,6 +75,7 @@ class PosixFsOps final : public FsOps {
         PathStat out;
         out.size = static_cast<int64_t>(st.st_size);
         out.mtime = static_cast<int64_t>(st.st_mtime);
+        out.revision = FileRevision::from(st);
         if (S_ISDIR(st.st_mode)) {
             out.kind = PathStat::Kind::Dir;
         } else if (S_ISREG(st.st_mode)) {
@@ -124,7 +125,7 @@ void Scanner::apply_defaults() {
     while (!config_.storage_root.empty() && config_.storage_root.back() == '/') {
         config_.storage_root.pop_back();
     }
-    if (config_.roots.empty()) {
+    if (config_.roots.empty() && !config_.roots_explicit) {
         for (const char* dir : kDefaultRoots) {
             config_.roots.push_back(join(config_.storage_root, dir));
         }
@@ -215,13 +216,41 @@ void Scanner::walk(const std::string& abs, const std::string& rel, int depth, in
                 ++stats->skipped_zero;
                 continue;
             }
+            if (config_.max_file_bytes > 0 && st.size > config_.max_file_bytes) {
+                ++stats->skipped_excluded;
+                continue;
+            }
+            ++stats->candidates;
+            // Filter before max_new_files: otherwise a large library can keep
+            // returning the same first page forever.
+            if (config_.skip_local && config_.skip_local(child_abs, st.size, st.mtime)) {
+                ++stats->skipped_origin;
+                continue;
+            }
+            if (config_.camera_quiet_ms > 0 && camera_capture(child_rel)) {
+                const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+                const auto delay = capture_delay_ms(now,
+                        st.mtime * 1000 + st.revision.modified_ns / 1000000,
+                        st.revision.changed_s * 1000 + st.revision.changed_ns / 1000000,
+                        config_.camera_quiet_ms);
+                if (delay > 0) {
+                    ++stats->skipped_unstable;
+                    if (!stats->revisit_ms || delay < stats->revisit_ms) stats->revisit_ms = delay;
+                    continue;
+                }
+            }
+            if (config_.known && config_.known(child_rel, st.size, st.mtime)) {
+                ++stats->skipped_dup;
+                continue;
+            }
             Candidate candidate;
             candidate.abs = child_abs;
             candidate.rel = child_rel;
             candidate.size = st.size;
             candidate.mtime = st.mtime;
+            candidate.revision = st.revision;
             out->push_back(std::move(candidate));
-            ++stats->candidates;
             if (static_cast<int>(out->size()) >= config_.max_new_files) {
                 stats->budget_hit = true;
                 return;
@@ -286,15 +315,23 @@ ScanStats Scanner::run(std::atomic<bool>* cancel) {
         }
         const PathStat st = fs_->stat_path(candidate.abs);
         if (st.kind != PathStat::Kind::File || st.size <= 0 || st.size != candidate.size ||
-            st.mtime != candidate.mtime) {
+            st.mtime != candidate.mtime || st.revision != candidate.revision) {
+            if (config_.camera_quiet_ms > 0 && !stats.revisit_ms) stats.revisit_ms = 2000;
             ++stats.skipped_unstable;
             continue;
         }
-        if (journal_ && journal_->seen(candidate.rel, st.size, st.mtime)) {
+        const bool seen = journal_ && journal_->seen(candidate.rel, st.size, st.mtime);
+        if (config_.known ? config_.known(candidate.rel, st.size, st.mtime) : seen) {
             ++stats.skipped_dup;
             continue;
         }
-        if (journal_) {
+        if (config_.enqueue && !config_.enqueue(candidate.rel, st.size, st.mtime)) {
+            ++stats.errors;
+            continue;
+        }
+        // Keep journal.log as a discovery index for restore/trash readers.
+        // Legacy add-only rows are admitted above without duplicating the log.
+        if (journal_ && !seen) {
             std::string err;
             if (!journal_->append_add(candidate.rel, st.size, st.mtime, now_s, &err)) {
                 ++stats.errors;

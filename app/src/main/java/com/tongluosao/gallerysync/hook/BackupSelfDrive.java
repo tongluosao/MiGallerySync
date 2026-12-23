@@ -6,7 +6,9 @@ import android.database.Cursor;
 import android.net.Uri;
 
 import com.tongluosao.gallerysync.core.Config;
+import com.tongluosao.gallerysync.core.GallerySnapshot;
 import com.tongluosao.gallerysync.core.Logger;
+import com.tongluosao.gallerysync.core.MetaV2;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -57,7 +59,9 @@ final class BackupSelfDrive {
     private static final String SLIM_DIR = "/.gallerysync-slim/";
 
     private static final String[] PROJECTION = {
-            "_id", "localFile", "size", "serverType", "localFlag", "sha1", "mixedDateTime"
+            "_id", "localFile", "size", "serverType", "localFlag", "sha1", "mixedDateTime",
+            "serverId", "albumId", "albumName", "description", "isFavorite", "dateTaken",
+            "width", "height"
     };
 
     /**
@@ -130,8 +134,17 @@ final class BackupSelfDrive {
                 boolean video = serverType == SERVER_TYPE_VIDEO;
                 long date = dateIndex < 0 || cursor.isNull(dateIndex)
                         ? 0L : cursor.getLong(dateIndex);
+                java.util.Map<String, Object> row = new java.util.HashMap<>();
+                putColumn(cursor, row, "_id", idIndex);
+                putColumn(cursor, row, "localFlag", flagIndex);
+                putColumn(cursor, row, "mixedDateTime", dateIndex);
+                for (String col : new String[]{"serverId", "albumId", "albumName", "description",
+                        "isFavorite", "dateTaken", "width", "height"}) {
+                    putColumn(cursor, row, col, cursor.getColumnIndex(col));
+                }
+                MetaV2.Gallery gallery = GallerySnapshot.fromRow(row, date, Long.toString(id));
                 items.add(new CloudItemReader.Item(path, size, priorityFor(serverType), video, date,
-                        sha1, Long.toString(id)));
+                        sha1, Long.toString(id), gallery));
             }
         } catch (Throwable t) {
             Logger.w("event=self_drive_scan_failed detail=" + t, t);
@@ -139,6 +152,20 @@ final class BackupSelfDrive {
         }
         Logger.i("event=self_drive_scan rows=" + items.size() + " filtered=" + filtered);
         return items;
+    }
+
+    /** Copy one cursor column into a row map; absent/null columns are skipped. */
+    private static void putColumn(Cursor cursor, java.util.Map<String, Object> row, String name,
+            int index) {
+        if (index < 0 || cursor.isNull(index)) return;
+        int type = cursor.getType(index);
+        if (type == Cursor.FIELD_TYPE_INTEGER) {
+            row.put(name, cursor.getLong(index));
+        } else if (type == Cursor.FIELD_TYPE_FLOAT) {
+            row.put(name, cursor.getDouble(index));
+        } else {
+            row.put(name, cursor.getString(index));
+        }
     }
 
     /**

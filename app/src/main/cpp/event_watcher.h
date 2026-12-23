@@ -125,7 +125,7 @@ std::string p1a_format_event(const P1aEvent& event, bool dry_run);
 
 struct P1aStatus {
     bool enabled = false;
-    bool dry_run = true;
+    bool dry_run = false;
     bool watch_ok = false;
     // hooks_active: the watcher thread currently sees >=1 live hook.
     bool hooks_active = false;
@@ -213,10 +213,12 @@ struct P1aConfig {
     // SAFE_LOCK sentinel check.
     bool enabled = false;
     // The WAL watcher and the poll only read; they are on by default. The two
-    // callback hooks observe only and are gated by patch.dry_run (below).
+    // callback hooks observe only; they are blocked only while patch is in
+    // write mode (patch.enabled && !patch.dry_run), never by dry_run being off.
     bool watch_enabled = true;
     bool hooks_enabled = true;
-    bool dry_run = true;   // patch.dry_run: observe, never download
+    bool dry_run = false;   // patch.dry_run (reported only; not a gate)
+    bool patch_write_mode = false;  // patch.enabled && !patch.dry_run
     int debounce_ms = 300;
     int poll_ms = 60000;
     int throttle_ms = 2000;
@@ -224,9 +226,9 @@ struct P1aConfig {
 };
 P1aConfig p1a_config_from_guard(const GuardState& state);
 
-// True when the two callback hooks may be installed: patch.dry_run is set and
-// the P0.0 byte check passed. Anything else keeps them off (fail closed for
-// the hook, fail open for the gallery: the callbacks keep working).
+// True when the two observe-only callback hooks may be installed: hooks are
+// enabled, the patch section is not in write mode, and the P0.0 byte check
+// passed. dry_run being false does not block the observer.
 bool p1a_hook_gate(const P1aConfig& config, bool version_ok);
 
 struct P1aStatusSink {

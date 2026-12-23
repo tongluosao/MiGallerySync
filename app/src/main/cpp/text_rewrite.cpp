@@ -821,7 +821,7 @@ RetryOutcome text_start_for_process(const char* data_dir, const GuardState& guar
         std::lock_guard<std::mutex> lock(g_p25.status_mu);
         g_p25.status = TextRewriteStatus{};
         g_p25.status.enabled = guard.text_enabled;
-        g_p25.status.dry_run = guard.text_enabled ? guard.text_sample_only : true;
+        g_p25.status.dry_run = guard.text_enabled ? guard.text_sample_only : false;
         g_p25.status.sample_limit = static_cast<uint32_t>(guard.text_sample_limit);
         std::snprintf(g_p25.status.gate, sizeof(g_p25.status.gate), "%s",
                       !guard.text_enabled ? "off" : (guard.text_sample_only ? "dry_run" : "apply"));
@@ -1137,7 +1137,7 @@ bool text_hook_installed() { return false; }
 TextRewriteStatus text_current_status() {
     TextRewriteStatus status;
     status.enabled = false;
-    status.dry_run = true;
+    status.dry_run = false;
     std::snprintf(status.reason, sizeof(status.reason), "%s", "host_build");
     return status;
 }
