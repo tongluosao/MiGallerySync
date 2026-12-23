@@ -15,6 +15,20 @@ import java.io.File
  * 清单必须引用配置、配置必须默认禁止明文且只放行 127.0.0.1 / localhost。
  */
 class NetworkSecurityConfigTest {
+    @Test
+    fun credentialsAndMediaIndexesStayOnThisDevice() {
+        val manifest = projectFile("src/main/AndroidManifest.xml").readText()
+        assertTrue(manifest.contains("android:allowBackup=\"false\""))
+        val rules = projectFile("src/main/res/xml/data_extraction_rules.xml").readText()
+        val legacy = projectFile("src/main/res/xml/backup_rules.xml").readText()
+        for (scope in listOf("cloud-backup", "device-transfer", "full-backup-content")) {
+            val xml = if (scope == "full-backup-content") legacy else rules
+            val segment = xml.substringAfter("<$scope>").substringBefore("</$scope>")
+            for (domain in listOf("file", "database", "sharedpref", "root", "external")) {
+                assertTrue(segment.contains("<exclude domain=\"$domain\" path=\".\""))
+            }
+        }
+    }
 
     @Test
     fun manifestReferencesNetworkSecurityConfig() {

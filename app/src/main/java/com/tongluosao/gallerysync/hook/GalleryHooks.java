@@ -86,6 +86,8 @@ public final class GalleryHooks {
     private volatile OriginalRestoreHook mOriginalRestoreHook;
     /** One-shot, registry-verified restore for a fixed Gallery-private request file. */
     private final MetadataRestoreJob mMetadataRestoreJob;
+    /** Automatic old-remote mgs-meta/2 backfill (spec 8): independent thread/connection. */
+    private final MetaBackfillHook mMetaBackfillHook;
     /** Protects registered WebDAV originals when Gallery's native slim operation runs. */
     private volatile SlimHook mSlimHook;
     private volatile NativeDownloadHook mNativeDownloadHook;
@@ -123,6 +125,7 @@ public final class GalleryHooks {
         this.mClassLoader = classLoader;
         this.mReader = CloudItemReader.create(classLoader);
         this.mMetadataRestoreJob = new MetadataRestoreJob(classLoader);
+        this.mMetaBackfillHook = new MetaBackfillHook(classLoader);
     }
 
     public static GalleryHooks install(XposedInterface xposed, ClassLoader classLoader) {
@@ -189,6 +192,7 @@ public final class GalleryHooks {
     public void setConfig(Config config) {
         mConfig = config;
         mMetadataRestoreJob.setConfig(config);
+        mMetaBackfillHook.setConfig(config);
         OriginalRestoreHook originalRestore = mOriginalRestoreHook;
         if (originalRestore != null) {
             originalRestore.setConfig(config);
@@ -423,6 +427,7 @@ public final class GalleryHooks {
         NativeDownloadHook hook = new NativeDownloadHook(mXposed, mClassLoader,
                 this::onNativeDownloadRequested, this::currentConfig);
         mNativeDownloadHook = hook;
+        hook.setMetaBackfillKick(() -> mMetaBackfillHook.kick("native_download_tick"));
         hook.install();
     }
 
@@ -969,6 +974,12 @@ public final class GalleryHooks {
             Logger.w("event=self_drive_scan_failed reason=" + reason, t);
             return;
         }
+        try {
+            // 规格 §8.1：同步开启且非只读时，随自驱节拍自动补旧远端缺失/v1 侧车（独立线程/连接）
+            mMetaBackfillHook.kick(reason);
+        } catch (Throwable t) {
+            Logger.d("event=meta_backfill_kick_failed reason=" + t.getClass().getSimpleName());
+        }
         if (items.isEmpty()) {
             return;
         }
@@ -1015,8 +1026,7 @@ public final class GalleryHooks {
      * 天然有写权限；模块 App 进程没有。
      *
      * <p>注册时用 {@code RECEIVER_EXPORTED}：发送方是另一个 App（模块 App）的 UID，
-     * 不导出的话一个字节也收不到。这不会扩大攻击面 —— action 是带包名的私有字符串，
-     * 而框架本身已经用 {@code setPackage} 把它定向到了模块 App。
+     * 接收时检查发送方的签名权限，防止其他应用伪造维护命令。
      */
     private void ensureCommandReceiver() {
         try {
@@ -1040,11 +1050,9 @@ public final class GalleryHooks {
                 }
             };
             IntentFilter filter = new IntentFilter(ProgressProtocol.ACTION_COMMAND);
-            if (Build.VERSION.SDK_INT >= 33) {
-                context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
-            } else {
-                context.registerReceiver(receiver, filter);
-            }
+            int flags = Build.VERSION.SDK_INT >= 33 ? Context.RECEIVER_EXPORTED : 0;
+            context.registerReceiver(receiver, filter,
+                    "com.tongluosao.gallerysync.permission.COMMAND", null, flags);
             mCommandReceiver = receiver;
             Logger.i("event=command_receiver_registered");
         } catch (Throwable t) {
@@ -1092,6 +1100,8 @@ public final class GalleryHooks {
             startSlimWorker(intent.getIntExtra(ProgressProtocol.EXTRA_CONCURRENCY, DEFAULT_SLIM_CONCURRENCY));
         } else if (ProgressProtocol.CMD_SLIM_STOP.equals(command)) {
             SlimWorker.get().stop();
+        } else if (ProgressProtocol.CMD_META_BACKFILL.equals(command)) {
+            mMetaBackfillHook.kick("command");
         }
     }
 
