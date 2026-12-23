@@ -546,4 +546,12 @@
     <string name="native_restart">重启相册并应用</string>
     <string name="native_round_idle">本轮已结束，等待下次扫描</string>
     <string name="native_no_probe">暂无连接检测结果</string>
+    <string name="group_issue_log">问题反馈</string>
+    <string name="export_log_title">导出脱敏日志</string>
+    <string name="export_log_summary">将版本、运行状态与近期事件保存到下载目录，方便提交 Issue。不会上传文件。</string>
+    <string name="export_log_busy">正在整理诊断信息…</string>
+    <string name="export_log_saved">已保存到下载目录（Download）\n%1$s\n包含 %2$d 条脱敏事件，可作为 Issue 附件。</string>
+    <string name="export_log_empty">已保存到下载目录（Download）\n%1$s\n仅包含运行状态。未读取到可导出的事件，请复现问题后重试。</string>
+    <string name="export_log_failed">保存失败，请检查下载目录和剩余空间后重试。</string>
+    <string name="export_log_denied">需要存储权限才能保存到下载目录。请授权后重试。</string>
 </resources>

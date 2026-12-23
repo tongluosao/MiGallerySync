@@ -136,6 +136,7 @@ internal fun SettingsContent(
             Screen.HOME -> item(key = "home") { SettingsHome(model, mirror, backend, onOpen) }
             Screen.ADVANCED -> {
                 item(key = "advanced") { AdvancedSettings(mirror, backend, repository, onOpen, model.backupEnabled) }
+                item(key = "issue-log") { IssueLogCard(model, mirror, backend.isNative, repository) }
             }
             Screen.ENGINE -> item { EngineConfigCard(engine) }
             Screen.RESTORE -> item {

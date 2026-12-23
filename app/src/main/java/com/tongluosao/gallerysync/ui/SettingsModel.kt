@@ -227,6 +227,7 @@ class SettingsModel : CoroutineScope {
     var writeFailed by mutableStateOf(false)
         private set
 
+    internal val issueLog = IssueLogModel(this)
     private var prefs: SharedPreferences? = null
     private val pendingValues = HashMap<String, Any>()
     private var pendingJob: Job? = null

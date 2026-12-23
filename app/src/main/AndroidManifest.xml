@@ -6,6 +6,8 @@
         android:protectionLevel="signature" />
     <uses-permission android:name="com.tongluosao.gallerysync.permission.COMMAND" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Only Android 9 needs a storage permission for a file in public Downloads. -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- 进度页显示正在上传照片的缩略图。Android 13 起媒体读取拆成图片/视频两项，
