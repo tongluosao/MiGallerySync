@@ -138,7 +138,10 @@ object NativeStatusParser {
                         bytes = item.long("bytes"),
                         attempts = item.long("attempts"),
                         reason = item.str("reason"),
-                        updatedAt = item.long("updated_at")
+                        updatedAt = item.long("updated_at"),
+                        // 原样读取、不做 basename：rel 是给缩略图拼本地路径的，
+                        // 与 name 的展示语义不同，绝不能在这里截断
+                        rel = item.str("rel")
                     )
                 },
                 download = root.obj("download")?.let { section ->
@@ -158,6 +161,7 @@ object NativeStatusParser {
                                 quarantined = c.long("quarantined"),
                                 skipped = c.long("skipped"),
                                 conflicts = c.long("conflicts"),
+                                postProcessing = c.long("post_processing"),
                                 bytesTotal = c.long("bytes_total"),
                                 bytesDone = c.long("bytes_done"),
                                 updatedAt = c.long("updated_at")
@@ -174,7 +178,8 @@ object NativeStatusParser {
                                 attempts = item.long("attempts"),
                                 nextAt = item.long("next_at"),
                                 reason = item.str("reason"),
-                                updatedAt = item.long("updated_at")
+                                updatedAt = item.long("updated_at"),
+                                rel = item.str("rel")
                             )
                         }
                     )
@@ -187,6 +192,7 @@ object NativeStatusParser {
                         done = section.long("done"),
                         failed = section.long("failed"),
                         skipped = section.long("skipped"),
+                        postProcessing = section.long("post_processing"),
                         bytesDone = section.long("bytes_done"),
                         bytesTotal = section.long("bytes_total"),
                         speedBps = section.long("speed_bps")

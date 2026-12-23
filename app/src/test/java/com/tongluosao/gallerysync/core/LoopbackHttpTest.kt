@@ -245,7 +245,7 @@ class LoopbackHttpTest {
         MiniServer { request ->
             when (request.path) {
                 "/health" -> response(200, """{"engine":"mgs-native","api":2,"pid":7,"uptime_s":1,"mode":"upload"}""")
-                "/status" -> response(200, statusBody())
+                "/status", "/status?limit=200" -> response(200, statusBody())
                 else -> response(404, """{"error":"not_found"}""")
             }
         }.use { server ->

@@ -327,17 +327,12 @@ class ProgressSectionsTest {
     // ---- 两块的高度份额 ----
 
     @Test
-    fun blockWeightsSplitEvenlyUnlessOneSideIsEmpty() {
-        // 两块都有内容：对半分，谁高谁低会让人以为下面是次要的
-        assertEquals(1f, ProgressSections.blockWeights(3, 5).first, 0.0001f)
-        assertEquals(1f, ProgressSections.blockWeights(3, 5).second, 0.0001f)
-        // 空的让出份额，另一块不至于挤在半屏里滚
-        assertEquals(1.3f, ProgressSections.blockWeights(3, 0).first, 0.0001f)
-        assertEquals(0.7f, ProgressSections.blockWeights(3, 0).second, 0.0001f)
-        assertEquals(0.7f, ProgressSections.blockWeights(0, 4).first, 0.0001f)
-        // 两边都空：还是对半，不能出现"两个小块挤在顶部"
-        assertEquals(1f, ProgressSections.blockWeights(0, 0).first, 0.0001f)
-        assertEquals(1f, ProgressSections.blockWeights(0, 0).second, 0.0001f)
+    fun blockWeightsShareHalfOnlyWhenBothSidesHaveTasks() {
+        // 两侧都有任务时各占一半；一侧为空时它不占 weight，让另一侧借用空间
+        assertEquals(1f to 1f, ProgressSections.blockWeights(3, 5))
+        assertEquals(1f to 0f, ProgressSections.blockWeights(3, 0))
+        assertEquals(0f to 1f, ProgressSections.blockWeights(0, 4))
+        assertEquals(0f to 0f, ProgressSections.blockWeights(0, 0))
     }
 
     @Test

@@ -115,6 +115,9 @@ data class ProgressUiState(
     val totalItems: Int = 0,
     val doneBytes: Long = 0L,
     val totalBytes: Long = 0L,
+    /** 字节已 100%、后台还在校验/发布的项（不计入 done，但计入总量） */
+    val postItems: Int = 0,
+    val postBytes: Long = 0L,
     val timestamp: Long = 0L
 ) {
     val received: Boolean get() = timestamp > 0L
@@ -143,10 +146,13 @@ data class ProgressUiState(
         get() {
             val doneKeys = completed.mapTo(HashSet(completed.size * 2)) { it.key }
             val activeDown = tasks.filter { it.downloading && it.uploading }
+            // 已完成的项不再留在"下载"活跃栏里：它们已经落地，继续占着列表只会让用户
+            // 以为还在下。最近完成的记录仍由 [completed] 保存（供调试/后续"最近完成"用），
+            // 但不参与这里。
             val queuedDown = tasks.filter {
                 it.downloading && !it.uploading && it.key !in doneKeys
             }
-            return activeDown + completed + queuedDown
+            return activeDown + queuedDown
         }
 
     /** 下载以外（上传）的行 */
@@ -401,6 +407,8 @@ class ProgressModel {
                 totalItems = root.optInt("sTotalItems", 0),
                 doneBytes = root.optLong("sDoneBytes", 0L),
                 totalBytes = root.optLong("sTotalBytes", 0L),
+                postItems = root.optInt(ProgressProtocol.UPLOAD_POST_ITEMS, 0),
+                postBytes = root.optLong(ProgressProtocol.UPLOAD_POST_BYTES, 0L),
                 timestamp = root.optLong("ts", 0L)
             )
         } catch (t: Throwable) {

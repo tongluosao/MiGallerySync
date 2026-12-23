@@ -136,7 +136,12 @@ data class NativeEngineStatus(
         val bytes: Long? = null,
         val attempts: Long? = null,
         val reason: String? = null,
-        val updatedAt: Long? = null
+        val updatedAt: Long? = null,
+        /**
+         * v2.2：相对主存储根的 POSIX 相对路径，仅用于本地缩略图解码。
+         * 旧引擎缺省为 null；展示层绝不把它写进日志。
+         */
+        val rel: String? = null
     )
 
     /**
@@ -165,6 +170,8 @@ data class NativeEngineStatus(
             val quarantined: Long? = null,
             val skipped: Long? = null,
             val conflicts: Long? = null,
+            /** 字节已 100% 落临时文件、后台正在校验/发布，尚未算 done 的项 */
+            val postProcessing: Long? = null,
             val bytesTotal: Long? = null,
             val bytesDone: Long? = null,
             val updatedAt: Long? = null
@@ -181,7 +188,9 @@ data class NativeEngineStatus(
             val attempts: Long? = null,
             val nextAt: Long? = null,
             val reason: String? = null,
-            val updatedAt: Long? = null
+            val updatedAt: Long? = null,
+            /** v2.2：相对主存储根的 POSIX 相对路径，仅用于本地缩略图解码 */
+            val rel: String? = null
         )
     }
 
@@ -197,6 +206,8 @@ data class NativeEngineStatus(
         val done: Long? = null,
         val failed: Long? = null,
         val skipped: Long? = null,
+        /** 上传 body 已 100%、响应/写后校验/账本仍在后台进行 */
+        val postProcessing: Long? = null,
         val bytesDone: Long? = null,
         val bytesTotal: Long? = null,
         val speedBps: Long? = null

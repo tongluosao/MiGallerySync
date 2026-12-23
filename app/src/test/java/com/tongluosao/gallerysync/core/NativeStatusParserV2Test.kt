@@ -296,4 +296,36 @@ class NativeStatusParserV2Test {
         assertEquals(2, value.api)
         assertEquals(9, value.pid)
     }
+
+    @Test
+    fun v2ParsesPostProcessingCountersAndThumbnailRel() {
+        val parsed = status(
+            """
+            {"engine":"mgs-native","api":2,
+             "items":[
+               {"dir":"download","path_hash":"aa11","name":"IMG_1.JPG","state":"post_processing",
+                "size":100,"bytes":100,"attempts":0,"reason":"","updated_at":1,
+                "rel":"DCIM/Camera/IMG_1.JPG"},
+               {"dir":"upload","path_hash":"bb22","name":"VID_1.MP4","state":"uploading",
+                "size":200,"bytes":50,"rel":"DCIM/Camera/VID_1.MP4"}
+             ],
+             "download":{"enabled":true,
+               "counters":{"post_processing":2,"done":1,"skipped":1},
+               "items":[{"path_hash":"cc33","state":"post_processing",
+                         "size":10,"bytes":10,"rel":"DCIM/Camera/CC.jpg"}]},
+             "upload":{"running":1,"post_processing":3}}
+            """.trimIndent()
+        )
+        // rel 只给本地缩略图解码用：解析层原样保留，不做 basename
+        assertEquals("DCIM/Camera/IMG_1.JPG", parsed.items[0].rel)
+        assertEquals("post_processing", parsed.items[0].state)
+        assertEquals("DCIM/Camera/VID_1.MP4", parsed.items[1].rel)
+        assertEquals("DCIM/Camera/CC.jpg", parsed.download?.items?.single()?.rel)
+        assertEquals(2L, parsed.download?.counters?.postProcessing)
+        assertEquals(3L, parsed.upload?.postProcessing)
+        // 缺省（旧引擎）：rel 保持 null，post_processing 保持 null 而不是 0
+        val legacy = status("""{"engine":"mgs-native","api":2,"upload":{"running":1}}""")
+        assertNull(legacy.upload?.postProcessing)
+        assertNull(legacy.items.firstOrNull())
+    }
 }

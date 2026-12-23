@@ -187,7 +187,7 @@ internal object LoopbackHttp {
                 ?: return Result.Failed(LoopbackHttpReasons.BAD_RESPONSE)
         }
         val body = readBody(input, length, maxBodyBytes)
-        return Result.Ok(code, headers["content-type"], body.toString(charsetOf(headers["content-type"])))
+        return Result.Ok(code, headers["content-type"], String(body.toByteArray(), charsetOf(headers["content-type"])))
     }
 
     /** 按 Content-Length 读，缺省读到 EOF；两种情况都封顶到 cap */

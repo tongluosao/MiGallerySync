@@ -40,6 +40,19 @@ class NativeStatusRepositoryTest {
 
     private fun unavailable(reason: String = NativeStatusReasons.TIMEOUT) = NativePollResult.Unavailable(reason)
 
+    private fun withTransfer(running: Long = 0, active: Long = 0, post: Long = 0) = detected().let { d ->
+        requireNotNull(d.status)
+        d.copy(
+            status = d.status.copy(
+                upload = NativeEngineStatus.Upload(running = running),
+                download = NativeEngineStatus.Download(
+                    enabled = true,
+                    counters = NativeEngineStatus.Download.Counters(active = active, postProcessing = post)
+                )
+            )
+        )
+    }
+
     @Test
     fun successPollsEveryTwoSeconds() = runBlocking {
         val repository = NativeStatusRepository(
@@ -148,6 +161,35 @@ class NativeStatusRepositoryTest {
         delay(200)
         assertEquals(2, poller.polls)
         assertEquals(NativeStatusPhase.UNAVAILABLE, repository.state.value.phase)
+    }
+
+    @Test
+    fun liveTransfersPollEveryHalfSecond() = runBlocking {
+        val repository = NativeStatusRepository(
+            client = FakePoller(listOf(withTransfer(running = 3), withTransfer(active = 8), withTransfer(post = 1))),
+            scope = this,
+            io = Dispatchers.Unconfined,
+            loopDelay = {},
+            clock = { 0L }
+        )
+        assertEquals(PollBackoff.ACTIVE_MS, repository.pollOnce())
+        assertEquals(500L, repository.pollOnce())
+        assertEquals(500L, repository.pollOnce())
+        assertEquals(NativeStatusPhase.ACTIVE, repository.state.value.phase)
+    }
+
+    @Test
+    fun idleStatusUsesNormalCadenceAgain() = runBlocking {
+        val repository = NativeStatusRepository(
+            client = FakePoller(listOf(withTransfer(running = 2), withTransfer(), detected())),
+            scope = this,
+            io = Dispatchers.Unconfined,
+            loopDelay = {},
+            clock = { 0L }
+        )
+        assertEquals(PollBackoff.ACTIVE_MS, repository.pollOnce())
+        assertEquals(PollBackoff.NORMAL_MS, repository.pollOnce())
+        assertEquals(PollBackoff.NORMAL_MS, repository.pollOnce())
     }
 
     @Test

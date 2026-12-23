@@ -53,7 +53,9 @@ object NativeDownloads {
         val attempts: Long?,
         val reason: String?,
         val updatedAt: Long?,
-        val name: String? = null
+        val name: String? = null,
+        /** v2.2 的相对主存储根路径；只用于本地缩略图，展示/日志都用 [displayName] */
+        val rel: String? = null
     ) {
         /** 行首显示的文件名：basename 优先，旧引擎回退 hash 前 8 位（绝不拼路径） */
         val displayName: String
@@ -68,7 +70,13 @@ object NativeDownloads {
          */
         val fraction: Float?
             get() {
-                if (state == "done" || state == "skip") return 1f
+                // 后处理项的字节已经 100%，只是还没做完校验/发布：行内进度条必须满，
+                // 否则用户会看到"卡在 99%"而实际上网络早就传完了
+                if (state == "done" || state == "skip" || state == "skipped" ||
+                    state == "post_processing"
+                ) {
+                    return 1f
+                }
                 val total = size ?: return null
                 if (total <= 0L) return null
                 val done = (bytes ?: 0L).coerceIn(0L, total)
@@ -82,7 +90,74 @@ object NativeDownloads {
         /** 是否正在动：只有进行中的行才值得显示自己的速度/进度条 */
         val transferring: Boolean
             get() = state == "active" || state == "uploading"
+
+        /** 后台后处理中：网络已经传完，只剩校验/落盘/发布 */
+        val postProcessing: Boolean
+            get() = state == "post_processing"
+
+        /** 视频按扩展名判断（与传输层的视频判定同一组后缀）；缩略图用首帧 */
+        val video: Boolean
+            get() = displayName.substringAfterLast('.', "").lowercase() in VIDEO_EXTENSIONS
+
+        /** 图片占位图标用；未知扩展名两边都不算，展示层给通用文件占位 */
+        val image: Boolean
+            get() = displayName.substringAfterLast('.', "").lowercase() in IMAGE_EXTENSIONS
+
+        /** 下载项本地已落盘、可解码缩略图时才给出（不检查权限，由解码器兜底失败） */
+        val thumbnailPath: String?
+            get() = localPathOf(rel)
     }
+
+    /**
+     * 主存储根。只用于把 /status 的 rel 拼成本地绝对路径，拼出来的路径只在内存里
+     * 交给解码器，绝不回传引擎、也不写日志。
+     */
+    private const val EXTERNAL_STORAGE_ROOT = "/storage/emulated/0"
+
+    /**
+     * 把引擎给的相对路径解析成本地绝对路径；形状不合法一律返回 null（宁可不显示缩略图，
+     * 也不拿一个 ../ 或绝对路径去解码）。校验规则与 C++ 发布端一致：
+     * 非空、≤512 字节、无反斜杠/控制字符、无空段/./..、不以斜杠开头或结尾。
+     */
+    fun localPathOf(rel: String?): String? {
+        val raw = rel?.trim() ?: return null
+        if (raw.isEmpty() || raw.length > 512) return null
+        if (raw.toByteArray(Charsets.UTF_8).size > 512) return null
+        if (raw.startsWith('/') || raw.endsWith('/')) return null
+        if (raw.indexOf('\\') >= 0) return null
+        if (raw.any { it.code < 0x20 || it.code == 0x7f }) return null
+        val segments = raw.split('/')
+        if (segments.any { it.isEmpty() || it == "." || it == ".." }) return null
+        return EXTERNAL_STORAGE_ROOT + "/" + raw
+    }
+
+    /**
+     * 传输页首屏除了正在传输的 k 路外，最多再露出的等待/失败行数。
+     * 更长的尾部靠滚动到底懒加载，避免半屏页面被几十条等待项撑满。
+     */
+    const val TRANSFER_WAITING_PEEK = 4
+
+    /** 每次下滑触底再追加的行数 */
+    const val TRANSFER_PAGE_SIZE = 8
+
+    /** 传输页首屏显示行数：真实进行中的行全部露出，再带几个等待/失败项 */
+    fun initialVisibleCount(rows: List<Row>): Int {
+        if (rows.isEmpty()) return 0
+        val active = rows.count { it.transferring }
+        return (active + TRANSFER_WAITING_PEEK).coerceAtMost(rows.size)
+    }
+
+    /** 已加载页数 → 当前可显示的行数（总行数封顶，不会越界） */
+    fun visibleCount(total: Int, initial: Int, pages: Int): Int {
+        if (total <= 0) return 0
+        val base = initial.coerceIn(0, total)
+        val extra = pages.coerceAtLeast(0) * TRANSFER_PAGE_SIZE
+        return (base + extra).coerceAtMost(total)
+    }
+
+    private val VIDEO_EXTENSIONS = setOf("mp4", "mov", "m4v", "mkv", "webm", "3gp")
+
+    private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "heic", "heif", "webp", "gif")
 
     /**
      * 一条车道（上传或下载）的聚合视图。
@@ -100,39 +175,74 @@ object NativeDownloads {
         val conflicts: Int,
         val bytesDone: Long = 0L,
         val bytesTotal: Long = 0L,
-        val speedBps: Long = 0L
+        val speedBps: Long = 0L,
+        /** 字节已 100%、后台还在校验/发布的条数（不算 done，也不显示在活跃列表里） */
+        val postProcessing: Int = 0
     ) {
         val empty: Boolean
             get() = rows.isEmpty()
+
+        /**
+         * 进度页"进行中"列表该显示的行：已完成/已跳过/后处理中/已隔离都立刻摘掉。
+         *
+         * <p>row 列表本身保留完整快照（方便调试与后续"最近完成"），过滤只发生在展示层，
+         * 所以不会影响顶部总进度的计数。排序把真实进行中的行放最上面，其次是等待，
+         * 最后才是失败/冲突；这样传输页露出的"进行中"只会是 k 路 worker 实际在跑的项。
+         */
+        val activeRows: List<Row>
+            get() = rows
+                .filter {
+                    it.state != "done" && it.state != "skip" && it.state != "skipped" &&
+                        it.state != "post_processing" && it.state != "quarantined"
+                }
+                .sortedBy { transferRank(it.state) }
 
         /** 这一轮要处理的总条数（各状态相加，不从 rows 数 —— rows 会被 limit 截断） */
         val totalItems: Int
             get() = (
                 running.coerceAtLeast(0) + queued.coerceAtLeast(0) + done.coerceAtLeast(0) +
-                    failed.coerceAtLeast(0) + conflicts.coerceAtLeast(0)
+                    failed.coerceAtLeast(0) + conflicts.coerceAtLeast(0) +
+                    postProcessing.coerceAtLeast(0)
                 )
 
         val hasTotals: Boolean
             get() = totalItems > 0 || bytesTotal > 0L
 
-        /** 总进度条：有字节总量时按字节算，否则按条数算；都没有时为 null（画不确定态） */
+        /**
+         * 总进度条：取"按条数"和"按字节"里更靠前的那个。
+         *
+         * <p>按字节的 bytes_total 覆盖全部历史/排队项（含跳过项），而 bytes_done
+         * 只累计实际传输的字节（重启或在 HEAD/PROPFIND 阶段跳过的项不计），
+         * 单用字节会把总条常年钉在 0%。条数口径的 done / totalItems 反映已处理
+         * 完的项；字节口径让当前传输项的字节流动仍能推动进度条。两者都没有时
+         * 为 null（画不确定态）。
+         */
         val fraction: Float?
             get() {
-                if (bytesTotal > 0L) {
-                    val done = bytesDone.coerceIn(0L, bytesTotal)
-                    return done.toFloat() / bytesTotal.toFloat()
-                }
                 val total = totalItems
-                if (total <= 0) return null
-                return done.coerceIn(0, total).toFloat() / total.toFloat()
+                val byCount = if (total > 0) {
+                    done.coerceIn(0, total).toFloat() / total.toFloat()
+                } else {
+                    null
+                }
+                val byBytes = if (bytesTotal > 0L) {
+                    bytesDone.coerceIn(0L, bytesTotal).toFloat() / bytesTotal.toFloat()
+                } else {
+                    null
+                }
+                return when {
+                    byCount != null && byBytes != null -> maxOf(byCount, byBytes)
+                    byCount != null -> byCount
+                    else -> byBytes
+                }
             }
 
         val percent: Int
             get() = fraction?.let { (it * 100f).toInt().coerceIn(0, 100) } ?: 0
 
-        /** 还有活没干完（决定汇总卡片报速度还是"全部完成"） */
+        /** 还有活没干完（决定汇总卡片报速度还是"全部完成"）：后处理也算没干完 */
         val busy: Boolean
-            get() = running > 0 || queued > 0
+            get() = running > 0 || queued > 0 || postProcessing > 0
     }
 
     data class View(
@@ -149,9 +259,10 @@ object NativeDownloads {
     ) {
         /** 未启用且无任务的队列只在高级设置中显示。 */
         val showInTransfers: Boolean
-            get() = available && (enabled || !download.empty || download.running > 0 ||
+            get() = available && (enabled || download.activeRows.isNotEmpty() || download.running > 0 ||
                 download.queued > 0 || download.failed > 0 || download.conflicts > 0 ||
-                upload.running > 0 || upload.queued > 0 || upload.failed > 0)
+                download.postProcessing > 0 || upload.running > 0 || upload.queued > 0 ||
+                upload.failed > 0 || upload.postProcessing > 0)
 
         val canPause: Boolean
             get() = available && enabled && !paused
@@ -182,7 +293,8 @@ object NativeDownloads {
                     attempts = it.attempts,
                     reason = it.reason,
                     updatedAt = it.updatedAt,
-                    name = it.name
+                    name = it.name,
+                    rel = it.rel
                 )
             }
 
@@ -204,15 +316,17 @@ object NativeDownloads {
                     ?: uploadRows.count { it.state == "uploading" },
                 queued = upload?.queued?.toInt() ?: status?.queue?.pending?.toInt()
                     ?: uploadRows.count { it.state == "pending" || it.state == "retry" },
-                done = upload?.done?.toInt() ?: status?.queue?.done?.toInt()
-                    ?: uploadRows.count { it.state == "done" },
+                // 跳过项也算“已完成”：否则 100 项里跳过 40 项时总百分比永远停在 60%
+                done = uploadDoneCount(upload, status?.queue?.done, uploadRows),
                 failed = upload?.failed?.toInt() ?: status?.queue?.failed?.toInt()
                     ?: uploadRows.count { it.state == "failed" },
                 conflicts = 0,
                 // 引擎给了 0 就是 0（"这轮还没传字节"），-1/缺失才回退到行里的字节和
                 bytesDone = upload?.bytesDone?.takeIf { it >= 0L } ?: sumBytes(uploadRows) { it.bytes },
                 bytesTotal = upload?.bytesTotal?.takeIf { it > 0L } ?: sumBytes(uploadRows) { it.size },
-                speedBps = upload?.speedBps?.coerceAtLeast(0L) ?: 0L
+                speedBps = upload?.speedBps?.coerceAtLeast(0L) ?: 0L,
+                postProcessing = upload?.postProcessing?.toInt()
+                    ?: uploadRows.count { it.state == "post_processing" }
             ),
             download = LaneView(
                 lane = Lane.DOWNLOAD,
@@ -220,15 +334,37 @@ object NativeDownloads {
                 running = counters?.active?.toInt() ?: downloadRows.count { it.state == "active" },
                 queued = counters?.let { (it.pending ?: 0).toInt() + (it.planned ?: 0).toInt() }
                     ?: downloadRows.count { it.state == "pending" || it.state == "planned" },
-                done = counters?.done?.toInt() ?: downloadRows.count { it.state == "done" || it.state == "skip" },
+                // 跳过项同样计入已完成，避免总百分比被 skipped 拉低
+                done = ((counters?.done ?: downloadRows.count { it.state == "done" }.toLong())
+                    + (counters?.skipped
+                    ?: downloadRows.count { it.state == "skip" || it.state == "skipped" }.toLong())).toInt(),
                 failed = counters?.let { (it.failed ?: 0).toInt() + (it.quarantined ?: 0).toInt() }
                     ?: downloadRows.count { it.state == "failed" || it.state == "quarantined" },
                 conflicts = counters?.conflicts?.toInt() ?: downloadRows.count { it.state == "conflict" },
                 bytesDone = counters?.bytesDone?.takeIf { it >= 0L } ?: sumBytes(downloadRows) { it.bytes },
                 bytesTotal = counters?.bytesTotal?.takeIf { it > 0L } ?: sumBytes(downloadRows) { it.size },
-                speedBps = download?.speedBps?.coerceAtLeast(0L) ?: 0L
+                speedBps = download?.speedBps?.coerceAtLeast(0L) ?: 0L,
+                postProcessing = counters?.postProcessing?.toInt()
+                    ?: downloadRows.count { it.state == "post_processing" }
             )
         )
+    }
+
+    /** 上传车道的已完成计数：有聚合对象就加上 skipped，旧引擎退回按行聚合（skip/skipped 也算完成） */
+    private fun uploadDoneCount(
+        upload: NativeEngineStatus.Upload?,
+        queueDone: Long?,
+        rows: List<Row>
+    ): Int {
+        val aggregated = upload?.done ?: queueDone
+        if (aggregated == null) {
+            return rows.count {
+                it.state == "done" || it.state == "skip" || it.state == "skipped"
+            }
+        }
+        val skipped = upload?.skipped
+            ?: rows.count { it.state == "skip" || it.state == "skipped" }.toLong()
+        return (aggregated + skipped).toInt()
     }
 
     /** 行里已知的字节求和：引擎没给聚合值时用它撑起总进度条（未知的单个值不参与） */
@@ -254,7 +390,8 @@ object NativeDownloads {
                 attempts = item.attempts,
                 reason = item.reason,
                 updatedAt = item.updatedAt,
-                name = item.name
+                name = item.name,
+                rel = item.rel
             )
         }
     }
@@ -262,8 +399,22 @@ object NativeDownloads {
     /** 状态短令牌不变形：UI 按令牌取文案，未知值原样显示 */
     fun stateOf(row: Row): String = row.state ?: ""
 
-    /** 失败/冲突/隔离才值得显示原因；正常项不刷一行噪音 */
+    /** 排序档位：真实进行中 → 等待/重试计划 → 失败/冲突，未知状态排最后 */
+    private fun transferRank(state: String?): Int = when (state) {
+        "active", "uploading" -> 0
+        "pending", "retry", "planned" -> 1
+        "failed", "conflict" -> 2
+        else -> 3
+    }
+
+    /**
+     * 失败/冲突/隔离才值得显示原因；传输中/等待项即使带着上一轮的残留 reason
+     * 也不显示红字，避免出现"明明在传输却有红色原因"。
+     */
     fun reasonOf(row: Row): String? {
+        if (row.state != "failed" && row.state != "conflict" && row.state != "quarantined") {
+            return null
+        }
         val reason = row.reason?.takeIf { it.isNotEmpty() } ?: return null
         return reason
     }
