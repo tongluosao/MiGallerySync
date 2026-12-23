@@ -61,6 +61,7 @@
 #include "text_rewrite.h"
 #include "trash_watcher.h"
 #include "upload_self_drive.h"
+#include "upload_events.h"
 
 namespace {
 // 目标进程自己的 cache 目录一定可写；/data/local/tmp 只是兜底（SELinux 常拒 app 写 shell_data_file）。
@@ -902,6 +903,12 @@ void start_scanner_if_enabled() {
     // the loop waits the normalized interval (600000 ms production, test key
     // download.self_drive_test_interval_ms clamped to 500..600000) without
     // overlapping a still-running round or replaying missed ticks.
+#ifdef __ANDROID__
+    g_upload_self_drive = new mgs::UploadSelfDrive(std::move(hooks), interval_ms,
+            std::make_unique<mgs::UploadMediaClock>(scan_config));
+#else
+    g_upload_self_drive = new mgs::UploadSelfDrive(std::move(hooks), interval_ms);
+#endif
     g_upload_self_drive->start();
 }
 // P1a / P1c: event-driven observation (default dry-run).

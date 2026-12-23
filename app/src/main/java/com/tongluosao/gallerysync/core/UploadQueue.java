@@ -411,6 +411,7 @@ public final class UploadQueue {
     private final Object mWorkerLock = new Object();
     /** worker 循环在锁外读它，必须 volatile；热重载时由 shutdown() 置假 */
     private volatile boolean mRunning = true;
+    private MediaSaveObserver mMediaObserver;
 
     /**
      * 复用的 WebDAV 客户端：连接 keep-alive 的载体，目标变了才换。**每路一个** ——
@@ -778,6 +779,12 @@ public final class UploadQueue {
             mProbeChannelStreak = 0;
             mLock.notifyAll();
         }
+        synchronized (this) {
+            if (mMediaObserver != null) {
+                mMediaObserver.close();
+                mMediaObserver = null;
+            }
+        }
         // 这些项已经 taskStart 过、也 beginUpload 过，得自己把账还回去。
         // 走 endItemProgress 而不是裸的 taskEnd：它同时把 key 从 mPublished 里摘掉，
         // 否则新一代的队列会以为这一项"还在传"，界面上永远少一条排队
@@ -969,6 +976,16 @@ public final class UploadQueue {
     /** 驱动相册原生进度界面的桥；为 null 时界面不显示进度，上传照常 */
     public synchronized void setProgress(HostSyncState progress) {
         mProgress = progress;
+        if (progress != null && mRunning && mMediaObserver == null) {
+            mMediaObserver = MediaSaveObserver.start(mContext, () -> {
+                Config config = mConfig;
+                HostSyncState bridge = mProgress;
+                if (mRunning && bridge != null && config != null && config.isReady()
+                        && config.isBackupEnabled() && NetGuard.canUpload(mContext, config.isWifiOnly())) {
+                    bridge.requestAfterSave(mContext);
+                }
+            });
+        }
     }
 
     public void setConfig(Config config) {

@@ -6,6 +6,7 @@
         android:protectionLevel="signature" />
     <uses-permission android:name="com.tongluosao.gallerysync.permission.COMMAND" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Only Android 9 needs a storage permission for a file in public Downloads. -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -46,6 +47,16 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.Gallerysync">
+
+        <service android:name=".ui.MediaBackupJob"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="true" />
+        <receiver android:name=".ui.MediaBackupReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <!-- 空间优化页：由注入相册进程的 SlimEntryHook 拉起，所以必须 exported
              （启动方是相册进程，不同 UID）。它只读写模块自己的 prefs 与进度广播，

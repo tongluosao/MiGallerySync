@@ -68,6 +68,10 @@ fun MainScreen(
     val restore = remember { RestoreModel() }
     val engine = remember { EngineConfigModel() }
     val mirror = remember { NativeMirrorModel() }
+    LaunchedEffect(mirror.doc) {
+        val loaded = mirror.doc as? NativeMirrorModel.Doc.Ready ?: return@LaunchedEffect
+        MediaBackupJob.configure(context.applicationContext, loaded.document)
+    }
     // 后端识别要在 IO 上跑（要 root 看相册进程），先给 LEGACY 让界面立即可用，识别完再切
     var backend by remember { mutableStateOf(DeviceBackend.LEGACY) }
     LaunchedEffect(Unit) {
