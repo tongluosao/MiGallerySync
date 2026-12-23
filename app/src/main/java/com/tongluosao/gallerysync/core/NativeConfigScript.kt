@@ -57,9 +57,17 @@ object NativeConfigScript {
         val file = quote(path)
         val directory = quote(parentOf(path))
         val staged = quote(path + ".new")
+        // A directory created by su would otherwise be root-owned on first use.
+        val ownership = if (path == CONFIG_PATH) """
+            owner=@@D@@(stat -c %u:%g /data/data/com.miui.gallery) || exit $EXIT_CHOWN
+            chown "@@D@@owner" /data/data/com.miui.gallery/files $directory || exit $EXIT_CHOWN
+            restorecon /data/data/com.miui.gallery/files $directory 2>/dev/null || true
+        """.trimIndent() else ""
         return """
             set -e
             mkdir -p $directory || exit $EXIT_MKDIR
+            $ownership
+            umask 077
             cat > $staged || exit $EXIT_WRITE
             chmod 0640 $staged || exit $EXIT_CHMOD
             chown "@@D@@(stat -c %u $directory)":"@@D@@(stat -c %g $directory)" $staged || exit $EXIT_CHOWN

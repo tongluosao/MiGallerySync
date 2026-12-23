@@ -60,12 +60,6 @@ internal fun EngineConfigCard(model: EngineConfigModel) {
                 title = stringResource(R.string.engine_cfg_download),
                 summary = stringResource(R.string.engine_cfg_download_summary)
             )
-            SwitchPreference(
-                checked = draft.downloadDryRun,
-                onCheckedChange = model::onDownloadDryRunChange,
-                title = stringResource(R.string.engine_cfg_dry_run),
-                summary = stringResource(R.string.engine_cfg_dry_run_summary)
-            )
         }
         SettingsGroup(R.string.group_files) {
             SwitchPreference(
@@ -102,12 +96,6 @@ internal fun EngineConfigCard(model: EngineConfigModel) {
                 onCheckedChange = model::onSlimEnabledChange,
                 title = stringResource(R.string.engine_cfg_slim),
                 summary = stringResource(R.string.engine_cfg_slim_summary)
-            )
-            SwitchPreference(
-                checked = draft.slimDryRun,
-                onCheckedChange = model::onSlimDryRunChange,
-                title = stringResource(R.string.engine_cfg_slim_dry_run),
-                summary = stringResource(R.string.engine_cfg_slim_dry_run_summary)
             )
         }
         Card(modifier = Modifier.fillMaxWidth().padding(horizontal = ScreenMargin)) {

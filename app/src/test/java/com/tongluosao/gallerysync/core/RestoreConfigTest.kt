@@ -18,7 +18,6 @@ class RestoreConfigTest {
         assertFalse(config.enabled)
         assertEquals(RestoreMode.TEST, config.mode)
         assertFalse(config.allowAlbum)
-        assertTrue(config.dryRun)
         assertFalse(config.autoDownload)
         assertEquals(RestoreConfig.DEFAULT_MAX_FILES, config.maxFiles)
         assertEquals(0L, config.maxBytes)
@@ -36,7 +35,7 @@ class RestoreConfigTest {
         assertEquals(false, section["enabled"])
         assertEquals("test", section["mode"])
         assertEquals(false, section["allow_album"])
-        assertEquals(true, section["dry_run"])
+        assertEquals(false, section["dry_run"])
         assertEquals(false, section["auto_download"])
         assertEquals(50, section["max_files"])
         assertEquals(0L, section["max_bytes"])
@@ -63,7 +62,7 @@ class RestoreConfigTest {
     fun applyToAddsVersionWhenMissing() {
         val merged = RestoreConfig().applyTo(null)
         assertEquals(RestoreConfig.VERSION, merged["version"])
-        assertEquals(true, (merged["restore"] as Map<*, *>)["dry_run"])
+        assertEquals(false, (merged["restore"] as Map<*, *>)["dry_run"])
     }
 
     @Test
@@ -139,7 +138,7 @@ class RestoreConfigTest {
                 "enabled" to true,
                 "mode" to "mirror",
                 "allow_album" to false,
-                "dry_run" to false,
+                "dry_run" to true,
                 "auto_download" to true,
                 "max_files" to "12",
                 "max_bytes" to 2048
@@ -147,7 +146,6 @@ class RestoreConfigTest {
         )
         assertEquals(true, config.enabled)
         assertEquals(RestoreMode.MIRROR, config.mode)
-        assertEquals(false, config.dryRun)
         assertEquals(true, config.autoDownload)
         assertEquals(12, config.maxFiles)
         assertEquals(2048L, config.maxBytes)
@@ -159,5 +157,17 @@ class RestoreConfigTest {
         assertEquals(RestoreMode.TEST, RestoreMode.fromWire(null))
         assertEquals(RestoreMode.MIRROR, RestoreMode.fromWire(" mirror "))
         assertNull(RestoreMode.UI_ORDER.firstOrNull { it.wire == "dcim" })
+    }
+
+    @Test
+    fun disablingRestoreResumesOnlyConfiguredBackupAndPreservesExtraFields() {
+        for (enabled in listOf(false, true)) {
+            val base = mapOf("mode" to "restore_dcim", "restore" to mapOf("preview_only" to true),
+                "scan" to mapOf("enabled" to enabled), "webdav" to mapOf("url" to "https://dav.example"))
+            val out = RestoreConfig().applyTo(base)
+            assertEquals(if (enabled) "upload" else "read_only", out["mode"])
+            assertEquals(true, (out["restore"] as Map<*, *>)["preview_only"])
+            assertEquals("read_only", RestoreConfig().applyTo(base - "webdav")["mode"])
+        }
     }
 }

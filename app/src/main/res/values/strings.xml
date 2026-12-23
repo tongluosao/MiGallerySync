@@ -493,4 +493,5 @@
     <string name="capability_state_ready">就绪</string>
     <string name="capability_state_unavailable">不可用</string>
     <string name="capability_state_failed">失败</string>
+    <string name="native_setup_hint">先在「服务器」填写 WebDAV 地址并测试连接。配置完成前不会扫描上传。</string>
 </resources>

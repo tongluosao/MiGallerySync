@@ -71,30 +71,20 @@ internal fun RestoreCard(model: RestoreModel, engine: NativeStatusUiState) {
                         summary = stringResource(R.string.restore_enable_summary)
                     )
                     OverlayDropdownPreference(
-                        items = RestoreMode.UI_ORDER.map { modeLabel(it) },
-                        selectedIndex = RestoreMode.UI_ORDER.indexOf(draft.mode),
+                        items = model.destinations.map { modeLabel(it) },
+                        selectedIndex = model.destinations.indexOf(draft.mode).coerceAtLeast(0),
                         title = stringResource(R.string.restore_mode_title),
                         summary = stringResource(R.string.restore_mode_summary),
                         onSelectedIndexChange = model::onModeChange
                     )
-                    SwitchPreference(
-                        checked = draft.allowAlbum,
-                        onCheckedChange = model::onAllowAlbumChange,
-                        title = stringResource(R.string.restore_allow_album_title),
-                        summary = stringResource(R.string.restore_allow_album_summary)
-                    )
-                    SwitchPreference(
-                        checked = draft.dryRun,
-                        onCheckedChange = model::onDryRunChange,
-                        title = stringResource(R.string.restore_dry_run_title),
-                        summary = stringResource(R.string.restore_dry_run_summary)
-                    )
-                    SwitchPreference(
-                        checked = draft.autoDownload,
-                        onCheckedChange = model::onAutoDownloadChange,
-                        title = stringResource(R.string.restore_auto_download_title),
-                        summary = stringResource(R.string.restore_auto_download_summary)
-                    )
+                    if (draft.mode == RestoreMode.ALBUM) {
+                        SwitchPreference(
+                            checked = draft.allowAlbum,
+                            onCheckedChange = model::onAllowAlbumChange,
+                            title = stringResource(R.string.restore_allow_album_title),
+                            summary = stringResource(R.string.restore_allow_album_summary)
+                        )
+                    }
                     RestoreFooter(model)
                 }
             }
@@ -115,12 +105,10 @@ private fun RestoreFooter(model: RestoreModel) {
     ) {
         // 先告诉用户"保存后引擎会进哪个模式"：顶层 mode 才是引擎的总开关，
         // 用户选 album 却看不到模式变化，是最容易踩空的一步
-        CardHint(stringResource(R.string.restore_engine_mode, engineModeText(draft.engineMode())))
+        CardHint(stringResource(R.string.restore_engine_mode, engineModeText(model.modeAfterSave)))
+        if (model.needsServer) CardHint(stringResource(R.string.native_setup_hint))
         if (draft.albumBlocked) {
             CardHint(stringResource(R.string.restore_warn_album_blocked), MiuixTheme.colorScheme.error)
-        }
-        if (draft.enabled && draft.dryRun) {
-            CardHint(stringResource(R.string.restore_warn_dry_run))
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
