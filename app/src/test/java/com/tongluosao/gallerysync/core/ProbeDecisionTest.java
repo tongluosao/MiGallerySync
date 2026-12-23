@@ -28,10 +28,10 @@ public class ProbeDecisionTest {
                 ProbeDecision.decide(ProbeDecision.Outcome.PRESENT, true, 120L));
     }
 
-    /** 同名但内容不同：远端那份不是这一份，必须覆盖写 */
+    /** 同名同大小但未能验证内容时禁止覆盖 */
     @Test
-    public void presentWithDifferentBytesProceeds() {
-        assertEquals(ProbeDecision.Action.PROCEED,
+    public void presentWithDifferentBytesIsProtected() {
+        assertEquals(ProbeDecision.Action.RETRY_FAIL_CLOSED,
                 ProbeDecision.decide(ProbeDecision.Outcome.PRESENT, false, 120L));
     }
 

@@ -11,6 +11,7 @@
 #include <mutex>
 #include <sys/stat.h>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -520,6 +521,10 @@ class TlsTransport final : public Transport {
     void* ssl_;
 };
 
+// Defined after connect_transport(); declared here so close_all_sockets() can
+// drop every pooled keep-alive connection at shutdown.
+void clear_transport_pool();
+
 }  // namespace
 
 bool tls_available() {
@@ -529,6 +534,7 @@ bool tls_available() {
 }
 
 void close_all_sockets() {
+    clear_transport_pool();
 #ifdef _WIN32
     WSACleanup();
 #endif
@@ -1300,16 +1306,25 @@ int64_t parse_hex64(const std::string& text) {
     return value;
 }
 
-// Buffered body reader. The head is always read byte-wise, so a fresh Reader
-// starts exactly at the first body byte.
+// Buffered body reader. The head is parsed from a larger read buffer (t2:
+// reading a head one byte per recv made every response cost hundreds of
+// syscalls and defeated connection reuse), so a Reader may start with bytes
+// that were already pulled past the head.
 class Reader {
   public:
-    Reader(Transport* transport, const Options& options)
-        : transport_(transport), options_(options) {}
+    Reader(Transport* transport, const Options& options, std::string* pending = nullptr)
+        : transport_(transport), options_(options) {
+        if (pending && !pending->empty()) buffer_.swap(*pending);
+    }
 
     // 1 = data appended, 0 = EOF, -1 = error (err set).
     int pull(Error* err, std::string* detail) {
-        char chunk[8192];
+        if (options_.cancel && options_.cancel->load()) {
+            *err = Error::Cancelled;
+            set_err(detail, "cancelled");
+            return -1;
+        }
+        char chunk[128 * 1024];
         const int n = transport_->read_some(chunk, sizeof(chunk),
                                             static_cast<int>(options_.io_timeout_ms), detail);
         if (n > 0) {
@@ -1367,6 +1382,11 @@ class Reader {
             if (r < 0) return false;
         }
     }
+
+    // Bytes pulled past the end of the framed body: for a keep-alive connection
+    // these must be empty, otherwise the connection is closed instead of pooled.
+    std::string take_leftover() { return std::move(buffer_); }
+    bool buffer_empty() const { return buffer_.empty(); }
 
     bool read_line(size_t max_bytes, std::string* out, Error* err, std::string* detail) {
         out->clear();
@@ -1450,6 +1470,7 @@ bool parse_head(const std::string& raw, const Options& options, ResponseHead* ou
     }
     ResponseHead head;
     head.status = (code[0] - '0') * 100 + (code[1] - '0') * 10 + (code[2] - '0');
+    head.http10 = status_line.compare(0, 8, "HTTP/1.0") == 0;
     if (status_line.size() > space + 4) head.reason = status_line.substr(space + 4);
 
     size_t pos = first_end + 1;
@@ -1516,42 +1537,74 @@ std::string build_request_head(const Request& request) {
         out += "Content-Length: " + std::to_string(request.body_len) + "\r\n";
     }
     if (request.expect_continue) out += "Expect: 100-continue\r\n";
-    out += "Connection: close\r\n\r\n";
+    // t2: HTTP/1.1 persistent connections. The transport pool reuses the socket
+    // for the next request on the same (scheme, host, port, auth) when the
+    // response was framed and did not ask to close.
+    out += "Connection: keep-alive\r\n\r\n";
     return out;
 }
 
-bool read_head(Transport* transport, const Options& options, ResponseHead* out, Error* err,
-               std::string* detail, int timeout_ms) {
-    if (!transport || !out) return false;
+namespace {
+
+// Reads one response head into *pending (which keeps any bytes pulled past the
+// terminator for the body reader / next pooled request). timeout_ms < 0 falls
+// back to options.io_timeout_ms; callers pass a copy of Options whose
+// io_timeout_ms carries the bucket-specific deadline.
+bool read_head_buffered(Transport* transport, const Options& options, std::string* pending,
+                        ResponseHead* out, Error* err, std::string* detail, int timeout_ms) {
+    if (!transport || !out || !pending) return false;
     const int timeout = timeout_ms < 0 ? static_cast<int>(options.io_timeout_ms) : timeout_ms;
-    std::string raw;
-    raw.reserve(512);
+    size_t scanned = 0;
     for (;;) {
-        char c = 0;
-        const int n = transport->read_some(&c, 1, timeout, detail);
-        if (n == -2) {
-            *err = Error::Timeout;
-            return false;
+        const size_t from = scanned > 3 ? scanned - 3 : 0;
+        const size_t crlf = pending->find("\r\n\r\n", from);
+        const size_t lf = pending->find("\n\n", from);
+        size_t end = std::string::npos;
+        if (crlf != std::string::npos && (lf == std::string::npos || crlf < lf)) {
+            end = crlf + 4;
+        } else if (lf != std::string::npos) {
+            end = lf + 2;
         }
-        if (n <= 0) {
-            *err = Error::RecvFailed;
-            if (n == 0) set_err(detail, "unexpected eof");
-            return false;
+        if (end != std::string::npos) {
+            const std::string raw = pending->substr(0, end);
+            pending->erase(0, end);
+            return parse_head(raw, options, out, err, detail);
         }
-        raw.push_back(c);
-        if (raw.size() > options.max_header_bytes) {
+        if (pending->size() > options.max_header_bytes) {
             *err = Error::HeaderTooLarge;
             set_err(detail, "response head too large");
             return false;
         }
-        const size_t size = raw.size();
-        if (size >= 4 && raw.compare(size - 4, 4, "\r\n\r\n") == 0) break;
-        if (size >= 2 && raw.compare(size - 2, 2, "\n\n") == 0) break;
+        if (options.cancel && options.cancel->load()) {
+            *err = Error::Cancelled;
+            set_err(detail, "cancelled");
+            return false;
+        }
+        scanned = pending->size();
+        char chunk[8192];
+        size_t want = sizeof(chunk);
+        const size_t room = options.max_header_bytes + 1 - pending->size();
+        if (want > room) want = room;
+        if (want == 0) {
+            *err = Error::HeaderTooLarge;
+            set_err(detail, "response head too large");
+            return false;
+        }
+        std::string read_detail;
+        const int n = transport->read_some(chunk, want, timeout, &read_detail);
+        if (n == -2) {
+            *err = Error::Timeout;
+            if (detail) *detail = read_detail.empty() ? "read timeout" : read_detail;
+            return false;
+        }
+        if (n <= 0) {
+            *err = Error::RecvFailed;
+            if (detail) *detail = (n == 0 && read_detail.empty()) ? "unexpected eof" : read_detail;
+            return false;
+        }
+        pending->append(chunk, static_cast<size_t>(n));
     }
-    return parse_head(raw, options, out, err, detail);
 }
-
-namespace {
 
 bool read_chunked(Reader& reader, const Options& options, Result* out) {
     for (;;) {
@@ -1592,46 +1645,84 @@ bool read_chunked(Reader& reader, const Options& options, Result* out) {
 
 }  // namespace
 
-bool read_body(Transport* transport, const Options& options, bool no_body, Result* out) {
-    if (!transport || !out) return false;
+namespace {
+
+// Reads the body for an already-parsed head. *pending holds bytes pulled ahead
+// by the head reader (and receives the leftover on success). *reusable is set
+// only when the body was explicitly framed (Content-Length/chunked/no-body) and
+// exactly consumed, i.e. the connection may serve another request.
+// HTTP/1.1 keeps a connection alive unless the response says "Connection:
+// close"; HTTP/1.0 closes unless it explicitly opts in with keep-alive. A
+// server-closed socket that we wrongly pool poisons the next request on it.
+bool response_allows_keepalive(const ResponseHead& head) {
+    const std::string connection = lower(head.header("Connection"));
+    if (connection.find("close") != std::string::npos) return false;
+    if (head.http10) return connection.find("keep-alive") != std::string::npos;
+    return true;
+}
+
+bool read_body_buffered(Transport* transport, const Options& options, bool no_body, Result* out,
+                        std::string* pending, bool* reusable) {
+    if (reusable) *reusable = false;
+    if (!transport || !out || !pending) return false;
     out->body.clear();
     // HEAD never has a body, whatever Content-Length advertises: reading it
     // would block until the peer closes (or until io_timeout) because the
     // bytes are simply not on the wire (t24 F1).
-    if (no_body || out->status == 204 || out->status == 304) return true;
-    if (out->status >= 100 && out->status < 200) return true;
+    if (no_body || out->status == 204 || out->status == 304 || out->status < 200) {
+        if (reusable) *reusable = pending->empty() && response_allows_keepalive(out->head);
+        return true;
+    }
 
-    Reader reader(transport, options);
+    Reader reader(transport, options, pending);
     const std::string transfer_encoding = lower(out->head.header("Transfer-Encoding"));
+    bool ok = false;
+    bool close_framed = false;
     if (transfer_encoding.find("chunked") != std::string::npos) {
-        return read_chunked(reader, options, out);
-    }
-    const std::string content_length = out->head.header("Content-Length");
-    if (!content_length.empty()) {
-        int64_t length = 0;
-        if (!parse_int64(trim(content_length), &length)) {
-            out->error = Error::BadResponse;
-            set_err(&out->detail, "bad content-length");
-            return false;
+        ok = read_chunked(reader, options, out);
+    } else {
+        const std::string content_length = out->head.header("Content-Length");
+        if (!content_length.empty()) {
+            int64_t length = 0;
+            if (!parse_int64(trim(content_length), &length)) {
+                out->error = Error::BadResponse;
+                set_err(&out->detail, "bad content-length");
+                return false;
+            }
+            if (static_cast<size_t>(length) > options.max_body_bytes) {
+                out->error = Error::BodyTooLarge;
+                set_err(&out->detail, "response body too large");
+                return false;
+            }
+            ok = reader.read_exact(static_cast<size_t>(length), &out->body, &out->error,
+                                   &out->detail);
+        } else {
+            // Connection-close framing: the stream ends only when the peer
+            // closes, so the connection can never be pooled.
+            close_framed = true;
+            ok = reader.read_until_close(options.max_body_bytes, &out->body, &out->error,
+                                         &out->detail);
         }
-        if (static_cast<size_t>(length) > options.max_body_bytes) {
-            out->error = Error::BodyTooLarge;
-            set_err(&out->detail, "response body too large");
-            return false;
-        }
-        return reader.read_exact(static_cast<size_t>(length), &out->body, &out->error, &out->detail);
     }
-    // Connection-close framing.
-    return reader.read_until_close(options.max_body_bytes, &out->body, &out->error, &out->detail);
+    if (ok) {
+        *pending = reader.take_leftover();
+        if (reusable) {
+            *reusable = !close_framed && pending->empty() &&
+                        response_allows_keepalive(out->head);
+        }
+    }
+    return ok;
 }
 
-bool read_response(Transport* transport, const Options& options, bool no_body, Result* out) {
-    if (!transport || !out) return false;
+bool read_response_buffered(Transport* transport, const Options& options, bool no_body, Result* out,
+                            std::string* pending, bool* reusable) {
+    if (reusable) *reusable = false;
+    if (!transport || !out || !pending) return false;
     for (int i = 0; i < 8; ++i) {
         ResponseHead head;
         Error err = Error::Ok;
         std::string detail;
-        if (!read_head(transport, options, &head, &err, &detail)) {
+        if (!read_head_buffered(transport, options, pending, &head, &err, &detail, -1)) {
             out->error = err;
             out->detail = detail;
             return false;
@@ -1640,11 +1731,29 @@ bool read_response(Transport* transport, const Options& options, bool no_body, R
         out->head = std::move(head);
         out->status = out->head.status;
         out->error = Error::Ok;
-        return read_body(transport, options, no_body, out);
+        return read_body_buffered(transport, options, no_body, out, pending, reusable);
     }
     out->error = Error::BadResponse;
     set_err(&out->detail, "too many interim responses");
     return false;
+}
+
+}  // namespace
+
+bool read_head(Transport* transport, const Options& options, ResponseHead* out, Error* err,
+               std::string* detail, int timeout_ms) {
+    std::string pending;
+    return read_head_buffered(transport, options, &pending, out, err, detail, timeout_ms);
+}
+
+bool read_body(Transport* transport, const Options& options, bool no_body, Result* out) {
+    std::string pending;
+    return read_body_buffered(transport, options, no_body, out, &pending, nullptr);
+}
+
+bool read_response(Transport* transport, const Options& options, bool no_body, Result* out) {
+    std::string pending;
+    return read_response_buffered(transport, options, no_body, out, &pending, nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -1990,8 +2099,174 @@ Error connect_transport(const Url& url, const Options& options,
     return Error::Ok;
 }
 
+// --- HTTP/1.1 connection pool (t2) -----------------------------------------
+// A single upload used to open three TCP+TLS connections (HEAD, PUT, PROPFIND)
+// because every request carried "Connection: close". The pool is keyed by
+// scheme/host/port/Authorization so credentials are never shared across
+// identities, hands each connection to exactly one request at a time, and is
+// bypassed entirely when a test transport_factory is installed.
+struct PooledTransport {
+    std::unique_ptr<Transport> transport;
+    std::string pending;
+    int64_t idle_since_ms = 0;
+};
+
+struct TransportPoolState {
+    std::mutex mu;
+    std::unordered_map<std::string, std::vector<PooledTransport>> idle;
+    int idle_count = 0;
+};
+
+TransportPoolState& transport_pool_state() {
+    // Intentionally leaked: avoids static-destruction ordering against sockets
+    // and the lazily loaded TLS library at process exit.
+    static TransportPoolState* state = new TransportPoolState();
+    return *state;
+}
+
+int64_t pool_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+}
+
+std::string pool_key_for(const Url& url, const std::string& auth) {
+    std::string key = url.scheme;
+    key += '|';
+    key += url.host;
+    key += '|';
+    key += std::to_string(url.port);
+    key += '|';
+    key += auth;
+    return key;
+}
+
+void close_transports(std::vector<std::unique_ptr<Transport>>& list) {
+    for (auto& transport : list) {
+        if (transport) transport->close();
+    }
+    list.clear();
+}
+
+void prune_locked(TransportPoolState& state, const Options& options, int64_t now,
+                  std::vector<std::unique_ptr<Transport>>* expired) {
+    for (auto it = state.idle.begin(); it != state.idle.end();) {
+        auto& list = it->second;
+        for (size_t i = 0; i < list.size();) {
+            if (options.keepalive_idle_ms > 0 &&
+                now - list[i].idle_since_ms > options.keepalive_idle_ms) {
+                if (expired) expired->push_back(std::move(list[i].transport));
+                list.erase(list.begin() + static_cast<std::ptrdiff_t>(i));
+                --state.idle_count;
+            } else {
+                ++i;
+            }
+        }
+        if (list.empty()) it = state.idle.erase(it);
+        else ++it;
+    }
+}
+
+void clear_transport_pool() {
+    TransportPoolState& state = transport_pool_state();
+    std::vector<std::unique_ptr<Transport>> drop;
+    {
+        std::lock_guard<std::mutex> lock(state.mu);
+        for (auto& entry : state.idle) {
+            for (auto& pooled : entry.second) drop.push_back(std::move(pooled.transport));
+        }
+        state.idle.clear();
+        state.idle_count = 0;
+    }
+    close_transports(drop);
+}
+
+bool acquire_pooled(const Url& url, const Options& options, const std::string& key,
+                    std::unique_ptr<Transport>* out, std::string* pending) {
+    (void)url;
+    if (!options.keepalive || options.transport_factory || !out) return false;
+    TransportPoolState& state = transport_pool_state();
+    std::vector<std::unique_ptr<Transport>> expired;
+    std::unique_ptr<Transport> picked;
+    {
+        std::lock_guard<std::mutex> lock(state.mu);
+        prune_locked(state, options, pool_now_ms(), &expired);
+        auto it = state.idle.find(key);
+        if (it != state.idle.end() && !it->second.empty()) {
+            PooledTransport pooled = std::move(it->second.back());
+            it->second.pop_back();
+            --state.idle_count;
+            if (it->second.empty()) state.idle.erase(it);
+            picked = std::move(pooled.transport);
+            if (pending) *pending = std::move(pooled.pending);
+        }
+    }
+    close_transports(expired);
+    if (!picked) return false;
+    *out = std::move(picked);
+    return true;
+}
+
+void release_pooled(const std::string& key, const Options& options,
+                    std::unique_ptr<Transport> transport, const std::string& pending,
+                    bool reusable) {
+    if (!transport) return;
+    if (!reusable || !options.keepalive || options.transport_factory ||
+        !pending.empty() || options.keepalive_max_idle <= 0) {
+        transport->close();
+        return;
+    }
+    TransportPoolState& state = transport_pool_state();
+    std::vector<std::unique_ptr<Transport>> expired;
+    std::unique_ptr<Transport> to_close;
+    const int64_t now = pool_now_ms();
+    {
+        std::lock_guard<std::mutex> lock(state.mu);
+        prune_locked(state, options, now, &expired);
+        if (state.idle_count >= options.keepalive_max_idle) {
+            to_close = std::move(transport);
+        } else {
+            PooledTransport pooled;
+            pooled.transport = std::move(transport);
+            pooled.pending = pending;
+            pooled.idle_since_ms = now;
+            state.idle[key].push_back(std::move(pooled));
+            ++state.idle_count;
+        }
+    }
+    close_transports(expired);
+    if (to_close) to_close->close();
+}
+
+}  // namespace  // closes the transport helpers namespace (opened before connect_transport)
+
+int64_t metadata_timeout_for(const Options& options) {
+    return options.metadata_timeout_ms > 0 ? options.metadata_timeout_ms : options.io_timeout_ms;
+}
+
+int64_t put_response_timeout_ms(const Options& options, int64_t body_size) {
+    if (options.response_timeout_ms > 0) return options.response_timeout_ms;
+    const int64_t floor_ms =
+            options.response_timeout_floor_ms > 0 ? options.response_timeout_floor_ms : 120000;
+    const int64_t rate = options.response_timeout_min_bps > 0 ? options.response_timeout_min_bps
+                                                              : 65536;
+    const int64_t size = body_size > 0 ? body_size : 0;
+    int64_t extra = (size / rate) * 1000;
+    const int64_t rem = size % rate;
+    if (rem > 0) extra += (rem * 1000 + rate - 1) / rate;
+    const int64_t cap =
+            options.response_timeout_cap_ms > 0 ? options.response_timeout_cap_ms : 6LL * 3600 * 1000;
+    int64_t total = floor_ms + extra;
+    if (total < floor_ms) total = floor_ms;  // overflow guard
+    if (total > cap) total = cap;
+    return total;
+}
+
+namespace {
+
 bool send_body(Transport* transport, const Request& request, const Options& options,
-               int64_t* bytes_read, int64_t* bytes_sent, Error* err, std::string* detail) {
+               int64_t* bytes_read, int64_t* bytes_sent, Error* err, std::string* detail,
+               Sha256* sha = nullptr) {
     if (request.body_fd >= 0) {
         if (request.body_size < 0) {
             *err = Error::LocalIo;
@@ -2003,7 +2278,8 @@ bool send_body(Transport* transport, const Request& request, const Options& opti
             set_err(detail, "lseek failed");
             return false;
         }
-        std::vector<char> buffer(64 * 1024);
+        // t2: larger write blocks (fewer TLS records / syscalls per PUT).
+        std::vector<char> buffer(256 * 1024);
         int64_t sent = 0;
         const int64_t upload_deadline =
                 options.upload_timeout_ms > 0 ? now_ms() + options.upload_timeout_ms : 0;
@@ -2027,6 +2303,7 @@ bool send_body(Transport* transport, const Request& request, const Options& opti
                 return false;
             }
             if (bytes_read) *bytes_read += n;
+            if (sha) sha->update(buffer.data(), static_cast<size_t>(n));
             if (!transport->write_all(buffer.data(), static_cast<size_t>(n),
                                       static_cast<int>(options.upload_idle_timeout_ms), detail)) {
                 *err = Error::SendFailed;
@@ -2048,8 +2325,11 @@ bool send_body(Transport* transport, const Request& request, const Options& opti
             set_err(detail, "cancelled");
             return false;
         }
+        const int64_t write_timeout = options.head_write_timeout_ms > 0
+                                              ? options.head_write_timeout_ms
+                                              : options.io_timeout_ms;
         if (!transport->write_all(request.body, request.body_len,
-                                  static_cast<int>(options.io_timeout_ms), detail)) {
+                                  static_cast<int>(write_timeout), detail)) {
             *err = Error::SendFailed;
             return false;
         }
@@ -2544,16 +2824,25 @@ bool resolve_for_connect(const Url& url, const Options& options, struct addrinfo
 }
 
 Result request(const Request& request_in, const Options& options) {
-    Result result;
     Url url = request_in.url;
+    const bool signed_get = request_in.sidecar_get && request_in.method == "GET" &&
+            request_in.auth.empty() && request_in.headers.empty() && request_in.body == nullptr &&
+            request_in.body_fd < 0 && request_in.body_len == 0;
+    bool strip_auth = false;
     const int max_hops = std::max(0, options.max_redirects);
     int64_t bytes_read = 0;
     int64_t bytes_sent = 0;
+    const bool allow_pool = options.keepalive && !options.transport_factory;
+    const int head_timeout =
+            static_cast<int>(options.head_write_timeout_ms > 0 ? options.head_write_timeout_ms
+                                                               : options.io_timeout_ms);
+    const int meta_timeout = static_cast<int>(metadata_timeout_for(options));
     for (int hop = 0;; ++hop) {
         if (options.cancel && options.cancel->load()) {
-            result.error = Error::Cancelled;
-            result.detail = "cancelled";
-            return result;
+            Result cancelled;
+            cancelled.error = Error::Cancelled;
+            cancelled.detail = "cancelled";
+            return cancelled;
         }
         Request request = request_in;
         request.url = url;
@@ -2561,109 +2850,193 @@ Result request(const Request& request_in, const Options& options) {
         if (request.auth.empty() && url.has_userinfo) {
             request.auth = basic_auth_value(url.user, url.pass);
         }
-
-        const int64_t t_start = now_ms();
-        std::unique_ptr<Transport> transport;
-        const Error connect_error = connect_transport(url, options, &transport, &result.detail);
-        if (connect_error != Error::Ok) {
-            result.error = connect_error;
-            return result;
-        }
-        const int64_t t_connected = now_ms();
-        int64_t t_sent = t_connected;
-
-        // One diagnostic line for slow exchanges (t24): without it a 30 s stall
-        // after a PUT is indistinguishable from a slow server. Never logs the
-        // URL, credentials or headers; only method/status/stage timings.
-        auto finish = [&]() -> Result {
-            const int64_t now = now_ms();
-            if (options.log && (now - t_start >= 2000 || result.error == Error::Timeout)) {
-                options.log("http_timing method=" + request.method + " status=" +
-                            std::to_string(result.status) + " connect_ms=" +
-                            std::to_string(t_connected - t_start) + " send_ms=" +
-                            std::to_string(t_sent - t_connected) + " read_ms=" +
-                            std::to_string(now - t_sent) + " error=" +
-                            (result.error == Error::Ok ? std::string("ok")
-                                                       : std::string(error_name(result.error))));
-            }
-            result.bytes_read = bytes_read;
-            result.bytes_sent = bytes_sent;
-            return result;
-        };
-
-        const std::string head = build_request_head(request);
-        if (!transport->write_all(head.data(), head.size(),
-                                  static_cast<int>(options.io_timeout_ms), &result.detail)) {
-            result.error = Error::SendFailed;
-            return finish();
-        }
-
-        const bool has_body = request.body_fd >= 0 || request.body_len > 0;
-        bool body_skipped = false;
-        if (has_body && request.expect_continue) {
-            ResponseHead early;
-            Error head_error = Error::Ok;
-            std::string head_detail;
-            if (read_head(transport.get(), options, &early, &head_error, &head_detail,
-                          static_cast<int>(options.continue_wait_ms))) {
-                if (early.status >= 100 && early.status < 200) {
-                    // 100 Continue: send the body below.
-                } else {
-                    result.head = early;
-                    result.status = early.status;
-                    if (!read_body(transport.get(), options, request.method == "HEAD", &result)) {
-                        return finish();
-                    }
-                    body_skipped = true;
-                }
-            } else if (head_error != Error::Timeout) {
-                result.error = head_error;
-                result.detail = head_detail;
-                return finish();
-            }
-        }
-        if (!body_skipped) {
-            if (!send_body(transport.get(), request, options, &bytes_read, &bytes_sent,
-                           &result.error, &result.detail)) {
-                return finish();
-            }
-            t_sent = now_ms();
-            if (!read_response(transport.get(), options, request.method == "HEAD", &result)) {
-                return finish();
-            }
-        }
-
-        // HEAD never follows redirects: the caller needs the 3xx status to fall
-        // back to PROPFIND Depth:0. Following a signed cross-host Location would
-        // also leak Authorization and hide whether the object exists.
+        const bool is_body_fd = request.body_fd >= 0;
         const bool is_head_request = request.method == "HEAD";
-        if (!is_head_request &&
-            (result.status == 301 || result.status == 302 || result.status == 307)) {
-            const std::string location = result.head.header("Location");
-            if (!location.empty()) {
-                Url next;
-                Error redirect_error = Error::Ok;
-                std::string redirect_detail;
-                if (!redirect_target(url, result.status, location, &next, &redirect_error,
-                                     &redirect_detail)) {
-                    result.error = redirect_error;
-                    result.detail = redirect_detail;
-                    return finish();
-                }
-                if (hop >= max_hops) {
-                    result.error = Error::TooManyRedirects;
-                    result.detail = "too many redirects";
-                    return finish();
-                }
-                transport->close();
-                url = next;
-                result = Result{};
-                continue;
+        // A PUT's post-body response wait gets the dynamic budget; metadata
+        // requests (PROPFIND/HEAD/...) use the metadata bucket. Small in-memory
+        // request bodies (PROPFIND XML) are metadata, not uploads.
+        const int response_timeout =
+                is_body_fd ? static_cast<int>(put_response_timeout_ms(options, request.body_size))
+                           : meta_timeout;
+        const std::string head = build_request_head(request);
+        const std::string key = pool_key_for(url, request.auth);
+        bool next_hop = false;
+        for (int attempt_no = 0; attempt_no < 2 && !next_hop; ++attempt_no) {
+            if (options.cancel && options.cancel->load()) {
+                Result cancelled;
+                cancelled.error = Error::Cancelled;
+                cancelled.detail = "cancelled";
+                return cancelled;
             }
+            Result result;
+            std::string pending;
+            std::unique_ptr<Transport> transport;
+            bool reused = false;
+            const int64_t t_start = now_ms();
+            if (allow_pool && acquire_pooled(url, options, key, &transport, &pending)) {
+                reused = true;
+            } else {
+                const Error connect_error = connect_transport(url, options, &transport, &result.detail);
+                if (connect_error != Error::Ok) {
+                    result.error = connect_error;
+                    return result;
+                }
+                pending.clear();
+            }
+            const int64_t t_connected = now_ms();
+            int64_t t_sent = t_connected;
+            bool reusable = false;
+
+            // One diagnostic line for slow exchanges (t24): without it a 30 s
+            // stall after a PUT is indistinguishable from a slow server. Never
+            // logs the URL, credentials or headers; only method/status/stage
+            // timings. t2 adds reused= to make connection reuse measurable.
+            auto finish = [&](bool keep) -> Result {
+                const int64_t now = now_ms();
+                if (options.log && (now - t_start >= 2000 || result.error == Error::Timeout)) {
+                    options.log("http_timing method=" + request.method + " status=" +
+                                std::to_string(result.status) + " connect_ms=" +
+                                std::to_string(reused ? 0 : t_connected - t_start) +
+                                " send_ms=" + std::to_string(t_sent - t_connected) +
+                                " read_ms=" + std::to_string(now - t_sent) +
+                                " reused=" + (reused ? "1" : "0") + " error=" +
+                                (result.error == Error::Ok ? std::string("ok")
+                                                           : std::string(error_name(result.error))));
+                }
+                result.bytes_read = bytes_read;
+                result.bytes_sent = bytes_sent;
+                if (allow_pool && keep && reusable && transport) {
+                    release_pooled(key, options, std::move(transport), pending, true);
+                } else if (transport) {
+                    transport->close();
+                }
+                return result;
+            };
+
+            if (!transport->write_all(head.data(), head.size(), head_timeout, &result.detail)) {
+                result.error = Error::SendFailed;
+                if (reused && attempt_no == 0 && bytes_sent == 0) continue;  // stale keep-alive
+                return finish(false);
+            }
+
+            const bool has_body = request.body_fd >= 0 || request.body_len > 0;
+            bool body_skipped = false;
+            if (has_body && request.expect_continue) {
+                Options early_opts = options;
+                early_opts.io_timeout_ms = options.continue_wait_ms;
+                ResponseHead early;
+                Error head_error = Error::Ok;
+                std::string head_detail;
+                if (read_head_buffered(transport.get(), early_opts, &pending, &early, &head_error,
+                                       &head_detail, -1)) {
+                    if (early.status >= 100 && early.status < 200) {
+                        // 100 Continue: send the body below.
+                    } else {
+                        result.head = early;
+                        result.status = early.status;
+                        Options body_opts = options;
+                        body_opts.io_timeout_ms = response_timeout;
+                        bool body_reusable = false;
+                        if (!read_body_buffered(transport.get(), body_opts, is_head_request, &result,
+                                                &pending, &body_reusable)) {
+                            return finish(false);
+                        }
+                        reusable = body_reusable && pending.empty();
+                        body_skipped = true;
+                        result.error = (result.status >= 200 && result.status < 300)
+                                               ? Error::Ok
+                                               : Error::HttpStatus;
+                    }
+                } else if (head_error != Error::Timeout) {
+                    result.error = head_error;
+                    result.detail = head_detail;
+                    if (reused && attempt_no == 0 && head_error == Error::RecvFailed) continue;
+                    return finish(false);
+                }
+            }
+            if (!body_skipped) {
+                if (!send_body(transport.get(), request, options, &bytes_read, &bytes_sent,
+                               &result.error, &result.detail, nullptr)) {
+                    if (reused && attempt_no == 0 && bytes_sent == 0 &&
+                        (result.error == Error::SendFailed || result.error == Error::RecvFailed)) {
+                        continue;  // stale keep-alive, nothing was written
+                    }
+                    return finish(false);
+                }
+                t_sent = now_ms();
+                Options read_opts = options;
+                read_opts.io_timeout_ms = response_timeout;
+                bool body_reusable = false;
+                if (!read_response_buffered(transport.get(), read_opts, is_head_request, &result,
+                                            &pending, &body_reusable)) {
+                    if (reused && attempt_no == 0 && bytes_sent == 0 &&
+                        result.error == Error::RecvFailed) {
+                        continue;
+                    }
+                    // Metadata requests (HEAD/PROPFIND/OPTIONS) are idempotent and
+                    // cheap to repeat: one retry on a fresh connection absorbs a
+                    // slow/stuck first attempt without risking the upload body.
+                    const bool meta_idempotent = !is_body_fd &&
+                            (request.method == "HEAD" || request.method == "PROPFIND" ||
+                             request.method == "OPTIONS");
+                    if (meta_idempotent && attempt_no == 0 && result.error == Error::Timeout) {
+                        if (transport) transport->close();
+                        continue;
+                    }
+                    return finish(false);
+                }
+                reusable = body_reusable && pending.empty();
+                result.error = (result.status >= 200 && result.status < 300) ? Error::Ok
+                                                                             : Error::HttpStatus;
+            }
+
+            // HEAD never follows redirects: the caller needs the 3xx status to
+            // fall back to PROPFIND Depth:0. Following a signed cross-host
+            // Location would also leak Authorization and hide whether the
+            // object exists.
+            if (!is_head_request &&
+                (result.status == 301 || result.status == 302 || result.status == 307)) {
+                const std::string location = result.head.header("Location");
+                if (!location.empty()) {
+                    Url next;
+                    Error redirect_error = Error::Ok;
+                    std::string redirect_detail;
+                    if (!redirect_target(url, result.status, location, &next, &redirect_error,
+                                         &redirect_detail, signed_get)) {
+                        result.error = redirect_error;
+                        result.detail = redirect_detail;
+                        return finish(false);
+                    }
+                    if (hop >= max_hops) {
+                        result.error = Error::TooManyRedirects;
+                        result.detail = "too many redirects";
+                        return finish(false);
+                    }
+                    if (signed_get) {
+                        strip_auth = strip_auth || !iequals(next.host, url.host) ||
+                                     next.port != url.port || !iequals(next.scheme, url.scheme);
+                        if (strip_auth) {
+                            next.user.clear();
+                            next.pass.clear();
+                            next.has_userinfo = false;
+                        }
+                    }
+                    // Redirects still close the connection: the request line
+                    // changes authority/target and pooling it would be fragile.
+                    if (transport) transport->close();
+                    url = next;
+                    next_hop = true;
+                    break;
+                }
+            }
+            return finish(true);
         }
-        result.error = (result.status >= 200 && result.status < 300) ? Error::Ok
-                                                                    : Error::HttpStatus;
-        return finish();
+        if (!next_hop) {
+            Result loop_error;
+            loop_error.error = Error::ConnectFailed;
+            loop_error.detail = "request failed";
+            return loop_error;
+        }
     }
 }
 
@@ -2746,14 +3119,14 @@ Result head_request(const Url& url, const Options& options) {
     return request(message, options);
 }
 
-Result put_file(const Url& url, int fd, int64_t size, const Options& options) {
-    Result result;
-    Error error = Error::Ok;
-    std::string digest;
-    if (!sha256_fd(fd, size, &digest, options.cancel, &error, &result.detail)) {
-        result.error = error;
-        return result;
-    }
+PutSession::~PutSession() {
+    if (transport) transport->close();
+}
+
+namespace {
+
+Request make_put_request(const Url& url, int fd, int64_t size, const Options& options,
+                         std::string* auth) {
     Request message;
     message.method = "PUT";
     message.url = url;
@@ -2761,9 +3134,248 @@ Result put_file(const Url& url, int fd, int64_t size, const Options& options) {
     message.body_fd = fd;
     message.body_size = size;
     message.expect_continue = options.expect_continue && size > 0;
-    result = request(message, options);
-    result.sha256_hex = digest;
-    return result;
+    message.user_agent = options.user_agent;
+    if (url.has_userinfo) *auth = basic_auth_value(url.user, url.pass);
+    return message;
+}
+
+void log_put_timing(const Options& options, const char* method, const Result& result,
+                    bool reused, int64_t t_start, int64_t t_connected, int64_t t_sent) {
+    if (!options.log) return;
+    const int64_t now = now_ms();
+    if (now - t_start < 2000 && result.error != Error::Timeout) return;
+    options.log("http_timing method=" + std::string(method) + " status=" +
+                std::to_string(result.status) + " connect_ms=" +
+                std::to_string(reused ? 0 : t_connected - t_start) + " send_ms=" +
+                std::to_string(t_sent - t_connected) + " read_ms=" + std::to_string(now - t_sent) +
+                " reused=" + (reused ? "1" : "0") + " error=" +
+                (result.error == Error::Ok ? std::string("ok")
+                                           : std::string(error_name(result.error))));
+}
+
+}  // namespace
+
+PutBegin put_file_begin(const Url& url_in, int fd, int64_t size, const Options& options) {
+    PutBegin begin;
+    Result& result = begin.result;
+    if (fd < 0 || size < 0) {
+        result.error = Error::LocalIo;
+        result.detail = "invalid body fd";
+        return begin;
+    }
+    if (options.cancel && options.cancel->load()) {
+        result.error = Error::Cancelled;
+        result.detail = "cancelled";
+        return begin;
+    }
+    const Url url = url_in;
+    std::string auth;
+    Request message = make_put_request(url, fd, size, options, &auth);
+    message.auth = auth;
+    const bool allow_pool = options.keepalive && !options.transport_factory;
+    const std::string key = pool_key_for(url, auth);
+    const int head_timeout =
+            static_cast<int>(options.head_write_timeout_ms > 0 ? options.head_write_timeout_ms
+                                                               : options.io_timeout_ms);
+    const int response_timeout =
+            static_cast<int>(put_response_timeout_ms(options, size));
+    for (int attempt_no = 0; attempt_no < 2; ++attempt_no) {
+        result = Result{};
+        std::string pending;
+        std::unique_ptr<Transport> transport;
+        bool reused = false;
+        const int64_t t_start = now_ms();
+        if (allow_pool && acquire_pooled(url, options, key, &transport, &pending)) {
+            reused = true;
+        } else {
+            const Error ce = connect_transport(url, options, &transport, &result.detail);
+            if (ce != Error::Ok) {
+                result.error = ce;
+                return begin;
+            }
+            pending.clear();
+        }
+        const int64_t t_connected = now_ms();
+        int64_t bytes_read = 0;
+        int64_t bytes_sent = 0;
+        const std::string head = build_request_head(message);
+        if (!transport->write_all(head.data(), head.size(), head_timeout, &result.detail)) {
+            result.error = Error::SendFailed;
+            if (transport) transport->close();
+            if (reused && attempt_no == 0) continue;
+            return begin;
+        }
+        bool body_skipped = false;
+        if (message.expect_continue) {
+            Options early_opts = options;
+            early_opts.io_timeout_ms = options.continue_wait_ms;
+            ResponseHead early;
+            Error head_error = Error::Ok;
+            std::string head_detail;
+            if (read_head_buffered(transport.get(), early_opts, &pending, &early, &head_error,
+                                   &head_detail, -1)) {
+                if (early.status >= 100 && early.status < 200) {
+                    // 100 Continue: send the body below.
+                } else {
+                    result.head = early;
+                    result.status = early.status;
+                    Options body_opts = options;
+                    body_opts.io_timeout_ms = response_timeout;
+                    bool body_reusable = false;
+                    if (!read_body_buffered(transport.get(), body_opts, false, &result, &pending,
+                                            &body_reusable)) {
+                        log_put_timing(options, "PUT", result, reused, t_start, t_connected,
+                                       t_connected);
+                        transport->close();
+                        return begin;
+                    }
+                    result.error = (result.status >= 200 && result.status < 300) ? Error::Ok
+                                                                                 : Error::HttpStatus;
+                    log_put_timing(options, "PUT", result, reused, t_start, t_connected, t_connected);
+                    // The server rejected the upload before the body was sent;
+                    // the request body is still on the wire as far as the
+                    // framing is concerned, so this connection is not pooled.
+                    transport->close();
+                    return begin;
+                }
+            } else if (head_error != Error::Timeout) {
+                result.error = head_error;
+                result.detail = head_detail;
+                transport->close();
+                if (reused && attempt_no == 0 && head_error == Error::RecvFailed) continue;
+                return begin;
+            }
+        }
+        if (!body_skipped) {
+            Sha256 sha;
+            if (!send_body(transport.get(), message, options, &bytes_read, &bytes_sent,
+                           &result.error, &result.detail, &sha)) {
+                transport->close();
+                if (reused && attempt_no == 0 && bytes_sent == 0 &&
+                    (result.error == Error::SendFailed || result.error == Error::RecvFailed)) {
+                    continue;
+                }
+                return begin;
+            }
+            const int64_t t_sent = now_ms();
+            std::string digest = sha.hex();
+            auto session = std::make_unique<PutSession>();
+            session->url = url;
+            session->request = std::move(message);
+            session->request.auth = auth;
+            session->transport = std::move(transport);
+            session->pending = std::move(pending);
+            session->pool_key = key;
+            session->digest = digest;
+            session->bytes_read = bytes_read;
+            session->bytes_sent = bytes_sent;
+            session->t_start = t_start;
+            session->t_connected = t_connected;
+            session->t_sent = t_sent;
+            result.status = 0;
+            result.error = Error::Ok;
+            result.sha256_hex = digest;
+            result.bytes_read = bytes_read;
+            result.bytes_sent = bytes_sent;
+            begin.session = std::move(session);
+            return begin;
+        }
+        transport->close();
+        return begin;
+    }
+    result.error = Error::SendFailed;
+    result.detail = "put begin failed";
+    return begin;
+}
+
+Result put_file_complete(std::unique_ptr<PutSession> session, const Options& options) {
+    Result result;
+    if (!session) {
+        result.error = Error::InvalidUrl;
+        result.detail = "empty put session";
+        return result;
+    }
+    result.sha256_hex = session->digest;
+    result.bytes_read = session->bytes_read;
+    result.bytes_sent = session->bytes_sent;
+    for (;;) {
+        if (options.cancel && options.cancel->load()) {
+            result.error = Error::Cancelled;
+            result.detail = "cancelled";
+            return result;
+        }
+        Options read_opts = options;
+        read_opts.io_timeout_ms = put_response_timeout_ms(options, session->request.body_size);
+        bool reusable = false;
+        result.error = Error::Ok;
+        result.status = 0;
+        if (!read_response_buffered(session->transport.get(), read_opts, false, &result,
+                                    &session->pending, &reusable)) {
+            log_put_timing(options, "PUT", result, false, session->t_start, session->t_connected,
+                           session->t_sent);
+            if (session->transport) session->transport->close();
+            return result;
+        }
+        reusable = reusable && session->pending.empty();
+        result.error =
+                (result.status >= 200 && result.status < 300) ? Error::Ok : Error::HttpStatus;
+        // Same-host redirects are followed by re-sending the whole body (the fd
+        // is rewound by send_body); the connection is closed first.
+        if (result.status == 301 || result.status == 302 || result.status == 307) {
+            const std::string location = result.head.header("Location");
+            if (!location.empty()) {
+                Url next;
+                Error redirect_error = Error::Ok;
+                std::string redirect_detail;
+                if (redirect_target(session->url, result.status, location, &next,
+                                    &redirect_error, &redirect_detail)) {
+                    if (session->hop < std::max(0, options.max_redirects)) {
+                        session->transport->close();
+                        session->transport.reset();
+                        session->pending.clear();
+                        ++session->hop;
+                        session->url = next;
+                        Request message = session->request;
+                        message.url = next;
+                        if (message.auth.empty() && next.has_userinfo) {
+                            message.auth = basic_auth_value(next.user, next.pass);
+                        }
+                        Result redirected = request(message, options);
+                        if (!redirected.sha256_hex.empty()) {
+                            // keep the streamed digest
+                        } else {
+                            redirected.sha256_hex = session->digest;
+                        }
+                        redirected.bytes_sent = session->bytes_sent;
+                        redirected.bytes_read = session->bytes_read;
+                        return redirected;
+                    }
+                    result.error = Error::TooManyRedirects;
+                    result.detail = "too many redirects";
+                } else if (result.status == 301 || result.status == 302 || result.status == 307) {
+                    // redirect_target failure for a redirect status.
+                    result.error = redirect_error;
+                    result.detail = redirect_detail;
+                }
+            }
+        }
+        const bool allow_pool = options.keepalive && !options.transport_factory;
+        log_put_timing(options, "PUT", result, false, session->t_start, session->t_connected,
+                       session->t_sent);
+        if (allow_pool && reusable && session->transport) {
+            release_pooled(session->pool_key, options, std::move(session->transport),
+                           session->pending, true);
+        } else if (session->transport) {
+            session->transport->close();
+        }
+        return result;
+    }
+}
+
+Result put_file(const Url& url, int fd, int64_t size, const Options& options) {
+    PutBegin begin = put_file_begin(url, fd, size, options);
+    if (!begin.session) return begin.result;
+    return put_file_complete(std::move(begin.session), options);
 }
 
 
@@ -2796,11 +3408,13 @@ bool stream_piece(int fd, Sha256* sha, int64_t* written, int64_t max_bytes, cons
 // framing. Every piece is written and hashed before the next read, so memory
 // stays bounded no matter how large the file is.
 bool stream_body(Transport* transport, const Options& options, bool chunked, int64_t declared,
-                 int fd, Sha256* sha, int64_t* written, int64_t max_bytes, Result* out) {
-    Reader reader(transport, options);
+                 int fd, Sha256* sha, int64_t* written, int64_t max_bytes, Result* out,
+                 std::string* pending) {
+    Reader reader(transport, options, pending ? pending : nullptr);
     Error err = Error::Ok;
     std::string detail;
-    constexpr size_t kPiece = 64 * 1024;
+    // t2: larger write/read pieces for multi-GB downloads.
+    constexpr size_t kPiece = 256 * 1024;
     auto cancelled = [&]() {
         if (options.cancel && options.cancel->load()) {
             out->error = Error::Cancelled;
@@ -2859,7 +3473,10 @@ bool stream_body(Transport* transport, const Options& options, bool chunked, int
                         out->detail = detail;
                         return false;
                     }
-                    if (trailer.empty()) return true;
+                    if (trailer.empty()) {
+                        if (pending) *pending = reader.take_leftover();
+                        return true;
+                    }
                 }
             }
             int64_t remaining = size;
@@ -2906,6 +3523,7 @@ bool stream_body(Transport* transport, const Options& options, bool chunked, int
             }
             remaining -= (*written - before);
         }
+        if (pending) *pending = reader.take_leftover();
         return true;
     }
 
@@ -2919,7 +3537,10 @@ bool stream_body(Transport* transport, const Options& options, bool chunked, int
             out->detail = detail;
             return false;
         }
-        if (r == 0) return true;
+        if (r == 0) {
+            if (pending) *pending = reader.take_leftover();
+            return true;
+        }
         if (!stream_piece(fd, sha, written, max_bytes, piece.data(), piece.size(), &out->error,
                           &out->detail)) {
             return false;
@@ -3003,40 +3624,71 @@ Result get_to_fd_impl(const Url& url_in, int fd, const Options& options, int64_t
                                    }),
                     request_message.headers.end());
         }
-        std::unique_ptr<Transport> transport;
-        const Error connect_error = connect_transport(url, options, &transport, &result.detail);
-        if (connect_error != Error::Ok) {
-            result.error = connect_error;
-            result.bytes_read = written;
-            return finish();
-        }
         const std::string head = build_request_head(request_message);
-        if (!transport->write_all(head.data(), head.size(),
-                                  static_cast<int>(options.io_timeout_ms), &result.detail)) {
-            result.error = Error::SendFailed;
-            result.bytes_read = written;
-            return finish();
-        }
+        Options meta_opts = options;
+        meta_opts.io_timeout_ms = metadata_timeout_for(options);
+        const bool allow_pool = options.keepalive && !options.transport_factory;
+        const std::string pool_key = pool_key_for(url, request_message.auth);
+        std::unique_ptr<Transport> transport;
+        std::string pending;
+        bool reused = false;
         bool have_head = false;
-        for (int i = 0; i < 8; ++i) {
-            ResponseHead response_head;
-            Error head_error = Error::Ok;
-            std::string head_detail;
-            if (!read_head(transport.get(), options, &response_head, &head_error, &head_detail)) {
-                result.error = head_error;
-                result.detail = head_detail;
-                result.bytes_read = written;
-                return finish();
+        Error fail_error = Error::Ok;
+        std::string fail_detail;
+        for (int attempt_no = 0; attempt_no < 2 && !have_head; ++attempt_no) {
+            pending.clear();
+            reused = false;
+            transport.reset();
+            if (allow_pool && acquire_pooled(url, options, pool_key, &transport, &pending)) {
+                reused = true;
+            } else {
+                const Error connect_error =
+                        connect_transport(url, options, &transport, &result.detail);
+                if (connect_error != Error::Ok) {
+                    result.error = connect_error;
+                    result.bytes_read = written;
+                    return finish();
+                }
+                pending.clear();
             }
-            if (response_head.status >= 100 && response_head.status < 200) continue;
-            result.head = std::move(response_head);
-            result.status = result.head.status;
-            have_head = true;
-            break;
+            if (!transport->write_all(head.data(), head.size(),
+                                      static_cast<int>(options.io_timeout_ms), &result.detail)) {
+                fail_error = Error::SendFailed;
+                fail_detail = result.detail;
+                transport->close();
+                if (reused && attempt_no == 0) continue;
+                break;
+            }
+            fail_error = Error::Ok;
+            for (int i = 0; i < 8; ++i) {
+                ResponseHead response_head;
+                Error head_error = Error::Ok;
+                std::string head_detail;
+                if (!read_head_buffered(transport.get(), meta_opts, &pending, &response_head,
+                                        &head_error, &head_detail, -1)) {
+                    fail_error = head_error;
+                    fail_detail = head_detail;
+                    break;
+                }
+                if (response_head.status >= 100 && response_head.status < 200) continue;
+                result.head = std::move(response_head);
+                result.status = result.head.status;
+                have_head = true;
+                break;
+            }
+            if (!have_head && fail_error == Error::Ok) {
+                fail_error = Error::BadResponse;
+                fail_detail = "too many interim responses";
+            }
+            if (!have_head) {
+                transport->close();
+                if (reused && attempt_no == 0 && fail_error != Error::Cancelled) continue;
+                break;
+            }
         }
         if (!have_head) {
-            result.error = Error::BadResponse;
-            set_err(&result.detail, "too many interim responses");
+            result.error = fail_error;
+            result.detail = fail_detail;
             result.bytes_read = written;
             return finish();
         }
@@ -3092,6 +3744,8 @@ Result get_to_fd_impl(const Url& url_in, int fd, const Options& options, int64_t
                                 mask_host(next.host));
                 }
                 transport->close();
+                transport.reset();
+                pending.clear();
                 url = next;
                 result = Result{};
                 continue;
@@ -3125,8 +3779,11 @@ Result get_to_fd_impl(const Url& url_in, int fd, const Options& options, int64_t
             }
         }
         result.content_length = declared;
-        if (!stream_body(transport.get(), options, chunked, declared, fd, &sha, &written, max_bytes,
-                         &result)) {
+        Options xfer_opts = options;
+        xfer_opts.io_timeout_ms =
+                options.transfer_timeout_ms > 0 ? options.transfer_timeout_ms : options.io_timeout_ms;
+        if (!stream_body(transport.get(), xfer_opts, chunked, declared, fd, &sha, &written,
+                         max_bytes, &result, &pending)) {
             result.bytes_read = written;
             return finish();
         }
@@ -3139,6 +3796,12 @@ Result get_to_fd_impl(const Url& url_in, int fd, const Options& options, int64_t
         result.error = Error::Ok;
         result.bytes_read = written;
         result.sha256_hex = sha.hex();
+        if (allow_pool && (chunked || declared >= 0) && pending.empty() && transport &&
+            response_allows_keepalive(result.head)) {
+            release_pooled(pool_key, options, std::move(transport), pending, true);
+        } else if (transport) {
+            transport->close();
+        }
         return finish();
     }
 }
@@ -3314,6 +3977,39 @@ Result ensure_collection_path(const Url& url, const Options& options) {
         step.query.clear();
         result = ensure_collection(step, options);
         if (result.error != Error::Ok) return result;
+    }
+    return result;
+}
+
+Result ensure_sidecar_parent(const Url& file, const Options& options) {
+    const std::string& path = file.path;
+    const size_t leaf = path.rfind('/');
+    size_t start = path.rfind("/.mgs-meta/");
+    const size_t preview = path.rfind("/.mgs-previews/");
+    if (preview != std::string::npos && (start == std::string::npos || preview > start)) {
+        start = preview;
+    }
+    Result result;
+    if (start == std::string::npos || leaf + 1 >= path.size() ||
+        path.find("/../") != std::string::npos || path.find("/./") != std::string::npos) {
+        result.error = Error::BadPath;
+        return result;
+    }
+    Url dir = file;
+    dir.query.clear();
+    const size_t first = path.find('/', start + 1);
+    // Preview mirrors require all parent collections to be discoverable even
+    // when the backend accepts a leaf MKCOL with missing ancestors.
+    if (start != preview) {
+        dir.path = path.substr(0, leaf);
+        result = ensure_collection(dir, options);
+        if (first == leaf || result.error == Error::Ok ||
+            (result.status != 404 && result.status != 409)) return result;
+    }
+    for (size_t end = first; end <= leaf; end = path.find('/', end + 1)) {
+        dir.path = path.substr(0, end);
+        result = ensure_collection(dir, options);
+        if (result.error != Error::Ok || end == leaf) break;
     }
     return result;
 }

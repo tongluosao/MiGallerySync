@@ -93,4 +93,27 @@ public class WebDavTimeoutPolicyTest {
         assertFalse(WebDavTimeoutPolicy.shouldRetryAfterTimeout("GET", 1));
         assertFalse(WebDavTimeoutPolicy.shouldRetryAfterTimeout(null, 1));
     }
+
+    @Test
+    public void putResponseWaitHasMinimumFloorEvenForTinyBodies() {
+        // H4 现场：PUT body 发完后等响应 30s 超时（22 次全在 30000ms 附近），
+        // 而成功 PUT 的响应等待 p90 已到 24.8s：30s 基础值必须抬高
+        assertEquals(120_000, WebDavClient.defaultReadTimeoutFor("PUT", 0L));
+        assertEquals(120_000, WebDavClient.defaultReadTimeoutFor("PUT", 136L));
+        assertEquals(120_000, WebDavClient.defaultReadTimeoutFor("put", 136L));
+        // GET 不受 PUT 响应等待下限影响
+        assertEquals(STREAM_BASE, WebDavClient.defaultReadTimeoutFor("GET", 0L));
+    }
+
+    @Test
+    public void largeVideoPutTimeoutExceedsNginxThirtyMinuteCeiling() {
+        // 1.35GB 视频：旧上限 1_800_000ms 与 nginx proxy_read_timeout 1800s 相等，
+        // 已实证在 100% 后等响应时超时。新上限必须严格大于 30 分钟。
+        long videoBytes = 1_350_000_000L;
+        int timeout = WebDavClient.defaultReadTimeoutFor("PUT", videoBytes);
+        assertEquals(3_600_000, timeout);
+        assertTrue(timeout > 1_800_000);
+        // 600MB 量级同样能顶到新上限
+        assertEquals(3_600_000, WebDavClient.defaultReadTimeoutFor("PUT", 600L * 1024L * 1024L));
+    }
 }

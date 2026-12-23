@@ -1,6 +1,5 @@
 package com.tongluosao.gallerysync.core;
 
-import android.util.Base64;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -84,7 +83,18 @@ public final class WebDavClient {
      * <p>注意它只作用于**读**（`Socket.setSoTimeout`）：发送请求体那一段不受它管，
      * 所以调大不会让"传一半卡住"的项更难退出。
      */
-    private static final int READ_TIMEOUT_MAX = 1_800_000;
+    private static final int READ_TIMEOUT_MAX = 3_600_000;
+
+    /**
+     * PUT 发完请求体、等服务器落盘/回响应那一段的读超时下限。
+     *
+     * <p>为什么单独抬一条：{@link #READ_TIMEOUT_BASE} 的 30 秒原本是给"读数据块"定的，
+     * 但 PUT 发完请求体之后那次响应读走的是同一个 {@code SO_TIMEOUT}。真机审计里成功的
+     * PUT 有 36/123 次响应等待 ≥15 秒、11/123 次 ≥25 秒，22 次失败全部停在 read≈30000ms ——
+     * 也就是说，一台 30 秒后才回 201 的服务器，会让这一项"字节明明已经传完"却记成失败。
+     * 120 秒 + 按体积增长的预算才是"等落盘"的合理量级。
+     */
+    private static final int PUT_RESPONSE_WAIT_MIN_MS = 120_000;
     /** 失败响应只取开头这么多字节进日志，够看清原因又不会把整页 HTML 灌进去 */
     private static final int DETAIL_LIMIT = 240;
     /**
@@ -334,6 +344,20 @@ public final class WebDavClient {
         return newRangeCall(remotePath, start, endInclusive).open();
     }
 
+    /** Resolve the current object from DAV. A cached signed link can still serve
+     * the previous revision after a successful PUT. */
+    RangeResponse streamOriginal(String remotePath, long expectedSize) throws IOException {
+        if (remotePath == null || remotePath.isEmpty() || expectedSize <= 0L) {
+            throw new IOException("invalid original verification request");
+        }
+        WebDavClient isolated = new WebDavClient(mBaseUrl, mAuthHeader);
+        URL url = new URL(isolated.mBaseUrl + encodePath(remotePath));
+        if (!"https".equalsIgnoreCase(url.getProtocol()) && !"http".equalsIgnoreCase(url.getProtocol())) {
+            throw new IOException("unsupported WebDAV URL scheme");
+        }
+        return new RangeCall(isolated, url, 0L, expectedSize - 1L, true).open();
+    }
+
     /**
      * Create a cancellable range operation. Register the returned handle before calling open()
      * when an owner must be able to cancel connection setup as well as an active body read.
@@ -509,7 +533,7 @@ public final class WebDavClient {
         try {
             Socket socket = connect(host, port, call);
             socket.setSoTimeout(READ_TIMEOUT_MAX);
-            String range = "bytes=" + start + "-" + endInclusive;
+            String range = call.wholeObject ? null : "bytes=" + start + "-" + endInclusive;
             mOut.write(requestHead("GET", host, port, target, null, null, 0L,
                     -1, null, null, range));
             mOut.flush();
@@ -529,7 +553,7 @@ public final class WebDavClient {
                 return redirected.streamRange(next, nextAuthorization, start, endInclusive,
                         redirectsLeft - 1, call);
             }
-            if (head.code != 206) {
+            if (head.code != 206 && !(call.wholeObject && head.code == 200)) {
                 // 直链过期/被拒时把缓存踢掉，下一次请求退回服务器换新直链。
                 invalidateDirectUrl(url.toString());
                 throw new IOException("range request failed code=" + head.code);
@@ -600,7 +624,15 @@ public final class WebDavClient {
         private volatile boolean closed;
         private boolean opened;
 
+        private final boolean wholeObject;
+
         private RangeCall(WebDavClient firstClient, URL firstUrl, long start, long endInclusive) {
+            this(firstClient, firstUrl, start, endInclusive, false);
+        }
+
+        private RangeCall(WebDavClient firstClient, URL firstUrl, long start, long endInclusive,
+                boolean wholeObject) {
+            this.wholeObject = wholeObject;
             this.firstClient = firstClient;
             this.firstUrl = firstUrl;
             this.start = start;
@@ -864,23 +896,24 @@ public final class WebDavClient {
         return send("OPTIONS", remotePath, null, null, false).code;
     }
 
+    static boolean matchesStoredSize(long reported, long expected) {
+        return reported > 0L && expected > 0L && reported == expected;
+    }
+
     /**
      * 写入是否真的落盘。移动云盘这类挂载会先回 201、再把文件丢掉，
      * 只信状态码就等于"模块以为传完了、云端一个文件都没有、相册又被拦住"。
      *
-     * <p>先 HEAD；但 OpenList 这类会把 HEAD 重定向到存储的直链（302、且不给长度），
-     * 这时 HEAD 什么也证明不了，改用 PROPFIND Depth 0 问对象本身要长度。
-     * 两条路都问不出信息时才按通过处理，避免把不支持这些方法的服务器误杀。
-     *
-     * <p>问不到不立刻判死：见 {@link #VERIFY_ATTEMPTS}，隔一会儿再问两轮。
-     * 判定"确实没有"要 HEAD 与 PROPFIND 都不给活路，只看一条会误伤。
+     * <p>优先使用对象级 PROPFIND，再用 HEAD 和父目录复核。
+     * 只有有效的正长度才是落盘证据，0 字节或缺少长度均不能确认成功。
      */
     public boolean storedAs(String remotePath, long expectedSize) throws IOException {
+        if (expectedSize <= 0L) return false;
         // 先问一次对象级 PROPFIND（0.3 秒级）：这台 OpenList 对移动客户端的 HEAD 会整条挂住
         // 十几秒，而上传后复核、旁车写入复核、空间优化前确认都走这里，HEAD 一卡全都变慢。
         // 问不出来（-1 不存在 / -2 不支持 / 0 大小未知）再走下面那条 HEAD + 父目录兜底的老路。
         long earlyPropSize = propfindSize(remotePath);
-        if (earlyPropSize > 0L && (expectedSize <= 0L || earlyPropSize == expectedSize)) {
+        if (matchesStoredSize(earlyPropSize, expectedSize)) {
             return true;
         }
         int headCode = -1;
@@ -896,7 +929,7 @@ public final class WebDavClient {
             headCode = head.code;
             headLength = head.length;
             if (head.code == 200 && head.length > 0) {
-                if (expectedSize <= 0 || head.length == expectedSize) {
+                if (matchesStoredSize(head.length, expectedSize)) {
                     return true;
                 }
                 // 长度对不上就继续往下用 PROPFIND 复核：HEAD 报的是"GET 会返回多大"，
@@ -931,26 +964,14 @@ public final class WebDavClient {
                 return false;
             }
             if (prop.code != 207) {
-                // 405/501 等：这台服务器确实不用 WebDAV 语义答话，判不了。但如果 HEAD 已经给出
-                // 一个与期望不符的**正**长度，就不能再按通过处理 —— 远端那个对象不是这份文件。
-                if (headCode == 401 || headCode == 403) {
-                    return false;
-                }
-                if (headCode == 200 && headLength > 0L
-                        && expectedSize > 0L && headLength != expectedSize) {
-                    return false;
-                }
-                if (headCode == 404) {
-                    // HEAD 明确说"不在"，PROPFIND 又不可用：这不是"问不出来"，而是有一条
-                    // 否定的证据。不能按通过处理，交给下面的父目录列表仲裁（真机上的
-                    // OpenList 恰好只能用列目录证明对象存在）。列表也给不出证据就判失败。
-                    break;
-                }
-                return true;
+                if (headCode == 401 || headCode == 403) return false;
+                break; // 无有效长度，最后尝试父目录
             }
             propSize = contentLengthOf(prop);
-            if (expectedSize <= 0 || propSize <= 0 || propSize == expectedSize) {
-                return true;
+            if (matchesStoredSize(propSize, expectedSize)) return true;
+            if (propSize <= 0L && headCode == 200 && headLength == 0L) {
+                Logger.w("event=verify_empty expected=" + expectedSize + " head_size=0 prop_size=" + propSize);
+                return false;
             }
         }
         // 最后一着：问**父目录**（PROPFIND Depth 1）。
@@ -969,7 +990,7 @@ public final class WebDavClient {
         // 判据仍然严格：名字相等**且**大小相等才认账；列不出来（null/截断/异常）一律不认。
         // 这不会放宽"必须先发字节再复核"那条硬约束 —— 调用方仍是先发完 body 才进来。
         long listed = listedSize(remotePath);
-        if (listed > 0L && (expectedSize <= 0L || listed == expectedSize)) {
+        if (matchesStoredSize(listed, expectedSize)) {
             Logger.i("event=verify_via_parent_listing expected=" + expectedSize + " listed=" + listed
                     + " note=absent_to_head_and_propfind_but_present_in_listing");
             return true;
@@ -1106,6 +1127,124 @@ public final class WebDavClient {
      *
      * @param modifiedMs 本地文件原始 mtime（毫秒）；≤0 表示不知道，此时不加时间头
      */
+    /**
+     * 只发 PUT 请求体，**把响应留给另一个线程**（后处理/复核线程）。
+     *
+     * <p>为什么需要它：大文件（尤其视频）的 PUT 在字节写完之后，服务器可能还要几十秒才回
+     * 201/204 —— 这段时间上传 worker 本该去传下一项，却只能抱着 socket 等。把"发"和
+     * "收响应"拆开之后，worker 发完就能腾出槽位；响应由复核线程在 {@link PendingPut#await()}
+     * 里收。这个拆分<b>不改变</b>"必须先发后验"的顺序：复核一定发生在这份 body 发完之后。
+     *
+     * <p>连接被搬到返回的句柄上：同一个 worker 的客户端会立刻去服务下一项，不能让两个
+     * 线程共用一条 socket。调用方**必须**在 finally 里 {@link PendingPut#close()}。
+     *
+     * @param modifiedMs 本地文件原始 mtime（毫秒），≤0 表示不知道
+     */
+    public PendingPut putSendAsync(String remotePath, File localFile, long modifiedMs)
+            throws IOException {
+        String target = resolveFilePath(remotePath, true, false);
+        URL url = new URL(mBaseUrl + encodePath(target));
+        String host = url.getHost();
+        int port = url.getPort() == -1 ? url.getDefaultPort() : url.getPort();
+        String requestTarget = url.getFile().isEmpty() ? "/" : url.getFile();
+        long length = localFile.length();
+        try {
+            Socket socket = connect(host, port);
+            socket.setSoTimeout(readTimeoutFor("PUT", length));
+            OutputStream out = mOut;
+            out.write(requestHead("PUT", host, port, requestTarget, localFile, null, length,
+                    -1, null, null, null, true, modifiedMs));
+            mLastRequestLine = "PUT len=" + length + " depth=-1";
+            writeBody(out, localFile, null, length);
+            out.flush();
+        } catch (IOException e) {
+            dropConnection();
+            throw transportFailure("PUT", host, e);
+        }
+        WebDavClient detached = new WebDavClient(mBaseUrl, mAuthHeader);
+        detached.mMetaReadTimeoutMs = mMetaReadTimeoutMs;
+        // 搬运连接；这里不能 close，否则刚发完的响应就没了
+        detached.mSocket = mSocket;
+        detached.mPendingSocket = null;
+        detached.mOut = mOut;
+        detached.mReader = mReader;
+        detached.mResolvedHost = mResolvedHost;
+        detached.mResolvedAddress = mResolvedAddress;
+        mSocket = null;
+        mPendingSocket = null;
+        mOut = null;
+        mReader = null;
+        mResolvedHost = null;
+        mResolvedAddress = null;
+        return new PendingPut(detached, remotePath, target, localFile, length, modifiedMs);
+    }
+
+    /**
+     * 已发完请求体、还在等响应的那次 PUT。
+     *
+     * <p>只允许一个线程收尾；{@link #await()} 之后句柄即可关闭。父目录 404/409 的补建重试
+     * 也在这里做 —— 它需要把整份 body 再发一遍，必须仍由"这一项"独占，不能偷偷换连接。
+     */
+    public static final class PendingPut {
+        private final WebDavClient mClient;
+        private final String mRequestedPath;
+        private final File mFile;
+        private final long mLength;
+        private final long mModifiedMs;
+        private String mResolvedPath;
+        private boolean mDone;
+
+        PendingPut(WebDavClient client, String requestedPath, String resolvedPath, File file,
+                long length, long modifiedMs) {
+            mClient = client;
+            mRequestedPath = requestedPath;
+            mResolvedPath = resolvedPath;
+            mFile = file;
+            mLength = length;
+            mModifiedMs = modifiedMs;
+        }
+
+        /** body 已写出时的服务器路径（补建目录重试后可能变化，以 await() 的返回值为准） */
+        public String path() {
+            return mResolvedPath;
+        }
+
+        /** 收响应并判成功；返回服务器最终接受的路径。可重复调用，只收一次。 */
+        public String await() throws IOException {
+            if (mDone) {
+                return mResolvedPath;
+            }
+            mDone = true;
+            try {
+                WebDavClient.Res res = mClient.readResponse("PUT", false, 0);
+                if (!res.keepAlive) {
+                    mClient.dropConnection();
+                }
+                if (res.code == 404 || res.code == 409) {
+                    // 父目录是发完之后才发现不存在的：补建目录并整份重发一次，
+                    // 与同步 putWithDirFallback 的语义保持一致
+                    mClient.dropConnection();
+                    mResolvedPath = mClient.putWithDirFallback(mRequestedPath, mFile, null,
+                            mModifiedMs).path;
+                    Logger.d("event=put_response code=" + res.code + " retry=dir_fallback"
+                            + " bytes=" + mLength + " mtime=" + mModifiedMs);
+                    return mResolvedPath;
+                }
+                Logger.d("event=put_response code=" + res.code + " bytes=" + mLength
+                        + " mtime=" + mModifiedMs + " async=true");
+                mClient.requireSuccess(res, "PUT", mResolvedPath);
+                return mResolvedPath;
+            } finally {
+                mClient.dropConnection();
+            }
+        }
+
+        public void close() {
+            mDone = true;
+            mClient.dropConnection();
+        }
+    }
+
     public String putSendResolved(String remotePath, File localFile, long modifiedMs)
             throws IOException {
         PutResult result = putWithDirFallback(remotePath, localFile, null, modifiedMs);
@@ -1148,7 +1287,7 @@ public final class WebDavClient {
      * 否则日志里同一个故障会有两种写法，排查时分不清是发送失败还是复核失败。
      */
     public void requireStoredAs(String remotePath, long expectedSize) throws IOException {
-        if (!storedAs(remotePath, expectedSize)) {
+        if (expectedSize <= 0L || !storedAs(remotePath, expectedSize)) {
             throw new IOException("PUT returned 2xx but the server has no such file"
                     + " path=" + remotePath);
         }
@@ -1188,53 +1327,32 @@ public final class WebDavClient {
         }
     }
 
-    /**
-     * 只花几百字节问一句"这条路径现在被别人攥着写锁吗"。
-     *
-     * <p>为什么需要它（2026-10-06 真机实测）：OpenList 判写锁是**读完整个请求体之后**才做的，
-     * 所以一个被锁住的 PUT 会先把**整份文件**推上去，然后才收到 423。实测一个 605,134,181
-     * 字节的视频：16:45:45 开始、16:47:21 收到 423（`sent=605134181`，一个字节不差），
-     * 而这已经是**距上一次尝试 31 分钟**、没有任何并发的一次干净尝试 —— 说明锁不是我们自己
-     * 上次请求留下的，而是服务端那条路径上**攥着不放的锁**。之后 16:52 又白烧一份，
-     * 累计 1.2GB 上行换来两个 423。
-     *
-     * <p>关键观察：423 是**按路径**判的，而判锁这一步只需要读一个请求体 —— 那就用一个
-     * **0 字节**的 PUT 去踩它：被锁就立刻回 423（几乎不耗流量、也不耗时间），没锁就成功、
-     * 我们把那个 0 字节对象顺手删掉。这样"探一次"的成本从"一整个文件"降到"一个空请求"。
-     *
-     * <p>注意它**不能**替代真正的上传，也**不能**用来判"传成功了"：它只回答锁的问题。
-     * 0 字节对象与真实文件同名，但它的大小是 0，而复核走的是"名字 + 大小都相等"，
-     * 所以留着它也绝不会让后续把真实文件误判成"已经传过"。
-     *
-     * @return true 表示"这条路径被锁着"（探针自己收到 423）；探测本身失败会抛异常，
-     *         由调用方按普通失败处理 —— 探测失败**不等于**路径被锁
-     */
+    /** Probe without ever creating or deleting the user's destination object. */
     public boolean probeLocked(String remotePath) throws IOException {
-        // **先确认这个路径上没有真东西**：0 字节 PUT 会覆盖同名对象，而"同名不同大小"
-        // 在备份目录里是真实存在的（相册重命名、同一张图被两个条目引用）。
-        // 如果远端已经躺着一份别的东西，探测就必须让路 —— 宁可让调用方按老办法烧一整份
-        // 上行，也绝不能用一个探针把用户已经备份好的照片覆盖成 0 字节。
-        //
-        // 判据取"**服务器明确说没有**"（-1），而不是"有"：remoteSize 用 0 表示
-        // "存在但大小问不出来"，那种含糊状态下删掉它同样是在毁用户的数据。
-        // 只有确凿的"不存在"才允许探。问不出来（抛异常）也一律不探，由调用方处理。
-        long existing = remoteSize(remotePath);
-        if (existing != -1L) {
-            Logger.d("event=probe_skipped_existing path=" + remotePath + " remote=" + existing);
-            return false;
-        }
-        PutResult result = putWithDirFallback(remotePath, null, new byte[0]);
-        if (result.response.code == 423) {
-            return true;
-        }
-        requireSuccess(result.response, "PUT", result.path);
-        // 探针对象用完就收拾掉；删不掉不影响结论（0 字节，且复核比大小，不会造成误判）
-        try {
-            send("DELETE", result.path, null, null, false);
-        } catch (Throwable t) {
-            Logger.d("event=probe_cleanup_failed path=" + remotePath + " detail=" + t);
-        }
-        return false;
+        return send("HEAD", remotePath, null, null, false).code == 423;
+    }
+
+    /** A zero from a listing can mean unknown. Only an explicit file length permits repair. */
+    boolean confirmedEmptyFile(String remotePath) throws IOException {
+        Res prop = propfind(remotePath, 0);
+        if (prop == null || prop.code != 207 || !prop.bodyComplete
+                || !hasCompleteMultistatus(prop.body)) return false;
+        Matcher responses = RESPONSE.matcher(prop.body);
+        if (!responses.find()) return false;
+        String block = responses.group(1);
+        if (responses.find() || block.matches("(?is).*<\\w*:?collection\\b.*")) return false;
+        Matcher href = HREF.matcher(block);
+        String path = stripLeading(normalize(remotePath));
+        int slash = path.lastIndexOf('/');
+        String parent = slash < 0 ? "" : path.substring(0, slash);
+        String mount = stripLeading(normalize(pathOfUrl(mBaseUrl)));
+        if (!href.find() || !path.substring(slash + 1).equals(nameOfHref(href.group(1), parent, mount))
+                || href.find()) return false;
+        Matcher lengths = CONTENT_LENGTH.matcher(block);
+        return lengths.find() && "0".equals(lengths.group(1)) && !lengths.find()
+                && block.matches("(?is).*<\\w*:?getcontentlength\\b[^>]*>\\s*0\\s*</\\w*:?getcontentlength>.*")
+                && block.matches("(?is).*<\\w*:?status\\b[^>]*>\\s*HTTP/\\S+\\s+200\\b.*")
+                && !block.matches("(?is).*<\\w*:?status\\b[^>]*>\\s*HTTP/\\S+\\s+[345]\\d\\d\\b.*");
     }
 
     /**
@@ -2246,8 +2364,7 @@ public final class WebDavClient {
      * <p><b>三态，不能合并</b>：{@link #LIST_UNKNOWN}（列不出来：不支持 PROPFIND、响应被截断、
      * 目录不存在、或抛异常）与 {@code -1}（确实列出了、但里面没有这个名字）是**完全不同**的结论。
      * 合并的后果很重：把"列不出来"当成"没有"，会让 {@link #remoteSize} 报"不存在"，
-     * 而那是零字节锁探针的放行闸 —— 探针会 PUT 一个 0 字节对象再 DELETE，
-     * 等于**删掉用户已经备份好的照片**。所以这里必须把两者分开。
+     * 调用方可能会误覆盖已有原片。
      *
      * @return 字节数（可为 0，表示"有但服务器没给长度"）；名字不在列表里为 {@code -1}；
      *         列不出来为 {@link #LIST_UNKNOWN}
@@ -2293,16 +2410,12 @@ public final class WebDavClient {
      * HEAD/PROPFIND 都说"没有"时，再用**父目录的列目录**复核一次，然后才敢说"确实没有"。
      *
      * <p>为什么必须复核（这条是安全闸，漏了会毁数据）：调用方只在**明确得到 -1** 时才敢认为
-     * "这个路径上没有东西"。零字节锁探针 {@link #probeLocked} 正是以此为闸 —— 判 -1 就
-     * <b>PUT 一个 0 字节对象、再 DELETE</b>。而这台 OpenList 会对**确实存在**的对象回 404
-     * （对象级 HEAD/PROPFIND 的怪现象，详见 {@link #storedAs}），于是旧写法会把用户的备份
-     * 判成"不存在"，接着一个 0 字节 PUT 覆盖掉它、再把它删掉 —— 那不是"少传一次"，是**毁掉
-     * 已经备份好的照片**。
+     * "这个路径上没有东西"。对象级 404 也可能是服务端漏报。
      *
      * <p>所以"不存在"这个结论现在必须三方一致：HEAD 否 + PROPFIND 否 + 父目录列表里也没有。
      * 列目录问不出来（{@link #LIST_UNKNOWN}）时**不能**降级成"不存在"，
-     * 而是返回 {@code 0}（"存在但大小未知"）—— 这个状态同样能拦住探测（它的判据是
-     * {@code != -1L}），宁可不探，也不冒毁掉备份的险。
+     * 而是返回 {@code 0}（"存在但大小未知"）—— 这个状态不能证明对象为空（
+     * 只有明确的空文件才可修复）。
      *
      * @return 列目录里查到的大小；列表里也没有才是 {@code -1}；问不出来为 {@code 0}
      */
@@ -2827,8 +2940,23 @@ public final class WebDavClient {
         if (override > 0 && WebDavTimeoutPolicy.isMetadataMethod(method)) {
             return override;
         }
-        return WebDavTimeoutPolicy.readTimeoutMs(method, bodyLength,
+        return defaultReadTimeoutFor(method, bodyLength);
+    }
+
+    /**
+     * 默认策略下的读超时（包内可见，便于纯逻辑单测）：元数据走 {@link WebDavTimeoutPolicy}，
+     * 流式按字节放宽到 {@link #READ_TIMEOUT_MAX}；PUT 额外保证响应等待不少于
+     * {@link #PUT_RESPONSE_WAIT_MIN_MS}。大文件/视频上传的 100% 都在发 body，
+     * 响应往往在 body 发完后的几十秒才回来，不能让它卡在 30 秒的基础值上。
+     */
+    static int defaultReadTimeoutFor(String method, long bodyLength) {
+        int timeout = WebDavTimeoutPolicy.readTimeoutMs(method, bodyLength,
                 READ_TIMEOUT_BASE, READ_TIMEOUT_PER_BYTE_MS, READ_TIMEOUT_MAX);
+        if ("PUT".equalsIgnoreCase(method)) {
+            // 发完之后等服务器回响应：字节都在路上了，这时超时等于把"已经传完"判成失败
+            return Math.max(timeout, PUT_RESPONSE_WAIT_MIN_MS);
+        }
+        return timeout;
     }
 
     /**
@@ -4258,8 +4386,27 @@ public final class WebDavClient {
             return null;
         }
         String raw = username + ":" + (password == null ? "" : password);
-        byte[] encoded = Base64.encode(raw.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
-        return "Basic " + new String(encoded, StandardCharsets.UTF_8);
+        return "Basic " + base64NoWrap(raw.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Standard base64 without line wrapping (RFC 4648). Pure Java so JVM unit tests do not need
+     * android.util.Base64 (which is a stub in the local unit-test runtime).
+     */
+    static String base64NoWrap(byte[] data) {
+        if (data == null || data.length == 0) return "";
+        char[] table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
+        StringBuilder out = new StringBuilder(((data.length + 2) / 3) * 4);
+        for (int i = 0; i < data.length; i += 3) {
+            int b0 = data[i] & 0xff;
+            int b1 = i + 1 < data.length ? data[i + 1] & 0xff : 0;
+            int b2 = i + 2 < data.length ? data[i + 2] & 0xff : 0;
+            out.append(table[b0 >>> 2]);
+            out.append(table[((b0 & 0x03) << 4) | (b1 >>> 4)]);
+            out.append(i + 1 < data.length ? table[((b1 & 0x0f) << 2) | (b2 >>> 6)] : '=');
+            out.append(i + 2 < data.length ? table[b2 & 0x3f] : '=');
+        }
+        return out.toString();
     }
 
     private static String contentType(File file) {
