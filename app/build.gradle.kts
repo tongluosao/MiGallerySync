@@ -85,6 +85,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
@@ -96,6 +97,7 @@ kotlin {
 
 dependencies {
     testImplementation(libs.junit)
+    testImplementation("org.json:json:20240303")
     // Hook 侧依赖：由 LSPosed 框架在运行时提供，只参与编译，不能打进 APK
     compileOnly(libs.libxposed.api)
     // 模块 App 侧依赖：与框架通信，用于 RemotePreferences 配置下发

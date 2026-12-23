@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <initializer_list>
@@ -312,7 +314,17 @@ bool parse_exif(const std::vector<unsigned char>& tiff, ParsedExif* out) {
         }
     }
     if (next != 0) {
-        if (!parse_ifd(tiff, next, be, &out->ifd1, &ignored_next)) return false;
+        std::vector<TiffEntry> chain;
+        if (!parse_ifd(tiff, next, be, &chain, &ignored_next)) return false;
+        bool looks_gps = false;
+        for (const TiffEntry& e : chain) {
+            if (e.tag >= 0x0001 && e.tag <= 0x001F) { looks_gps = true; break; }
+        }
+        if (looks_gps && out->gps.empty()) {
+            out->gps = std::move(chain);
+        } else {
+            out->ifd1 = std::move(chain);
+        }
     }
     uint32_t thumb_off = 0;
     uint32_t thumb_len = 0;
@@ -891,8 +903,12 @@ bool copy_jpeg_with_metadata(const std::string& src_path, const std::string& dst
             set_reason(reason, "io");
             break;
         }
-        if ((code == 0xE1 && is_exif_payload(buf)) || (code == 0xE2 && is_icc_payload(buf))) {
-            // The transplanted metadata replaces the source's own segments.
+        // t16 F7: only replace the source EXIF/ICC segments when replacement
+        // bytes are actually supplied. With an empty meta.icc, the source APP2
+        // ICC sequence must pass through byte-for-byte (same rule as Java
+        // JpegExifWriter: "ICC 等段字节保持不变"); skipping it loses the profile.
+        if ((code == 0xE1 && is_exif_payload(buf)) ||
+            (code == 0xE2 && is_icc_payload(buf) && !meta.icc.empty())) {
             emit_exif();
             continue;
         }
@@ -1132,6 +1148,33 @@ bool exif_write_fields(const std::string& path, const ExifFields& fields, std::s
     return true;
 }
 
+bool exif_set_mtime_ms(const std::string& path, int64_t unix_ms, std::string* reason) {
+    if (unix_ms <= 0 || unix_ms > 253402300799999LL) {
+        set_reason(reason, "invalid_time");
+        return false;
+    }
+#ifdef _WIN32
+    HANDLE file = CreateFileA(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        ULARGE_INTEGER ticks;
+        ticks.QuadPart = (unix_ms + 11644473600000LL) * 10000ULL;
+        FILETIME mt{ticks.LowPart, ticks.HighPart};
+        const BOOL ok = SetFileTime(file, nullptr, nullptr, &mt);
+        CloseHandle(file);
+        if (ok) return true;
+    }
+#else
+    struct timespec times[2] = {};
+    times[0].tv_nsec = UTIME_OMIT;
+    times[1].tv_sec = static_cast<time_t>(unix_ms / 1000);
+    times[1].tv_nsec = static_cast<long>((unix_ms % 1000) * 1000000);
+    if (utimensat(AT_FDCWD, path.c_str(), times, AT_SYMLINK_NOFOLLOW) == 0) return true;
+#endif
+    set_reason(reason, "io");
+    return false;
+}
+
 bool exif_set_mtime(const std::string& path, int64_t unix_seconds, std::string* reason) {
 #ifdef _WIN32
     struct __utimbuf64 times {};
@@ -1245,8 +1288,932 @@ bool exif_parse_datetime(const std::string& text, int64_t* unix_seconds) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// mgs-meta/2: broad EXIF whitelist read/write (all whitelisted IFD0/ExifIFD/
+// GPS tags). Tags are addressed by their schema key (see §4.4).
+
+struct WlTag {
+    const char* key;
+    uint16_t tag;
+    uint8_t ifd;   // 0 ifd0, 1 exif, 2 gps
+    uint8_t kind;  // 0 ascii, 1 short/u16, 2 rational, 3 srational, 4 undefined, 5 long, 6 ascii-or-undef
+};
+
+const WlTag kWhite[] = {
+    {"make", 0x010F, 0, 0}, {"model", 0x0110, 0, 0}, {"software", 0x0131, 0, 0},
+    {"dateTime", 0x0132, 0, 0}, {"artist", 0x013B, 0, 0}, {"imageDescription", 0x010E, 0, 0},
+    {"copyright", 0x8298, 0, 0},
+    {"orientation", 0x0112, 0, 1}, {"xResolution", 0x011A, 0, 2}, {"yResolution", 0x011B, 0, 2},
+    {"resolutionUnit", 0x0128, 0, 1},
+    {"dateTimeOriginal", 0x9003, 1, 0}, {"dateTimeDigitized", 0x9004, 1, 0},
+    {"offsetTime", 0x9010, 1, 0}, {"offsetTimeOriginal", 0x9011, 1, 0},
+    {"offsetTimeDigitized", 0x9012, 1, 0}, {"subsecTime", 0x9290, 1, 0},
+    {"subsecTimeOriginal", 0x9291, 1, 0}, {"subsecTimeDigitized", 0x9292, 1, 0},
+    {"exposureTime", 0x829A, 1, 2}, {"fNumber", 0x829D, 1, 2}, {"iso", 0x8827, 1, 1},
+    {"exposureProgram", 0x8822, 1, 1}, {"exposureBias", 0x9204, 1, 3},
+    {"meteringMode", 0x9207, 1, 1}, {"focalLength", 0x920A, 1, 2},
+    {"focalLength35", 0xA405, 1, 1}, {"flash", 0x9209, 1, 1}, {"whiteBalance", 0xA403, 1, 1},
+    {"lightSource", 0x9208, 1, 1}, {"lensMake", 0xA433, 1, 0}, {"lensModel", 0xA434, 1, 0},
+    {"lensSpecification", 0xA432, 1, 2}, {"userComment", 0x9286, 1, 6},
+    // GPS IFD whitelist 0x0001..0x001F (0x0000 version included below).
+};
+
+std::string fraction_from_rational(const std::vector<unsigned char>& data, bool be, bool sign, uint16_t tag) {
+    if (data.size() < 8) return std::string();
+    uint32_t num = rd32(data.data(), be);
+    uint32_t den = rd32(data.data() + 4, be);
+    if (den == 0) return std::string();
+    char buf[64];
+    if (sign) {
+        int32_t snum = static_cast<int32_t>(num);
+        int32_t sden = static_cast<int32_t>(den);
+        if (tag == 0x9204) {
+            std::snprintf(buf, sizeof(buf), "%g", static_cast<double>(snum) / static_cast<double>(sden));
+            return std::string(buf);
+        }
+        std::snprintf(buf, sizeof(buf), "%d/%d", snum, sden);
+        return std::string(buf);
+    }
+    if (tag == 0x829D || tag == 0x920A) {
+        std::snprintf(buf, sizeof(buf), "%g", static_cast<double>(num) / static_cast<double>(den));
+        return std::string(buf);
+    }
+    if (den == 1) {
+        std::snprintf(buf, sizeof(buf), "%u", num);
+        return std::string(buf);
+    }
+    std::snprintf(buf, sizeof(buf), "%u/%u", num, den);
+    return std::string(buf);
+}
+
+std::string exif_value_to_text_impl(const std::vector<unsigned char>& data, uint16_t type,
+                                    bool be, uint16_t tag) {
+    switch (type) {
+        case 2:  // ASCII
+            return ascii_from(data);
+        case 3: {  // SHORT
+            if (data.size() < 2) return std::string();
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "%u", static_cast<unsigned>(rd16(data.data(), be)));
+            return std::string(buf);
+        }
+        case 4: {  // LONG
+            if (data.size() < 4) return std::string();
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "%u", rd32(data.data(), be));
+            return std::string(buf);
+        }
+        case 5:  // RATIONAL
+            return fraction_from_rational(data, be, false, tag);
+        case 10:  // SRATIONAL
+            return fraction_from_rational(data, be, true, tag);
+        case 7: {  // UNDEFINED (userComment: "ASCII\0\0\0..." prefix)
+            std::string text;
+            size_t off = 0;
+            if (tag == 0x9286 && data.size() >= 8 && std::memcmp(data.data(), "ASCII", 5) == 0) {
+                off = 8;
+            }
+            for (size_t i = off; i < data.size() && data[i] != 0; ++i) {
+                text.push_back(static_cast<char>(data[i]));
+            }
+            return text;
+        }
+        default:
+            return std::string();
+    }
+}
+
+std::string wl_value(const TiffEntry& entry, bool be) {
+    return exif_value_to_text_impl(entry.data, entry.type, be, entry.tag);
+}
+
+struct GpsWl {
+    const char* name;
+    uint16_t tag;
+    uint8_t kind;  // 0 text, 1 shortish ASCII/bytes, 2 rational->string or number-as-text
+};
+const GpsWl kGpsWhite[] = {
+    {"version", 0x0000, 0}, {"lat", 0x0002, 2}, {"lon", 0x0004, 2}, {"alt", 0x0006, 2},
+    {"timestamp", 0x0007, 0}, {"satellites", 0x0008, 0}, {"status", 0x0009, 0},
+    {"measureMode", 0x000A, 0}, {"dop", 0x000B, 2}, {"speed", 0x000C, 2},
+    {"track", 0x000D, 2}, {"imgDirection", 0x0010, 2}, {"mapDatum", 0x0012, 0},
+    {"destLat", 0x0013, 2}, {"destLon", 0x0015, 2}, {"destBearing", 0x0017, 2},
+    {"destDistance", 0x0019, 2}, {"processingMethod", 0x001B, 0}, {"areaInformation", 0x001C, 0},
+    {"datestamp", 0x001D, 0}, {"hPositioningError", 0x001F, 2},
+};
+std::string gps_number_text(const std::vector<unsigned char>& data, uint16_t type, bool be) {
+    if (type == 5 && data.size() >= 8) {
+        uint32_t num = rd32(data.data(), be);
+        uint32_t den = rd32(data.data() + 4, be);
+        if (den == 0) return std::string();
+        char buf[64];
+        if (den == 1) std::snprintf(buf, sizeof(buf), "%u", num);
+        else std::snprintf(buf, sizeof(buf), "%u/%u", num, den);
+        return std::string(buf);
+    }
+    if (type == 3 && data.size() >= 2) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%u", static_cast<unsigned>(rd16(data.data(), be)));
+        return std::string(buf);
+    }
+    return exif_value_to_text_impl(data, type, be, 0);
+}
+
+// Convert a whitelisted value's text into TIFF raw bytes. kind: 0 ASCII,
+// 1 SHORT, 2 RATIONAL, 3 SRATIONAL, 4 UNDEFINED, 5 LONG, 6 ASCII/UNDEFINED
+// (UserComment uses UNDEFINED with the ASCII prefix).
+namespace {
+
+// Parse a strict decimal ("1.8", "6.86", "-0.3") or integer-style decimal text
+// into a reduced rational. Shared by the EXIF whitelist writer and the active
+// exif_text_to_raw RATIONAL/SRATIONAL paths (Java/§4.4 emit decimal text for
+// fNumber/focalLength/exposureBias). Rejects exponent/whitespace/signs other
+// than a single leading '-' (only when allow_negative), multiple dots, empty
+// parts, division-by-zero text, and values that do not fit the 32-bit
+// numerator/denominator domain of TIFF RATIONAL/SRATIONAL. Never returns a
+// zero denominator. Negative numerators are bounded to INT32_MAX magnitude.
+bool parse_decimal_rational(const std::string& text, bool allow_negative, int64_t* out_num,
+                            uint64_t* out_den) {
+    if (text.empty() || out_num == nullptr || out_den == nullptr) return false;
+    size_t pos = 0;
+    bool negative = false;
+    if (text[0] == '-') {
+        if (!allow_negative) return false;
+        negative = true;
+        pos = 1;
+    }
+    if (pos >= text.size()) return false;
+    const size_t dot = text.find('.', pos);
+    if (dot != std::string::npos && text.find('.', dot + 1) != std::string::npos) return false;
+    const std::string int_part =
+        dot == std::string::npos ? text.substr(pos) : text.substr(pos, dot - pos);
+    std::string frac_part = dot == std::string::npos ? std::string() : text.substr(dot + 1);
+    if (int_part.empty()) return false;
+    if (dot != std::string::npos && frac_part.empty()) return false;
+    for (char c : int_part) {
+        if (c < '0' || c > '9') return false;
+    }
+    for (char c : frac_part) {
+        if (c < '0' || c > '9') return false;
+    }
+    while (!frac_part.empty() && frac_part.back() == '0') frac_part.pop_back();
+    uint64_t num = 0;
+    for (char c : int_part) {
+        const uint64_t d = static_cast<uint64_t>(c - '0');
+        if (num > (0xFFFFFFFFULL - d) / 10ULL) return false;
+        num = num * 10ULL + d;
+    }
+    uint64_t den = 1;
+    for (char c : frac_part) {
+        const uint64_t d = static_cast<uint64_t>(c - '0');
+        if (num > (0xFFFFFFFFULL - d) / 10ULL) return false;
+        if (den > 0xFFFFFFFFULL / 10ULL) return false;
+        num = num * 10ULL + d;
+        den *= 10ULL;
+    }
+    if (num == 0) {
+        *out_num = 0;
+        *out_den = 1;
+        return true;
+    }
+    uint64_t a = num;
+    uint64_t b = den;
+    while (b != 0) {
+        const uint64_t t = a % b;
+        a = b;
+        b = t;
+    }
+    num /= a;
+    den /= a;
+    if (negative) {
+        if (num > 2147483647ULL) return false;
+        *out_num = -static_cast<int64_t>(num);
+    } else {
+        *out_num = static_cast<int64_t>(num);
+    }
+    *out_den = den;
+    return true;
+}
+
+// Strict signed integer for SRATIONAL ("-3", "-3/10"); rejects whitespace,
+// trailing junk, non-digits and anything outside +/-2147483647. Keeps
+// sscanf("%lld") from silently truncating text such as "-0.3" or "3/4x".
+bool parse_srational_integer(const std::string& s, int64_t* out) {
+    if (s.empty() || out == nullptr) return false;
+    size_t pos = 0;
+    bool negative = false;
+    if (s[0] == '-') {
+        negative = true;
+        pos = 1;
+    }
+    if (pos >= s.size()) return false;
+    uint64_t v = 0;
+    for (size_t i = pos; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c < '0' || c > '9') return false;
+        v = v * 10ULL + static_cast<uint64_t>(c - '0');
+        if (v > 2147483647ULL) return false;
+    }
+    *out = negative ? -static_cast<int64_t>(v) : static_cast<int64_t>(v);
+    return true;
+}
+
+}  // namespace
+
+[[maybe_unused]] bool wl_value_to_entry(uint16_t tag, uint8_t kind, const std::string& text,
+                                        bool be, TiffEntry* out, std::string* reason) {
+    std::vector<unsigned char> data;
+    uint16_t type = 0;
+    if (kind == 0) {
+        data.assign(text.begin(), text.end());
+        data.push_back(0);
+        type = 2;
+    } else if (kind == 6) {
+        if (tag == 0x9286) {
+            static const unsigned char kAscii[8] = {'A', 'S', 'C', 'I', 'I', 0, 0, 0};
+            data.assign(kAscii, kAscii + 8);
+            data.insert(data.end(), text.begin(), text.end());
+            data.push_back(0);
+            type = 7;
+        } else {
+            data.assign(text.begin(), text.end());
+            data.push_back(0);
+            type = 2;
+        }
+    } else if (kind == 4) {
+        data.assign(text.begin(), text.end());
+        data.push_back(0);
+        type = 7;
+    } else if (kind == 1) {
+        if (text.empty()) { set_reason(reason, "bad_value"); return false; }
+        for (char ch : text) {
+            if (ch < '0' || ch > '9') { set_reason(reason, "bad_value"); return false; }
+        }
+        unsigned long v = std::strtoul(text.c_str(), nullptr, 10);
+        if (v > 65535UL) { set_reason(reason, "bad_value"); return false; }
+        data.assign(2, 0);
+        put16(data.data(), static_cast<uint16_t>(v), be);
+        type = 3;
+    } else if (kind == 2) {
+        if (text.find('/') == std::string::npos && text.find('.') != std::string::npos) {
+            // Decimal rational text ("2.8", "6.86"): exact decimal scaling to a
+            // reduced fraction (same helper as exif_text_to_raw).
+            int64_t snum = 0;
+            uint64_t den = 1;
+            if (!parse_decimal_rational(text, false, &snum, &den) || snum < 0 ||
+                static_cast<uint64_t>(snum) > 0xFFFFFFFFULL || den == 0 || den > 0xFFFFFFFFULL) {
+                set_reason(reason, "bad_value");
+                return false;
+            }
+            data.assign(8, 0);
+            put32(data.data(), static_cast<uint32_t>(snum), be);
+            put32(data.data() + 4, static_cast<uint32_t>(den), be);
+            type = 5;
+            out->tag = tag; out->type = type; out->count = 1; out->data = std::move(data);
+            return true;
+        }
+        const size_t slash = text.find('/');
+        const std::string ns = slash == std::string::npos ? text : text.substr(0, slash);
+        const std::string ds = slash == std::string::npos ? "1" : text.substr(slash + 1);
+        if (ns.empty() || ds.empty()) { set_reason(reason, "bad_value"); return false; }
+        for (char ch : ns) if (ch < '0' || ch > '9') { set_reason(reason, "bad_value"); return false; }
+        for (char ch : ds) if (ch < '0' || ch > '9') { set_reason(reason, "bad_value"); return false; }
+        unsigned long num = std::strtoul(ns.c_str(), nullptr, 10);
+        unsigned long den = std::strtoul(ds.c_str(), nullptr, 10);
+        if (num > 0xFFFFFFFFUL || den == 0 || den > 0xFFFFFFFFUL) {
+            set_reason(reason, "bad_value");
+            return false;
+        }
+        data.assign(8, 0);
+        put32(data.data(), static_cast<uint32_t>(num), be);
+        put32(data.data() + 4, static_cast<uint32_t>(den), be);
+        type = 5;
+    } else if (kind == 3) {
+        int64_t snum = 0;
+        int64_t sden = 1;
+        if (text.find('/') == std::string::npos && text.find('.') != std::string::npos) {
+            uint64_t den = 1;
+            if (!parse_decimal_rational(text, true, &snum, &den) || den == 0 || den > 2147483647ULL) {
+                set_reason(reason, "bad_value");
+                return false;
+            }
+            sden = static_cast<int64_t>(den);
+        } else {
+            const size_t slash = text.find('/');
+            if (slash == std::string::npos) {
+                if (!parse_srational_integer(text, &snum)) {
+                    set_reason(reason, "bad_value");
+                    return false;
+                }
+            } else if (text.find('/', slash + 1) != std::string::npos ||
+                       !parse_srational_integer(text.substr(0, slash), &snum) ||
+                       !parse_srational_integer(text.substr(slash + 1), &sden)) {
+                set_reason(reason, "bad_value");
+                return false;
+            }
+        }
+        if (sden <= 0 || sden > 2147483647LL || snum < -2147483647LL || snum > 2147483647LL) {
+            set_reason(reason, "bad_value");
+            return false;
+        }
+        data.assign(8, 0);
+        put32(data.data(), static_cast<uint32_t>(static_cast<int32_t>(snum)), be);
+        put32(data.data() + 4, static_cast<uint32_t>(static_cast<int32_t>(sden)), be);
+        type = 10;
+    } else if (kind == 5) {
+        if (text.empty()) { set_reason(reason, "bad_value"); return false; }
+        for (char ch : text) if (ch < '0' || ch > '9') { set_reason(reason, "bad_value"); return false; }
+        unsigned long v = std::strtoul(text.c_str(), nullptr, 10);
+        data.assign(4, 0);
+        put32(data.data(), static_cast<uint32_t>(v), be);
+        type = 4;
+    } else {
+        set_reason(reason, "bad_value");
+        return false;
+    }
+    out->tag = tag;
+    out->type = type;
+    out->count = static_cast<uint32_t>(data.size());
+    out->data = std::move(data);
+    return true;
+}
+
+namespace {
+
+}  // namespace
+
+std::string exif_value_to_text(const std::vector<unsigned char>& data, uint16_t type, bool be,
+                               uint16_t tag) {
+    return exif_value_to_text_impl(data, type, be, tag);
+}
+
+namespace {
+bool all_digits(const std::string& s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+}  // namespace
+
+bool exif_text_to_raw(uint16_t tag, uint8_t kind, const std::string& text, bool be,
+                      std::vector<unsigned char>* data, uint16_t* type, std::string* reason) {
+    data->clear();
+    if (kind == 0) {  // ASCII
+        data->assign(text.begin(), text.end());
+        data->push_back(0);
+        *type = 2;
+        return true;
+    }
+    if (kind == 6) {  // ASCII for text tags, UNDEFINED for UserComment (0x9286)
+        if (tag == 0x9286) {
+            *type = 7;
+            data->assign({'A', 'S', 'C', 'I', 'I', 0, 0, 0});
+            data->insert(data->end(), text.begin(), text.end());
+            data->push_back(0);
+        } else {
+            *type = 2;
+            data->assign(text.begin(), text.end());
+            data->push_back(0);
+        }
+        return true;
+    }
+    if (kind == 1) {  // SHORT: digits only, 0..65535
+        if (text.empty()) return false;
+        for (char c : text) {
+            if (c < '0' || c > '9') return false;
+        }
+        errno = 0;
+        unsigned long v = std::strtoul(text.c_str(), nullptr, 10);
+        if (errno != 0 || v > 65535UL) return false;
+        data->assign(2, 0);
+        put16(data->data(), static_cast<uint16_t>(v), be);
+        *type = 3;
+        return true;
+    }
+    if (kind == 2) {  // RATIONAL
+        if (text.find('/') == std::string::npos && text.find('.') != std::string::npos) {
+            // Java/spec write decimal text (e.g. fNumber "1.8", focalLength
+            // "6.86"); convert exactly to a reduced RATIONAL. Negative,
+            // exponent, nan/inf and out-of-range values fail closed.
+            int64_t snum = 0;
+            uint64_t den = 1;
+            if (!parse_decimal_rational(text, false, &snum, &den) || snum < 0 ||
+                static_cast<uint64_t>(snum) > 0xFFFFFFFFULL || den == 0 || den > 0xFFFFFFFFULL) {
+                if (reason) *reason = "bad_value";
+                return false;
+            }
+            data->assign(8, 0);
+            put32(data->data(), static_cast<uint32_t>(snum), be);
+            put32(data->data() + 4, static_cast<uint32_t>(den), be);
+            *type = 5;
+            return true;
+        }
+        const size_t slash = text.find('/');
+        const std::string num_s = slash == std::string::npos ? text : text.substr(0, slash);
+        const std::string den_s = slash == std::string::npos ? "1" : text.substr(slash + 1);
+        if (!all_digits(num_s) || !all_digits(den_s)) {
+            if (reason) *reason = "bad_value";
+            return false;
+        }
+        errno = 0;
+        unsigned long num = std::strtoul(num_s.c_str(), nullptr, 10);
+        unsigned long den = std::strtoul(den_s.c_str(), nullptr, 10);
+        if (errno != 0 || num > 0xFFFFFFFFUL || den == 0 || den > 0xFFFFFFFFUL) {
+            if (reason) *reason = "bad_value";
+            return false;
+        }
+        data->assign(8, 0);
+        put32(data->data(), static_cast<uint32_t>(num), be);
+        put32(data->data() + 4, static_cast<uint32_t>(den), be);
+        *type = 5;
+        return true;
+    }
+    if (kind == 3) {  // SRATIONAL
+        if (text.find('/') == std::string::npos && text.find('.') != std::string::npos) {
+            // Negative decimals (e.g. exposureBias "-0.3") keep their sign.
+            int64_t snum = 0;
+            uint64_t den = 1;
+            if (!parse_decimal_rational(text, true, &snum, &den) || den == 0 || den > 2147483647ULL ||
+                snum < -2147483647LL || snum > 2147483647LL) {
+                if (reason) *reason = "bad_value";
+                return false;
+            }
+            data->assign(8, 0);
+            put32(data->data(), static_cast<uint32_t>(static_cast<int32_t>(snum)), be);
+            put32(data->data() + 4, static_cast<uint32_t>(static_cast<int32_t>(den)), be);
+            *type = 10;
+            return true;
+        }
+        int64_t snum = 0;
+        int64_t sden = 1;
+        const size_t slash = text.find('/');
+        if (slash == std::string::npos) {
+            if (!parse_srational_integer(text, &snum)) {
+                if (reason) *reason = "bad_value";
+                return false;
+            }
+        } else {
+            if (text.find('/', slash + 1) != std::string::npos ||
+                !parse_srational_integer(text.substr(0, slash), &snum) ||
+                !parse_srational_integer(text.substr(slash + 1), &sden)) {
+                if (reason) *reason = "bad_value";
+                return false;
+            }
+        }
+        if (sden <= 0 || sden > 2147483647LL || snum < -2147483647LL || snum > 2147483647LL) {
+            if (reason) *reason = "bad_value";
+            return false;
+        }
+        data->assign(8, 0);
+        put32(data->data(), static_cast<uint32_t>(static_cast<int32_t>(snum)), be);
+        put32(data->data() + 4, static_cast<uint32_t>(static_cast<int32_t>(sden)), be);
+        *type = 10;
+        return true;
+    }
+    if (kind == 4) {  // UNDEFINED free text
+        data->assign(text.begin(), text.end());
+        data->push_back(0);
+        *type = 7;
+        return true;
+    }
+    if (kind == 5) {  // LONG
+        if (text.empty()) return false;
+        for (char c : text) {
+            if (c < '0' || c > '9') return false;
+        }
+        errno = 0;
+        unsigned long v = std::strtoul(text.c_str(), nullptr, 10);
+        if (errno != 0) return false;
+        data->assign(4, 0);
+        put32(data->data(), static_cast<uint32_t>(v), be);
+        *type = 4;
+        return true;
+    }
+    if (reason) *reason = "bad_value";
+    return false;
+}
+
+namespace {
+bool whitelist_from_tiff(const std::vector<unsigned char>& tiff, ExifWhitelistMeta* out,
+                         std::string* reason) {
+    ParsedExif parsed;
+    if (!parse_exif(tiff, &parsed)) {
+        set_reason(reason, "bad_exif");
+        return false;
+    }
+    const std::vector<TiffEntry>* lists[3] = {&parsed.ifd0, &parsed.exif, &parsed.gps};
+    for (const WlTag& w : kWhite) {
+        for (const TiffEntry& entry : *lists[w.ifd]) {
+            if (entry.tag != w.tag) continue;
+            std::string value = wl_value(entry, parsed.be);
+            if (value.empty()) continue;
+            // userComment/imageDescription cap at 1024, others 512.
+            size_t cap = (std::string(w.key) == "userComment" ||
+                          std::string(w.key) == "imageDescription") ? 1024 : 512;
+            if (value.size() > cap) value.resize(cap);
+            out->tags[std::string(w.key)] = value;
+            break;
+        }
+    }
+    // GPS whitelist: lat/lon become decimal degrees (signed by ref); the other
+    // named entries carry their text/number form.
+    double lat_v = 0, lon_v = 0;
+    bool have_lat = false, have_lon = false;
+    char lat_ref = 'N', lon_ref = 'E';
+    for (const TiffEntry& entry : parsed.gps) {
+        if (entry.tag == 0x0001 && entry.type == 2 && !entry.data.empty())
+            lat_ref = static_cast<char>(entry.data[0]);
+        if (entry.tag == 0x0003 && entry.type == 2 && !entry.data.empty())
+            lon_ref = static_cast<char>(entry.data[0]);
+        if (entry.tag == 0x0002)
+            have_lat = entry.type == 5 && rational_triplet(entry.data, parsed.be, &lat_v);
+        if (entry.tag == 0x0004)
+            have_lon = entry.type == 5 && rational_triplet(entry.data, parsed.be, &lon_v);
+    }
+    for (const GpsWl& w : kGpsWhite) {
+        if (w.tag == 0x0002 || w.tag == 0x0004) continue;
+        for (const TiffEntry& entry : parsed.gps) {
+            if (entry.tag != w.tag) continue;
+            std::string value = w.kind == 2 ? gps_number_text(entry.data, entry.type, parsed.be)
+                                            : wl_value(entry, parsed.be);
+            if (!value.empty()) {
+                if (value.size() > 512) value.resize(512);
+                out->tags[std::string("gps:") + w.name] = value;
+            }
+            break;
+        }
+    }
+    if (have_lat && have_lon) {
+        const double lat = lat_ref == 'S' ? -lat_v : lat_v;
+        const double lon = lon_ref == 'W' ? -lon_v : lon_v;
+        if (lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180 && !(lat == 0 && lon == 0)) {
+            char a[64], b[64];
+            std::snprintf(a, sizeof(a), "%.7g", lat);
+            std::snprintf(b, sizeof(b), "%.7g", lon);
+            out->tags["gps:lat"] = a;
+            out->tags["gps:lon"] = b;
+        }
+    }
+    return true;
+}
+}  // namespace
+
+bool exif_read_whitelist_bytes(const std::vector<unsigned char>& tiff, ExifWhitelistMeta* out,
+                               std::string* reason) {
+    if (out == nullptr) {
+        set_reason(reason, "io");
+        return false;
+    }
+    if (tiff.size() < 8) {
+        set_reason(reason, "bad_exif");
+        return false;
+    }
+    return whitelist_from_tiff(tiff, out, reason);
+}
+
+bool exif_read_whitelist_payload(const std::vector<unsigned char>& payload, ExifWhitelistMeta* out,
+                                 std::string* reason) {
+    if (out == nullptr) {
+        set_reason(reason, "io");
+        return false;
+    }
+    std::vector<unsigned char> tiff;
+    if (payload.size() >= 6 && std::memcmp(payload.data(), "Exif\0", 6) == 0) {
+        tiff.assign(payload.begin() + 6, payload.end());
+    } else {
+        tiff = payload;
+    }
+    if (tiff.size() < 8) {
+        set_reason(reason, "bad_exif");
+        return false;
+    }
+    return whitelist_from_tiff(tiff, out, reason);
+}
+
+bool exif_read_whitelist(const std::string& path, ExifWhitelistMeta* out, std::string* reason) {
+    if (out == nullptr) {
+        set_reason(reason, "io");
+        return false;
+    }
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_BINARY);
+    if (fd < 0) {
+        set_reason(reason, "io");
+        return false;
+    }
+    ScanOutcome scan;
+    const bool scanned = scan_exif_segment(fd, &scan, reason);
+    ::close(fd);
+    if (!scanned) return false;
+    if (!scan.found) {
+        set_reason(reason, "no_exif");
+        return false;
+    }
+    return whitelist_from_tiff(scan.exif_tiff, out, reason);
+}
+
+bool exif_write_whitelist(const std::string& path, const std::map<std::string, std::string>& tags,
+                          std::string* reason) {
+    if (tags.empty()) {
+        set_reason(reason, "nothing");
+        return true;
+    }
+    if (!exif_jpeg_name(path)) {
+        set_reason(reason, "not_jpeg");
+        return false;
+    }
+    ScanOutcome scan;
+    {
+        const int in = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_BINARY);
+        if (in < 0) {
+            set_reason(reason, "io");
+            return false;
+        }
+        std::string why;
+        if (!scan_exif_segment(in, &scan, &why)) {
+            ::close(in);
+            set_reason(reason, why.empty() ? "io" : why.c_str());
+            return false;
+        }
+        ::close(in);
+    }
+    ParsedExif parsed;
+    const bool have_base = scan.found && parse_exif(scan.exif_tiff, &parsed);
+    if (scan.found && !have_base) {
+        set_reason(reason, "bad_exif");
+        return false;
+    }
+    const bool be = have_base ? parsed.be : true;
+    std::vector<OutEntry> out_ifd0, out_exif, out_gps;
+    if (have_base) {
+        for (const TiffEntry& entry : parsed.ifd0)
+            out_ifd0.push_back(make_entry(entry.tag, entry.type, entry.data));
+        for (const TiffEntry& entry : parsed.exif)
+            out_exif.push_back(make_entry(entry.tag, entry.type, entry.data));
+        for (const TiffEntry& entry : parsed.gps)
+            out_gps.push_back(make_entry(entry.tag, entry.type, entry.data));
+    }
+    // Current whitelist snapshot from the parsed TIFF (text form).
+    ExifWhitelistMeta current;
+    double cur_lat = 0, cur_lon = 0;
+    bool cur_have_lat = false, cur_have_lon = false;
+    if (have_base) {
+        const std::vector<TiffEntry>* lists[3] = {&parsed.ifd0, &parsed.exif, &parsed.gps};
+        for (const WlTag& w : kWhite) {
+            for (const TiffEntry& entry : *lists[w.ifd]) {
+                if (entry.tag != w.tag) continue;
+                std::string v = wl_value(entry, parsed.be);
+                if (!v.empty()) current.tags[std::string(w.key)] = v;
+                break;
+            }
+        }
+        for (const GpsWl& w : kGpsWhite) {
+            for (const TiffEntry& entry : parsed.gps) {
+                if (entry.tag != w.tag) continue;
+                std::string v = w.kind == 2 ? gps_number_text(entry.data, entry.type, parsed.be)
+                                            : wl_value(entry, parsed.be);
+                if (!v.empty()) current.tags[std::string("gps:") + w.name] = v;
+                break;
+            }
+        }
+        double lat_v = 0, lon_v = 0;
+        for (const TiffEntry& entry : parsed.gps) {
+            if (entry.tag == 0x0002 && entry.type == 5)
+                cur_have_lat = rational_triplet(entry.data, parsed.be, &lat_v);
+            if (entry.tag == 0x0004 && entry.type == 5)
+                cur_have_lon = rational_triplet(entry.data, parsed.be, &lon_v);
+        }
+        cur_lat = lat_v;
+        cur_lon = lon_v;
+    }
+    // Changed whitelist tags (non-GPS).
+    std::vector<std::pair<const WlTag*, std::string>> pending;
+    for (const WlTag& w : kWhite) {
+        if (w.ifd == 2) continue;
+        auto it = tags.find(w.key);
+        if (it == tags.end()) continue;
+        auto cur = current.tags.find(w.key);
+        if (cur != current.tags.end()) {
+            if (cur->second == it->second) continue;
+            // Numeric-equivalent values are not a change.
+            if (w.kind >= 1 && w.kind <= 3) {
+                char* e1 = nullptr;
+                char* e2 = nullptr;
+                double a = std::strtod(cur->second.c_str(), &e1);
+                double b = std::strtod(it->second.c_str(), &e2);
+                if (e1 && *e1 == 0 && e2 && *e2 == 0 && a == b) continue;
+            }
+        }
+        pending.emplace_back(&w, it->second);
+    }
+    // GPS extras (alt, speed, ...) changed vs current.
+    struct GpsPending {
+        const GpsWl* w;
+        std::string value;
+    };
+    std::vector<GpsPending> gps_pending;
+    for (const GpsWl& w : kGpsWhite) {
+        if (w.tag == 0x0002 || w.tag == 0x0004) continue;
+        auto it = tags.find(std::string("gps:") + w.name);
+        if (it == tags.end()) continue;
+        auto cur = current.tags.find(it->first);
+        if (cur != current.tags.end()) {
+            if (cur->second == it->second) continue;
+            char* e1 = nullptr;
+            char* e2 = nullptr;
+            double a = std::strtod(cur->second.c_str(), &e1);
+            double b = std::strtod(it->second.c_str(), &e2);
+            if (e1 && *e1 == 0 && e2 && *e2 == 0 && a == b) continue;
+        }
+        gps_pending.push_back({&w, it->second});
+    }
+    bool lat_changed = false, lon_changed = false;
+    double lat = 0, lon = 0;
+    {
+        auto itl = tags.find("gps:lat");
+        if (itl != tags.end()) {
+            if (std::sscanf(itl->second.c_str(), "%lf", &lat) != 1 || lat < -90.0 || lat > 90.0) {
+                set_reason(reason, "bad_value");
+                return false;
+            }
+            lat_changed = !(cur_have_lat && std::fabs(lat - cur_lat) < 1e-5);
+        }
+        auto itn = tags.find("gps:lon");
+        if (itn != tags.end()) {
+            if (std::sscanf(itn->second.c_str(), "%lf", &lon) != 1 || lon < -180.0 || lon > 180.0) {
+                set_reason(reason, "bad_value");
+                return false;
+            }
+            lon_changed = !(cur_have_lon && std::fabs(lon - cur_lon) < 1e-5);
+        }
+        if (lat_changed != lon_changed) {
+            set_reason(reason, "bad_value");
+            return false;
+        }
+    }
+    if (pending.empty() && gps_pending.empty() && !lat_changed) {
+        set_reason(reason, "nothing");
+        return true;
+    }
+    auto put_ascii = [&](std::vector<OutEntry>* list, uint16_t tag, const std::string& text) {
+        std::vector<unsigned char> value(text.begin(), text.end());
+        value.push_back(0);
+        drop_out_tags(list, {tag});
+        list->push_back(make_entry(tag, 2, value));
+    };
+    for (const auto& pw : pending) {
+        const WlTag* hit = pw.first;
+        std::vector<OutEntry>* list =
+                hit->ifd == 0 ? &out_ifd0 : (hit->ifd == 1 ? &out_exif : &out_gps);
+        if (hit->kind == 0) {
+            put_ascii(list, hit->tag, pw.second);
+        } else if (hit->kind == 6) {
+            std::vector<unsigned char> data;
+            uint16_t type = 0;
+            std::string why;
+            if (!exif_text_to_raw(hit->tag, 6, pw.second, be, &data, &type, &why)) {
+                set_reason(reason, why.empty() ? "bad_value" : why.c_str());
+                return false;
+            }
+            drop_out_tags(list, {hit->tag});
+            list->push_back(make_entry(hit->tag, type, data));
+        } else if (hit->tag == 0xA432) {  // lensSpecification: RATIONAL[4]
+            std::vector<unsigned char> data;
+            size_t start = 0;
+            int parts = 0;
+            while (start <= pw.second.size()) {
+                const size_t sp = pw.second.find(' ', start);
+                const std::string tok = pw.second.substr(start, sp == std::string::npos
+                                                                     ? std::string::npos
+                                                                     : sp - start);
+                if (!tok.empty()) {
+                    std::vector<unsigned char> one;
+                    uint16_t t = 0;
+                    std::string why;
+                    if (!exif_text_to_raw(0x829A, 2, tok, be, &one, &t, &why)) {
+                        set_reason(reason, why.empty() ? "bad_value" : why.c_str());
+                        return false;
+                    }
+                    data.insert(data.end(), one.begin(), one.end());
+                    ++parts;
+                }
+                if (sp == std::string::npos) break;
+                start = sp + 1;
+            }
+            if (parts == 0) { set_reason(reason, "bad_value"); return false; }
+            drop_out_tags(list, {hit->tag});
+            list->push_back(make_entry(hit->tag, 5, data));
+        } else if (hit->kind == 1 || hit->kind == 2 || hit->kind == 3) {
+            std::vector<unsigned char> data;
+            uint16_t type = 0;
+            std::string why;
+            if (!exif_text_to_raw(hit->tag, hit->kind, pw.second, be, &data, &type, &why)) {
+                set_reason(reason, why.empty() ? "bad_value" : why.c_str());
+                return false;
+            }
+            drop_out_tags(list, {hit->tag});
+            list->push_back(make_entry(hit->tag, type, data));
+        }
+    }
+    // GPS extras (alt, speed, ...) mapped by name from the schema whitelist.
+    for (const GpsPending& gp : gps_pending) {
+        const GpsWl* w = gp.w;
+        std::vector<unsigned char> data;
+        uint16_t type = 0;
+        if (w->kind == 0) {
+            data.assign(gp.value.begin(), gp.value.end());
+            data.push_back(0);
+            type = 2;
+        } else if (w->tag == 0x000D || w->tag == 0x0010 || w->tag == 0x0017 || w->tag == 0x0019) {
+            // track/imgDirection/destBearing/destDistance: RATIONAL
+            if (!exif_text_to_raw(0x829A, 2, gp.value, be, &data, &type, nullptr)) {
+                set_reason(reason, "bad_value");
+                return false;
+            }
+        } else {
+            // alt/speed/dop/destLat/destLon/hPositioningError: RATIONAL, but a
+            // numeric value without '/' is stored as a single rational.
+            std::string v = gp.value;
+            if (v.find('/') == std::string::npos) {
+                double dv = 0;
+                char* endp = nullptr;
+                dv = std::strtod(v.c_str(), &endp);
+                if (endp && *endp == 0) {
+                    char buf[64];
+                    std::snprintf(buf, sizeof(buf), "%.6f", std::fabs(dv));
+                    // Represent as num/den integer ratio scaled by 1e6.
+                    std::string frac(buf);
+                    const size_t dot = frac.find('.');
+                    const int digits = dot == std::string::npos ? 0 : static_cast<int>(frac.size() - dot - 1);
+                    int64_t scale = 1;
+                    for (int i = 0; i < digits; ++i) scale *= 10;
+                    std::string digits_only = frac;
+                    if (dot != std::string::npos) digits_only.erase(dot, 1);
+                    long long num = std::atoll(digits_only.c_str());
+                    if (dv < 0) num = -num;
+                    char rb[96];
+                    std::snprintf(rb, sizeof(rb), "%lld/%lld", num, static_cast<long long>(scale));
+                    v = rb;
+                }
+            }
+            if (!exif_text_to_raw(0x829A, 2, v, be, &data, &type, nullptr)) {
+                set_reason(reason, "bad_value");
+                return false;
+            }
+        }
+        drop_out_tags(&out_gps, {w->tag});
+        out_gps.push_back(make_entry(w->tag, type, data));
+    }
+    if (lat_changed) {
+        if (!validate_gps(lat, lon)) { set_reason(reason, "bad_value"); return false; }
+        drop_out_tags(&out_gps, {kTagGpsLatRef, kTagGpsLat, kTagGpsLonRef, kTagGpsLon});
+        out_gps.push_back(make_entry(kTagGpsLatRef, 2,
+                                     std::vector<unsigned char>{
+                                         static_cast<unsigned char>(lat < 0 ? 'S' : 'N'), 0}));
+        out_gps.push_back(make_entry(kTagGpsLonRef, 2,
+                                     std::vector<unsigned char>{
+                                         static_cast<unsigned char>(lon < 0 ? 'W' : 'E'), 0}));
+        out_gps.push_back(make_entry(kTagGpsLat, 5, gps_rationals(lat, be)));
+        out_gps.push_back(make_entry(kTagGpsLon, 5, gps_rationals(lon, be)));
+    }
+    std::vector<unsigned char> tiff;
+    std::vector<unsigned char> thumb = have_base ? parsed.thumb : std::vector<unsigned char>{};
+    if (!serialize_tiff(be, std::move(out_ifd0), std::move(out_exif), std::move(out_gps), {}, thumb,
+                        &tiff, reason)) {
+        return false;
+    }
+    std::vector<unsigned char> payload;
+    const char hdr[6] = {'E', 'x', 'i', 'f', 0, 0};
+    payload.insert(payload.end(), hdr, hdr + 6);
+    payload.insert(payload.end(), tiff.begin(), tiff.end());
+#ifdef _WIN32
+    const long pid = static_cast<long>(_getpid());
+#else
+    const long pid = static_cast<long>(getpid());
+#endif
+    const std::string tmp = path + ".mgs-metadata-tmp-" + std::to_string(pid);
+    ::unlink(tmp.c_str());
+    if (!copy_jpeg_with_exif(path, tmp, payload, reason)) {
+        ::unlink(tmp.c_str());
+        if (reason && reason->empty()) set_reason(reason, "io");
+        return false;
+    }
+#ifdef _WIN32
+    if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        ::unlink(tmp.c_str());
+        set_reason(reason, "rename");
+        return false;
+    }
+#else
+    if (::rename(tmp.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        set_reason(reason, "rename");
+        return false;
+    }
+#endif
+    if (reason) reason->clear();
+    return true;
+}
+
 }  // namespace mgs
-
-
-
-

@@ -82,10 +82,44 @@ public final class RemoteMeta {
     private RemoteMeta() {
     }
 
+    /** Join a root-relative path (no leading slash) onto the remote root. */
+    public static String joinRemote(String remoteRoot, String rel) {
+        String root = trimRoot(remoteRoot);
+        String r = rel == null ? "" : rel.replace('\\', '/');
+        while (r.startsWith("/")) r = r.substring(1);
+        if (r.isEmpty()) return root.isEmpty() ? "/" : root;
+        return (root.isEmpty() ? "/" : root + "/") + r;
+    }
+
+    /** Root-relative path of a remote path, '' for the root itself, null when outside the root. */
+    public static String relativeFromRoot(String remoteRoot, String remotePath) {
+        String root = trimRoot(remoteRoot);
+        String path = remotePath == null ? "" : remotePath.trim().replace('\\', '/');
+        while (path.length() > 1 && path.endsWith("/")) path = path.substring(0, path.length() - 1);
+        if (root.isEmpty()) {
+            return path.startsWith("/") ? path.substring(1) : path;
+        }
+        if (path.equalsIgnoreCase(root)) return "";
+        if (path.regionMatches(true, 0, root, 0, root.length())
+                && path.length() > root.length() && path.charAt(root.length()) == '/') {
+            return path.substring(root.length() + 1);
+        }
+        return null;
+    }
+
+    /** Returns the v2 sidecar body when the entry is v2 (read-only helper for callers/tests). */
+    public static MetaV2.Envelope parseAny(byte[] raw) {
+        return MetaV2.parse(raw);
+    }
+
     /** 旁车路径：{@code <root>/.mgs-meta/<相对路径>.mgs-meta.json}。 */
     public static String metaPathFor(String remoteRoot, String remotePath) {
         String root = trimRoot(remoteRoot);
-        String relative = RemoteHashes.relativeOf(remoteRoot, remotePath);
+        String relative = relFromRoot(remoteRoot, remotePath);
+        if (relative == null) {
+            // outside the root: preserve the legacy RemoteHashes layout (path appended relative to root)
+            relative = RemoteHashes.relativeOf(remoteRoot, remotePath);
+        }
         StringBuilder out = new StringBuilder(root);
         out.append('/').append(DIR);
         if (!relative.isEmpty() && !"/".equals(relative)) {
@@ -167,7 +201,7 @@ public final class RemoteMeta {
                 (int) longField(text, "tzOffsetMinutes", 0L), boolField(text, "video"));
     }
 
-    /** 读一份旁车；任何失败（不存在、坏 JSON、网络异常）都返回 null。 */
+    /** 读 v1 旁车（兼容旧调用方）；v2 旁车读取走 {@link MetaSidecar#readRaw}。 */
     public static Entry readOrNull(WebDavClient client, String remoteRoot, String remotePath,
             File tmpDir) {
         if (client == null || remotePath == null || remotePath.isEmpty()) {
@@ -293,6 +327,33 @@ public final class RemoteMeta {
             System.arraycopy(buffer, 0, shorter, 0, total);
             return shorter;
         }
+    }
+
+    /** Root relative path from remoteRoot (no leading slash), or null when outside the root. */
+    public static String relFromRoot(String remoteRoot, String remotePath) {
+        String relative = relativeFromRoot(remoteRoot, remotePath);
+        if (relative == null) {
+            relative = RemoteHashes.relativeOf(remoteRoot, remotePath);
+            if (relative == null || relative.startsWith("/")) return null;
+        }
+        while (relative.startsWith("/")) relative = relative.substring(1);
+        if (relative.length() > 1 && relative.endsWith("/")) {
+            relative = relative.substring(0, relative.length() - 1);
+        }
+        return relative.isEmpty() ? "" : relative;
+    }
+
+    /** '/'-joined remote path: root + '/' + relative, without doubling the slash. */
+    static String joinPath(String root, String relative) {
+        StringBuilder out = new StringBuilder(root == null ? "" : root);
+        String r = relative == null ? "" : relative;
+        while (r.startsWith("/")) r = r.substring(1);
+        if (!r.isEmpty()) {
+            if (out.length() == 0) out.append('/');
+            else if (out.charAt(out.length() - 1) != '/') out.append('/');
+            out.append(r);
+        }
+        return out.length() == 0 ? "/" : out.toString();
     }
 
     private static String trimRoot(String remoteRoot) {

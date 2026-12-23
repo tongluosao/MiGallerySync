@@ -1,0 +1,1 @@
+{"id":"TV1","deviceTimeZone":"Asia/Shanghai","input":{"kind":"image","fileName":"IMG_20240501_123456.jpg","exif":{"dateTimeOriginal":"2024:05:01 12:34:56"}},"expected":{"takenMs":"1714538096000","takenSource":"exif","takenLocal":"2024-05-01 12:34:56","tzOffsetMinutes":480}}

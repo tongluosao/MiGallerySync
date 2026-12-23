@@ -419,13 +419,20 @@ public final class IccProfile {
         return (int) u32(data, offset) / 65536.0d;
     }
 
+    static String description(byte[] icc) {
+        String value = tagText(icc, "desc");
+        if (value == null || value.isEmpty()) return null;
+        return value.length() <= 64 ? value : value.substring(0, 64).trim();
+    }
+
     private static String tagText(byte[] icc, String wanted) {
         if (!isValid(icc)) {
             return null;
         }
         long declaredSize = u32(icc, 0);
         long tagCount = u32(icc, TAG_TABLE_OFFSET);
-        if (tagCount <= 0L || tagCount > MAX_TAGS) {
+        if (tagCount <= 0L || tagCount > MAX_TAGS
+                || TAG_TABLE_OFFSET + 4L + tagCount * TAG_ENTRY_SIZE > declaredSize) {
             return null;
         }
         for (int index = 0; index < (int) tagCount; index++) {
@@ -435,14 +442,15 @@ public final class IccProfile {
             }
             long offset = u32(icc, entry + 4);
             long size = u32(icc, entry + 8);
-            if (size < 12L || offset < 0L || offset + 12L > declaredSize
-                    || offset + 12L > icc.length) {
+            if (size < 12L || offset < TAG_TABLE_OFFSET + 4L + tagCount * TAG_ENTRY_SIZE
+                    || offset + size > declaredSize) {
                 return null;
             }
             if (!"desc".equals(fourCc(icc, (int) offset))) {
                 return null;
             }
             long textSize = u32(icc, (int) offset + 8);
+            if (textSize > size - 12L) return null;
             int start = (int) offset + 12;
             int available = (int) Math.min(Math.min(textSize, declaredSize - start),
                     icc.length - start);
@@ -455,9 +463,8 @@ public final class IccProfile {
                 if (value == 0) {
                     break;
                 }
-                if (value >= 0x20 && value < 0x7f) {
-                    out.append((char) value);
-                }
+                if (value < 0x20 || value >= 0x7f) return null;
+                out.append((char) value);
             }
             return out.toString().trim();
         }

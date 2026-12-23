@@ -32,8 +32,11 @@ add_library(mgsnative SHARED
         trash_watcher.cpp
         meta_snapshot.cpp
         exif_writer.cpp
+        sidecar_v2.cpp        # mgs-meta/2 sidecar encode/parse/probe/state
         slim_ledger.cpp
         slim_engine.cpp
+        heif_exif.cpp
+        media_time.cpp
         preview_guard.cpp     # P2.9 Xiaomi-native preview upload guard
         preview_cloud.cpp     # P2.9 .mgs-previews cloud mirror (both directions)
         got_hook.cpp          # P3.0 GOT-slot infrastructure
@@ -46,5 +49,21 @@ add_library(mgsnative SHARED
         third_party/xz-embedded/xz_dec_stream.c)
 
 target_compile_definitions(mgsnative PRIVATE MGS_ENABLE_HOOK_PROBES=$<BOOL:${MGS_ENABLE_HOOK_PROBES}>)
+
+# t16 F6: sidecar generator.version comes from the app's versionName. Read it
+# from app's build.gradle.kts at configure time; a missing/unreadable value
+# falls back to "1.0" (documented deviation in native-report.md).
+set(MGS_APP_VERSION "1.0")
+set(_mgs_gradle "${CMAKE_CURRENT_SOURCE_DIR}/../../../build.gradle.kts")
+if(EXISTS "${_mgs_gradle}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_mgs_gradle}")
+    file(READ "${_mgs_gradle}" _mgs_gradle_text)
+    string(REGEX MATCH "versionName[ \t]*=[ \t]*\"([^\"]+)\"" _mgs_version_match "${_mgs_gradle_text}")
+    if(CMAKE_MATCH_1)
+        set(MGS_APP_VERSION "${CMAKE_MATCH_1}")
+    endif()
+endif()
+message(STATUS "mgsnative generator version: ${MGS_APP_VERSION}")
+target_compile_definitions(mgsnative PRIVATE MGS_APP_VERSION="${MGS_APP_VERSION}")
 target_include_directories(mgsnative PRIVATE third_party/xz-embedded)
-target_link_libraries(mgsnative log dl android)
+target_link_libraries(mgsnative log dl android mediandk)

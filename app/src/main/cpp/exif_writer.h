@@ -19,7 +19,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
+#include <vector>
 
 namespace mgs {
 
@@ -38,7 +40,49 @@ struct ExifFields {
     std::string model;
     bool has_date_modified = false;  // IFD0 DateTime (0x0132)
     int64_t date_modified = 0;
+    // mgs-meta/2: additional whitelisted tags addressed by schema key ("exif"
+    // values). Empty in the P0.5 path; populated/consumed by the whitelist
+    // read/write helpers below.
+    std::map<std::string, std::string> extra;
 };
+
+// mgs-meta/2: one whitelisted EXIF value as an ordered key -> string form.
+// Numeric types are rendered as plain decimal (or "num/den" fractions for
+// RATIONAL/SRATIONAL); strings keep their raw bytes without the trailing NUL;
+// arrays space-join their elements. Keys are the schema names from §4.4 e.g.
+// "make", "exif:exposureTime", "gps:lat". Only whitelisted tags are recorded.
+struct ExifWhitelistMeta {
+    std::map<std::string, std::string> tags;  // schema key -> string value
+};
+
+// Deep read of the whitelisted EXIF tags in the JPEG at path (reads IFD0,
+// ExifIFD and GPS IFD, + EXIF from HEIC via heif_exif is done by the caller).
+// Returns false with reason ("io", "not_jpeg", "bad_exif", "no_exif") when the
+// file carries no readable EXIF; on success fills out->tags.
+bool exif_read_whitelist(const std::string& path, ExifWhitelistMeta* out, std::string* reason);
+// Same read on an in-memory TIFF block or Exif payload (HEIC/PNG eXIf).
+bool exif_read_whitelist_bytes(const std::vector<unsigned char>& tiff, ExifWhitelistMeta* out,
+                               std::string* reason);
+bool exif_read_whitelist_payload(const std::vector<unsigned char>& payload, ExifWhitelistMeta* out,
+                                 std::string* reason);
+
+// Merge-write whitelisted keys into the JPEG at path, preserving every other
+// tag, the embedded thumbnail and the XMP segment. An empty tags map (or tags
+// already equal) is a no-op (reason "nothing"); path is re-written atomically
+// (temp + fsync + rename). Returns false with reason ("io", "not_jpeg",
+// "bad_exif", "exif_too_large", "rename", "bad_value") leaving the original
+// untouched. Failures never rebuild an unparsable EXIF block.
+bool exif_write_whitelist(const std::string& path, const std::map<std::string, std::string>& tags,
+                          std::string* reason);
+
+// Value conversions for the whitelist (shared with sidecar_v2): RATIONAL
+// "num/den" with den != 0, SRATIONAL signed, SHORT/LONG decimal, '0'-free
+// ASCII / UNDEFINED text (<= cap bytes).
+std::string exif_value_to_text(const std::vector<unsigned char>& data, uint16_t type, bool be,
+                               uint16_t tag);
+// Reverse: build a tag's raw bytes (type/count/data) from the schema value.
+bool exif_text_to_raw(uint16_t tag, uint8_t kind, const std::string& text, bool be,
+                      std::vector<unsigned char>* data, uint16_t* type, std::string* reason);
 
 // True when path names a file that starts with the SOI marker (FFD8).
 bool exif_is_jpeg(const std::string& path);
@@ -73,6 +117,8 @@ bool exif_copy_metadata(const std::string& from, const std::string& to_path, int
 
 // Sets the file mtime to unix_seconds (no symlink following on POSIX).
 bool exif_set_mtime(const std::string& path, int64_t unix_seconds, std::string* reason);
+// mgs-meta/2 stores milliseconds. Leave atime unchanged when restoring it.
+bool exif_set_mtime_ms(const std::string& path, int64_t unix_ms, std::string* reason);
 
 // Stat helpers used by the snapshot/restore path (size + mtime seconds).
 bool exif_stat_file(const std::string& path, int64_t* size, int64_t* mtime);

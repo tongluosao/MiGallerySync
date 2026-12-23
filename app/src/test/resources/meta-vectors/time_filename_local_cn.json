@@ -1,0 +1,1 @@
+{"id":"TV3","deviceTimeZone":"Asia/Shanghai","input":{"kind":"image","fileName":"IMG_20230501_123456.jpg"},"expected":{"takenMs":"1682915696000","takenSource":"filename","takenLocal":"2023-05-01 12:34:56","tzOffsetMinutes":null}}

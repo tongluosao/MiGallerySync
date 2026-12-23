@@ -42,15 +42,8 @@ public final class Config {
      */
     public static final String KEY_VERIFY_ASYNC = "verify_async";
     /**
-     * 上传前先看远端有没有同名文件，有就当作"这一份已经备份过了"，跳过上传。
-     *
-     * <p>相册那边每轮同步会把同一批脏项反复交下来，模块虽然有自己的 done 表去重，但那份表
-     * 是按"本地文件"记的，换账号、换根目录、清数据都会失效；只要失效过一轮，几千张照片
-     * 就要按字节重发一遍。远端同名的判定不需要流量（一次 PROPFIND 换回整个目录的名字），
-     * 所以默认打开：真正的"重传一遍"应该由用户显式清远端或换目录来触发。
-     *
-     * <p>代价要说清楚：**不比对内容**。远端那个同名文件是上一次自己传的、还是别人放的同名
-     * 文件，模块分不出来，都按"已完成"处理。想要严格一致就把它关掉。
+     * 目录查询只用于发现候选文件。同名候选必须通过完整内容校验才能跳过。
+     * 开启后若同大小文件的内容不一致或无法验证，保留远端文件，稍后重试。
      */
     public static final String KEY_SKIP_EXISTING_REMOTE = "skip_existing_remote";
     /** 优化图与 HQ 下载完成后是否保留原图元数据。 */
@@ -110,10 +103,10 @@ public final class Config {
      */
     public static final String KEY_SLIM_UPLOAD_PREVIEW = "slim_upload_preview";
     /**
-     * 换机仅下预览图（默认关）：打开后补齐下载优先 GET
+     * 下载时自动优化照片（默认关）：打开后补齐下载优先 GET
      * {@code <remote_root>/.mgs-previews/<rel>}，只有云端没有预览图（404/410）时才回退原图。
      *
-     * <p>与主界面「换机仅下预览图」同一个键；OS4 侧对应 {@code config.json}
+     * <p>与主界面「下载时自动优化照片」同一个键；OS4 侧对应 {@code config.json}
      * 的 {@code restore.preview_only}。默认关，老用户升级后补齐下载行为逐字不变。
      */
     public static final String KEY_RESTORE_PREVIEW_ONLY = "restore_preview_only";
@@ -193,6 +186,21 @@ public final class Config {
      * 仅 Wi-Fi、每轮上限与失败上限这四道闸。
      */
     public static final String KEY_AUTO_DOWNLOAD = "auto_download_remote_only";
+
+    // ---- mgs-meta/2 侧车（规格 §7.3 meta 节；键名与 C++ config.json 的 meta 节一致）----
+    /** 总开关：false 停 v2 写与回填；读 v2 仍参与恢复 */
+    public static final String KEY_META_ENABLED = "meta_enabled";
+    public static final String KEY_META_BACKFILL_ENABLED = "meta_backfill_enabled";
+    public static final String KEY_META_BACKFILL_INTERVAL_MS = "meta_backfill_interval_ms";
+    public static final String KEY_META_BACKFILL_MAX_FILES = "meta_backfill_max_files";
+    public static final String KEY_META_BACKFILL_THROTTLE_MS = "meta_backfill_throttle_ms";
+    public static final String KEY_META_RESTORE_ENABLED = "meta_restore_enabled";
+    public static final boolean DEFAULT_META_ENABLED = true;
+    public static final boolean DEFAULT_META_BACKFILL_ENABLED = true;
+    public static final long DEFAULT_META_BACKFILL_INTERVAL_MS = 3600_000L;
+    public static final int DEFAULT_META_BACKFILL_MAX_FILES = 200;
+    public static final int DEFAULT_META_BACKFILL_THROTTLE_MS = 200;
+    public static final boolean DEFAULT_META_RESTORE_ENABLED = true;
     /**
      * 自动下载（按注册表把 {@code REMOTE_ONLY} 行下回来）的并行路数，
      * 1..{@link #MAX_DOWNLOAD_CONCURRENCY}。
@@ -231,7 +239,7 @@ public final class Config {
      */
     public static final boolean DEFAULT_SLIM_UPLOAD_PREVIEW = true;
     /**
-     * 换机仅下预览图默认关：这是新键，缺失时若走 {@code true}，老用户升级后的一次补齐
+     * 下载时自动优化照片默认关：这是新键，缺失时若走 {@code true}，老用户升级后的一次补齐
      * 下载会悄悄变成"只下预览图"，画质下降且不可逆 —— 必须由用户显式打开。
      */
     public static final boolean DEFAULT_RESTORE_PREVIEW_ONLY = false;
@@ -283,12 +291,19 @@ public final class Config {
     private final boolean backupEnabled;
     private final boolean slimEnabled;
     private final boolean trashSyncEnabled;
-    /** 云端预览镜像与换机仅下预览图，见 {@link #KEY_SLIM_UPLOAD_PREVIEW} / {@link #KEY_RESTORE_PREVIEW_ONLY} */
+    /** 云端预览镜像与下载时自动优化照片，见 {@link #KEY_SLIM_UPLOAD_PREVIEW} / {@link #KEY_RESTORE_PREVIEW_ONLY} */
     private final boolean slimUploadPreview;
     private final boolean restorePreviewOnly;
     private final String localFlagMode;
     /** 自动下载并行路数，见 {@link #KEY_DOWNLOAD_CONCURRENCY} */
     private final int downloadConcurrency;
+    /** mgs-meta/2 侧车开关，见 {@link #KEY_META_ENABLED} 等 */
+    private final boolean metaEnabled;
+    private final boolean metaBackfillEnabled;
+    private final long metaBackfillIntervalMs;
+    private final int metaBackfillMaxFiles;
+    private final int metaBackfillThrottleMs;
+    private final boolean metaRestoreEnabled;
 
     private Config(SharedPreferences prefs) {
         if (prefs == null) {
@@ -316,6 +331,12 @@ public final class Config {
             restorePreviewOnly = DEFAULT_RESTORE_PREVIEW_ONLY;
             localFlagMode = DEFAULT_LOCAL_FLAG_MODE;
             downloadConcurrency = DEFAULT_DOWNLOAD_CONCURRENCY;
+            metaEnabled = DEFAULT_META_ENABLED;
+            metaBackfillEnabled = DEFAULT_META_BACKFILL_ENABLED;
+            metaBackfillIntervalMs = DEFAULT_META_BACKFILL_INTERVAL_MS;
+            metaBackfillMaxFiles = DEFAULT_META_BACKFILL_MAX_FILES;
+            metaBackfillThrottleMs = DEFAULT_META_BACKFILL_THROTTLE_MS;
+            metaRestoreEnabled = DEFAULT_META_RESTORE_ENABLED;
         } else {
             replaceMode = prefs.getString(KEY_REPLACE_MODE, DEFAULT_REPLACE_MODE);
             baseUrl = prefs.getString(KEY_BASE_URL, "");
@@ -347,7 +368,46 @@ public final class Config {
                     KEY_RESTORE_PREVIEW_ONLY, DEFAULT_RESTORE_PREVIEW_ONLY);
             localFlagMode = readFlagMode(prefs);
             downloadConcurrency = clampDownloadConcurrency(readDownloadConcurrency(prefs));
+            metaEnabled = readBool(prefs, KEY_META_ENABLED, DEFAULT_META_ENABLED);
+            metaBackfillEnabled = readBool(prefs, KEY_META_BACKFILL_ENABLED,
+                    DEFAULT_META_BACKFILL_ENABLED);
+            metaBackfillIntervalMs = clampLong(readLong(prefs, KEY_META_BACKFILL_INTERVAL_MS,
+                    DEFAULT_META_BACKFILL_INTERVAL_MS), 60_000L, 86_400_000L);
+            metaBackfillMaxFiles = (int) clampLong(readLong(prefs, KEY_META_BACKFILL_MAX_FILES,
+                    DEFAULT_META_BACKFILL_MAX_FILES), 0L, 100_000L);
+            metaBackfillThrottleMs = (int) clampLong(readLong(prefs, KEY_META_BACKFILL_THROTTLE_MS,
+                    DEFAULT_META_BACKFILL_THROTTLE_MS), 0L, 10_000L);
+            metaRestoreEnabled = readBool(prefs, KEY_META_RESTORE_ENABLED,
+                    DEFAULT_META_RESTORE_ENABLED);
         }
+    }
+
+    /** 读不出来就用默认值、绝不抛：共享偏好可能被手改或写了别的类型。 */
+    private static boolean readBool(SharedPreferences prefs, String key, boolean fallback) {
+        try {
+            return prefs.getBoolean(key, fallback);
+        } catch (Throwable t) {
+            return fallback;
+        }
+    }
+
+    private static long readLong(SharedPreferences prefs, String key, long fallback) {
+        try {
+            if (prefs.contains(key)) {
+                return prefs.getLong(key, fallback);
+            }
+            String raw = prefs.getString(key, null);
+            if (raw != null && !raw.trim().isEmpty()) {
+                return Long.parseLong(raw.trim());
+            }
+        } catch (Throwable t) {
+            return fallback;
+        }
+        return fallback;
+    }
+
+    private static long clampLong(long value, long min, long max) {
+        return Math.max(min, Math.min(max, value));
     }
 
     /**
@@ -519,7 +579,7 @@ public final class Config {
         return verifyAsync;
     }
 
-    /** true 表示上传前先列一次远端目录，名字对上就跳过（不比对内容） */
+    /** true 表示上传前先列一次远端目录，同名候选校验内容后才跳过 */
     public boolean isSkipExistingRemote() {
         return skipExistingRemote;
     }
@@ -571,7 +631,7 @@ public final class Config {
     }
 
     /**
-     * 换机仅下预览图（默认关）。见 {@link #KEY_RESTORE_PREVIEW_ONLY}。
+     * 下载时自动优化照片（默认关）。见 {@link #KEY_RESTORE_PREVIEW_ONLY}。
      *
      * <p>打开后补齐下载优先从 {@code .mgs-previews/<rel>} 直下预览图，云端没有时才回退原图。
      */
@@ -591,6 +651,39 @@ public final class Config {
     /** 自动下载并行路数，已保证在 1..{@link #MAX_DOWNLOAD_CONCURRENCY} 内 */
     public int getDownloadConcurrency() {
         return downloadConcurrency;
+    }
+
+    /** 侧车总开关：false 停 v2 写与回填（读 v2 仍参与恢复）。 */
+    public boolean isMetaEnabled() {
+        return metaEnabled;
+    }
+
+    public boolean isMetaBackfillEnabled() {
+        return metaBackfillEnabled;
+    }
+
+    public long getMetaBackfillIntervalMs() {
+        return metaBackfillIntervalMs;
+    }
+
+    public int getMetaBackfillMaxFiles() {
+        return metaBackfillMaxFiles;
+    }
+
+    public int getMetaBackfillThrottleMs() {
+        return metaBackfillThrottleMs;
+    }
+
+    public boolean isMetaRestoreEnabled() {
+        return metaRestoreEnabled;
+    }
+
+    /**
+     * 回填前置（规格 §8.1）：总开关+回填开关+就绪（非 off 且已配置）+备份开关；
+     * 替换与双写（mirror）两种非只读模式都允许回填；WLAN 由调用方另查。
+     */
+    public boolean metaBackfillAllowed() {
+        return metaEnabled && metaBackfillEnabled && isReady() && backupEnabled;
     }
 
 

@@ -1,0 +1,2 @@
+# Shared metadata fixtures use byte-exact LF endings and deliberate size padding.
+app/src/test/resources/meta-vectors/*.json text eol=lf whitespace=-blank-at-eol

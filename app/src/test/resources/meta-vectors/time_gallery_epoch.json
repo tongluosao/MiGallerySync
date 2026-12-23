@@ -1,0 +1,1 @@
+{"id":"TV4","deviceTimeZone":"Asia/Shanghai","input":{"kind":"image","fileName":"photo.jpg","gallery":{"dateTakenMs":"1704170096000"}},"expected":{"takenMs":"1704170096000","takenSource":"gallery","takenLocal":"2024-01-02 12:34:56","tzOffsetMinutes":null}}

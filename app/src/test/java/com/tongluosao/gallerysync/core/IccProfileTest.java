@@ -22,6 +22,23 @@ import static org.junit.Assert.assertTrue;
  */
 public class IccProfileTest {
 
+    @Test public void descriptionReadsPayloadAndRejectsBinaryAndOutOfBoundsTags() {
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(224);
+        b.putInt(0, 224).putInt(36, 0x61637370).putInt(128, 2);
+        b.putInt(132, 0x64657363).putInt(136, 168).putInt(140, 32).putInt(148, 0xf0000000);
+        b.putInt(168, 0x64657363).putInt(176, 11);
+        b.position(180);
+        b.put("Display P3".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        assertEquals("Display P3", IccProfile.description(b.array()));
+        b.put(181, (byte) 0xff);
+        assertNull(IccProfile.description(b.array()));
+        b.put(181, (byte) 'i').putInt(176, 21);
+        assertNull(IccProfile.description(b.array()));
+        b.putInt(176, 11).putInt(136, -1);
+        assertNull(IccProfile.description(b.array()));
+    }
+
+
     /** 标准 sRGB v2 profile 的 rXYZ/gXYZ/bXYZ（已按 ICC 规范做 D50 适配）。 */
     static final double[][] SRGB_PRIMARIES = {
             {0.43604, 0.22249, 0.01392},
