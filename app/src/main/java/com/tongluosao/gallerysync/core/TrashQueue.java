@@ -92,6 +92,12 @@ public final class TrashQueue {
         return sInstance;
     }
 
+    /** 系统相册的删除选项不能代替模块自己的删除同步授权。 */
+    public static boolean allowsSync(Config config) {
+        return config != null && config.isReplace() && config.isReady()
+                && config.isBackupEnabled() && config.isTrashSyncEnabled();
+    }
+
     public void setConfig(Config config) {
         mConfig = config;
     }
@@ -118,10 +124,11 @@ public final class TrashQueue {
      * 那说明它上一次已经被搬走了，再搬一次就是搬进回收站里的回收站。
      */
     public void schedule(List<String> remotePaths) {
-        if (remotePaths == null || remotePaths.isEmpty()) {
+        Config config = mConfig;
+        if (!allowsSync(config) || remotePaths == null || remotePaths.isEmpty()) {
             return;
         }
-        String trash = trashRoot(mConfig);
+        String trash = trashRoot(config);
         int added = 0;
         long now = System.currentTimeMillis();
         synchronized (mLock) {
@@ -165,7 +172,7 @@ public final class TrashQueue {
      */
     public int drain() {
         Config config = mConfig;
-        if (config == null || !config.isReady() || config.isOff()) {
+        if (!allowsSync(config)) {
             return 0;
         }
         List<String> batch = new ArrayList<>();
@@ -190,7 +197,7 @@ public final class TrashQueue {
         }
         int moved = 0;
         for (String remote : batch) {
-            boolean ok = moveOne(remote, config);
+            boolean ok = mConfig == config && moveOne(remote, config);
             if (ok) {
                 moved++;
                 synchronized (mLock) {
@@ -447,7 +454,7 @@ public final class TrashQueue {
                     selection.append(i == 0 ? "?" : ",?");
                 }
                 selection.append(')');
-                cursor = context.getContentResolver().query(CLOUD_URI,
+                cursor = context.getContentResolver().query(Uri.parse(CLOUD_URI),
                         new String[]{"localFile"}, selection.toString(),
                         slice.toArray(new String[0]), null);
                 if (cursor == null) {
@@ -471,8 +478,7 @@ public final class TrashQueue {
         return out;
     }
 
-    private static final Uri CLOUD_URI =
-            Uri.parse("content://com.miui.gallery.cloud.provider/cloud");
+    private static final String CLOUD_URI = "content://com.miui.gallery.cloud.provider/cloud";
 
     /**
      * 本地绝对路径 → 远端路径。与上传侧共用一套规则，保证"搬的正是上传时写的那一个"。
