@@ -510,7 +510,7 @@ private fun SectionSummaryCard(section: SectionProgress) {
                 )
             }
             LinearProgressIndicator(
-                progress = section.fraction,
+                progress = progressMotion(section.fraction),
                 modifier = Modifier.fillMaxWidth(),
                 height = SummaryProgressHeight
             )
@@ -610,7 +610,7 @@ private fun TaskRow(
                 )
                 if (task.uploading || task.completed) {
                     LinearProgressIndicator(
-                        progress = task.fraction,
+                        progress = progressMotion(task.fraction),
                         height = RowProgressHeight,
                         modifier = Modifier.fillMaxWidth()
                     )

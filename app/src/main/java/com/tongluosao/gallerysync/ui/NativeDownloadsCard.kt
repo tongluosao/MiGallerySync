@@ -91,7 +91,7 @@ internal fun NativeLaneSummaryCard(
             }
             if (lane.hasTotals) {
                 LinearProgressIndicator(
-                    progress = lane.fraction,
+                    progress = progressMotion(lane.fraction),
                     modifier = Modifier.fillMaxWidth(),
                     height = LaneProgressHeight
                 )
@@ -205,7 +205,7 @@ internal fun NativeTransferRow(
                     val fraction = row.fraction
                     if (fraction != null) {
                         LinearProgressIndicator(
-                            progress = fraction,
+                            progress = progressMotion(fraction),
                             modifier = Modifier.weight(1f),
                             height = LaneRowProgressHeight
                         )

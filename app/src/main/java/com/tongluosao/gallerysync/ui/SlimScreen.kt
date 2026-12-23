@@ -261,7 +261,7 @@ private fun SlimSummaryCard(state: SlimState, now: Long, stale: Boolean) {
             }
             // total 还没数出来时进度条走不确定态，比画一条 0% 的实心条诚实
             LinearProgressIndicator(
-                progress = if (state.total > 0) state.fraction else null,
+                progress = progressMotion(if (state.total > 0) state.fraction else null),
                 modifier = Modifier.fillMaxWidth(),
                 height = SlimProgressHeight
             )

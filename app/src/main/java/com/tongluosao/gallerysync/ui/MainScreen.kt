@@ -147,8 +147,7 @@ fun MainScreen(
         }
     }
     // 切换页签或返回上级时同时恢复列表位置和大标题的收起程度。
-    run {
-        val destination = screen
+    PageTransition(screen) { destination ->
         states.SaveableStateProvider(destination.name) {
             val scrollBehavior = MiuixScrollBehavior()
             Scaffold(
