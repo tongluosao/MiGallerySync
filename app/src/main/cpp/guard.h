@@ -50,9 +50,9 @@ struct GuardState {
     int config_version = 0;
     char config_err[160] = {};
     // patch section (M5): FRB number rewrite. Disabled unless patch.enabled=true;
-    // dry_run defaults to true so a first run can never write to the gallery.
+    // dry_run defaults to false (not exposed as an ordinary settings switch).
     bool patch_enabled = false;
-    bool patch_dry_run = true;
+    bool patch_dry_run = false;
     bool patch_synced_count = false;
     bool patch_cloud_space = false;
     // Offsets are measured in dry-run; -1 means "not measured yet" and makes
@@ -65,8 +65,10 @@ struct GuardState {
     int patch_probe_limit = 5;       // dry-run records per target (0..20)
     int64_t patch_local_media_count = 0;  // upper bound for the count check
     bool wifi_only = true;
-    int concurrency = 2;
+    int concurrency = 3;      // upload.concurrency (clamped 1..8)
     // upload section (M3): per-run budget and remote overwrite policy.
+    int64_t recheck_id = 0;
+    int64_t max_file_bytes = 0;
     int max_files_per_run = 50;     // 0 = unlimited (clamped to 0..100000)
     int64_t max_bytes_per_run = 0;  // 0 = unlimited
     bool overwrite = false;         // upload even when the remote size matches
@@ -80,6 +82,11 @@ struct GuardState {
     // empty dirs/excludes mean the scanner's built-in defaults.
     bool scan_enabled = false;
     std::vector<std::string> scan_dirs;
+    // Album picker selection: relative album dirs under /storage/emulated/0.
+    // The key's presence (even []) makes it authoritative over scan_dirs;
+    // empty means "nothing selected" and uploads/optimisation scan nothing.
+    bool scan_albums_configured = false;
+    std::vector<std::string> scan_albums;
     int scan_max_new_files = 0;  // 0 means the scanner default
     std::vector<std::string> scan_exclude;
     // restore section (M6): pull files back from WebDAV. Off unless
@@ -95,7 +102,7 @@ struct GuardState {
     bool restore_enabled = false;
     RestoreLanding restore_landing = RestoreLanding::Test;  // restore.mode (default test)
     bool restore_album_allowed = false;  // restore.allow_album (default false)
-    bool restore_dry_run = true;         // restore.dry_run (default true)
+    bool restore_dry_run = false;        // restore.dry_run (default false)
     bool restore_mode_dcim = false;      // legacy restore.mode="dcim" -> album landing
     bool restore_allow_dcim = false;     // legacy alias for allow_album with mode="dcim"
     int restore_max_files = 50;     // 0 = unlimited (clamped to 0..10000)
@@ -114,19 +121,24 @@ struct GuardState {
     // mirror, and the mirror/conflict fallback dir is the hidden
     // <storage>/DCIM/.mgs-mirror.
     bool download_enabled = false;
-    bool download_dry_run = true;
+    bool download_dry_run = false;
     bool download_album_mode = true;     // download.mode = "album" (default)
     bool download_album_allowed = true;  // download.allow_album (default)
     int download_max_files = 50;          // 0 = unlimited (clamped 0..10000)
     int64_t download_max_bytes = 0;       // 0 = unlimited
-    int download_concurrency = 1;         // clamped 1..2
+    int download_concurrency = 8;         // download.concurrency (clamped 1..16)
     bool download_run_on_start = false;   // module App "download now" entry
+    // OS4 t9: test-only acceleration for the native download self-drive cadence
+    // (config download.self_drive_test_interval_ms; absent = 600000 ms = 10 min,
+    // clamped to 500..600000). No UI maps or exposes it; it only feeds the
+    // self-drive log line and host/fixture tests.
+    int64_t download_self_drive_interval_ms = 600000;
 
     // OS4 P2.5 display-layer text rewrite. Off unless patch.text=true; even
     // then patch.text_dry_run defaults to true (sample only). A rule that
     // would claim a backup/sync finished is dropped at load time (plan §8-8).
     bool text_enabled = false;        // patch.text
-    bool text_sample_only = true;     // patch.text_dry_run (true = dry-run)
+    bool text_sample_only = false;    // patch.text_dry_run (default false = apply)
     int text_sample_limit = 16;       // patch.text_sample_limit (1..32)
     int text_rate_ms = 250;           // patch.text_rate_ms (50..5000)
     std::vector<TextRuleConfig> text_rules;  // patch.text_rules[]
@@ -135,11 +147,10 @@ struct GuardState {
     // must stay true (it is reported, not used to gate a write path: no
     // probe writes anything).
     // OS4 P2.8 native slim (module-driven space optimisation). Off unless
-    // slim.enabled=true; slim.dry_run defaults to true, so the first runs only
-    // verify remote copies and count candidates. SAFE_LOCK/CRASH veto every run,
+    // slim.enabled=true; slim.dry_run defaults to false. SAFE_LOCK/CRASH veto every run,
     // and gallery.db is never touched: only the uploaded photo files change.
     bool slim_enabled = false;
-    bool slim_dry_run = true;
+    bool slim_dry_run = false;
     int slim_min_age_days = 7;               // skip photos newer than this
     int64_t slim_min_bytes = 4LL << 20;      // skip files below 4 MiB
     std::vector<std::string> slim_albums;    // album whitelist ("" = whole root)
@@ -154,13 +165,12 @@ struct GuardState {
     // upload only logs a warning and never blocks the local slim pass.
     bool slim_upload_preview = true;
 
-    // OS4 P3.0/P3.1/P3.3. Both modules are off by default and the two "dry_run"
-    // defaults are true: an enabled config still only records evidence until the
-    // operator turns that off. Key names mirror ui/SettingsMirror.kt exactly
+    // OS4 P3.0/P3.1/P3.3. Modules are off by default; dry_run also defaults to
+    // false. Key names mirror ui/SettingsMirror.kt exactly
     // (p31.enabled / p31.dry_run / p33.enabled), so the App writes what the
     // engine reads.
     bool p31_enabled = false;    // p31.enabled
-    bool p31_dry_run = true;     // p31.dry_run
+    bool p31_dry_run = false;    // p31.dry_run
     bool p31_pull_sync = false;  // p31.pull_sync (false = queue + worker)
     int p31_rate_ms = 250;       // p31.rate_ms (50..5000)
     int p31_max_hits = 64;       // p31.max_hits (1..64)
@@ -171,16 +181,23 @@ struct GuardState {
     // trash.dry_run (P1c remote MOVE). Reported here so one log line can state
     // the whole gate; the mover itself re-reads the portable value from
     // config.json (p1c_read_dry_run) and stays fail-closed on its own.
-    bool trash_dry_run = true;
+    bool trash_dry_run = false;
 
     bool probe_enabled = false;       // probe.enabled
     bool probe_frb = false;           // probe.a_frb_trace
     bool probe_post_cobject = false;  // probe.b_dart_post_cobject
     bool probe_got = false;           // probe.c_got
-    bool probe_dry_run = true;        // probe.dry_run
+    bool probe_dry_run = false;       // probe.dry_run
     int probe_limit = 32;             // probe.limit (1..64 events per probe)
     int probe_rate_ms = 250;          // probe.rate_ms (50..5000)
     int probe_frb_max = 8;            // probe.a_max (1..8 export hooks)
+    // mgs-meta/2 sidecar (metadata-v2-spec §8, §11). Enabled by default.
+    bool meta_enabled = true;
+    bool meta_backfill_enabled = true;
+    int64_t meta_backfill_interval_ms = 3600000;  // clamped 60000..86400000
+    int meta_backfill_max_files = 200;            // 0 = unlimited, clamped 0..100000
+    int meta_backfill_throttle_ms = 200;          // clamped 0..10000
+    bool meta_restore_enabled = true;
 };
 
 // Reads <data_dir>/config.json, SAFE_LOCK and CRASH. Creates data_dir when

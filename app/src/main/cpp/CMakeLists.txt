@@ -33,6 +33,7 @@ add_library(mgsnative SHARED
         meta_snapshot.cpp
         exif_writer.cpp
         sidecar_v2.cpp        # mgs-meta/2 sidecar encode/parse/probe/state
+        meta_backfill.cpp     # mgs-meta/2 remote backfill worker
         slim_ledger.cpp
         slim_engine.cpp
         heif_exif.cpp
