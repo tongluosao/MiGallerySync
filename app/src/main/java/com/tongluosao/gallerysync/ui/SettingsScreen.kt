@@ -109,8 +109,8 @@ internal fun SettingsContent(
         )
         return
     }
-    LaunchedEffect(model.ready) {
-        if (model.ready) model.autoTakeoverOnce()
+    LaunchedEffect(model.ready, model.backupEnabled, BackupMode.ready(model.baseUrl)) {
+        model.autoTakeoverOnce()
     }
     val direction = LocalLayoutDirection.current
     LazyColumn(

@@ -64,9 +64,8 @@ struct SlimConfig {
     int64_t max_bytes = kSlimDefaultMaxBytes;
     int preview_max_edge = kSlimDefaultPreviewMaxEdge;
     int preview_quality = kSlimDefaultPreviewQuality;
-    // P2.9: mirror the freshly made preview to <root>/.mgs-previews/<rel>. On by
-    // default; a failed mirror is a warning, never a slim failure.
-    bool upload_preview = true;
+    // Opt in to mirroring the preview to <root>/.mgs-previews/<rel>.
+    bool upload_preview = false;
 };
 
 // Pixel encoder seam. The module App stages a metadata-complete preview next to

@@ -158,12 +158,8 @@ struct GuardState {
     int64_t slim_max_bytes = 0;              // 0 = engine default budget
     int slim_preview_max_edge = 2560;        // long edge of the preview
     int slim_preview_quality = 84;           // encoder quality
-    // P2.9: after tightening an original in place, PUT the 2560px preview to the
-    // hidden cloud folder <root>/.mgs-previews/<rel> so a new phone can land it
-    // directly (90% less traffic than re-downloading the original). On by
-    // default, because it is what makes "preview only" restores cheap; a failed
-    // upload only logs a warning and never blocks the local slim pass.
-    bool slim_upload_preview = true;
+    // Preview uploads require an explicit opt-in, even when local slimming is enabled.
+    bool slim_upload_preview = false;
 
     // OS4 P3.0/P3.1/P3.3. Modules are off by default; dry_run also defaults to
     // false. Key names mirror ui/SettingsMirror.kt exactly

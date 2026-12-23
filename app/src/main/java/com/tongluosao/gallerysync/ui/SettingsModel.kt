@@ -50,7 +50,7 @@ class SettingsModel : CoroutineScope {
         private set
     var remoteRoot by mutableStateOf("")
         private set
-    var replaceModeIndex by mutableStateOf(0)
+    var replaceModeIndex by mutableStateOf(MODE_VALUES.lastIndex)
         private set
     var wifiOnly by mutableStateOf(true)
         private set
@@ -74,15 +74,14 @@ class SettingsModel : CoroutineScope {
     /**
      * 把注册表里只有远端副本（接管登记）的行自动从 WebDAV 下回来。
      *
-     * <p>默认开启：接管只登记、不下字节，登记完本地一张都没有；但真正动网络还要相册自己的
-     * 原生下载事件、仅 Wi-Fi、每轮上限与失败上限这四道闸。
+     * 默认关闭，开启后仍受网络和队列策略约束。
      */
     var autoDownload by mutableStateOf(Config.DEFAULT_AUTO_DOWNLOAD)
         private set
     /**
      * “接管”相册里已有的云端行：只往注册表补登记，一个字节都不下载。
      *
-     * <p>默认关闭。接管本身已改由 [autoTakeoverOnce] 在首次进设置页时自动跑一次，
+     * <p>默认关闭。接管本身已改由 [autoTakeoverOnce] 在备份启用且服务器就绪时跑一次，
      * 这条开关只保留配置与回调（键与默认值不变），不再作为按钮的可用条件。
      */
     var webdavTakeover by mutableStateOf(false)
@@ -114,7 +113,7 @@ class SettingsModel : CoroutineScope {
      * <p>默认关闭 —— 开启后每条上传/下载都会多打几十行，长期开着会拖慢相册首屏。
      * 排障时在"高级与调试"里临时打开即可，这是唯一一处"记录"类开关。
      */
-    var verboseLog by mutableStateOf(false)
+    var verboseLog by mutableStateOf(Config.DEFAULT_VERBOSE_LOG)
         private set
 
     /** 界面用它决定是否提示"云端功能失效"，MODE_VALUES 首位即 replace */
@@ -130,21 +129,17 @@ class SettingsModel : CoroutineScope {
     val backupEnabled: Boolean
         get() = replaceModeIndex != MODE_VALUES.lastIndex
 
-    /**
-     * 主开关的写入。
-     *
-     * <p>关 → off；开 → 保留原来的双写设置（原来是 mirror 就还是 mirror），原来是 off 才落
-     * replace。这样来回拨一次开关不会把用户的"双写"选择悄悄改成"替换"。
-     */
+    /** 模式和开关一次写入，避免监听器读到一半更新的配置。 */
     fun onBackupEnabledChange(enabled: Boolean) {
-        if (enabled) {
-            if (replaceModeIndex == MODE_VALUES.lastIndex) onReplaceModeChange(0)
-        } else {
-            onReplaceModeChange(MODE_VALUES.lastIndex)
+        replaceModeIndex = when {
+            !enabled -> MODE_VALUES.lastIndex
+            backupEnabled -> replaceModeIndex
+            else -> 0
         }
-        // 除了界面自己的模式记忆，还要写 t2 解绑出来的模块总开关：
-        // replace_mode 只决定"怎么传"，backup_enabled 才决定"后备不备份"。
-        writeNow(Config.KEY_BACKUP_ENABLED, enabled)
+        writeBatch(mapOf(
+            Config.KEY_REPLACE_MODE to MODE_VALUES[replaceModeIndex],
+            Config.KEY_BACKUP_ENABLED to enabled
+        ))
     }
 
     /**
@@ -164,7 +159,7 @@ class SettingsModel : CoroutineScope {
     /**
      * "云端同步保存高清预览图"：空间优化动手前先往云端隐藏目录留一份 2560px 预览图。
      *
-     * <p>默认开：关掉之后云端只剩原图，换机恢复要把原图整份拉回来，省流量闭环就断了。
+     * 默认关闭，开启空间优化不会自动上传预览图。
      * OS4 上镜像成 config.json 的 {@code slim.upload_preview}（见 [SettingsMirror]）。
      */
     var slimUploadPreview by mutableStateOf(DEFAULT_SLIM_UPLOAD_PREVIEW)
@@ -302,11 +297,6 @@ class SettingsModel : CoroutineScope {
         serverChanged()
         remoteRoot = value
         scheduleWrite(Config.KEY_REMOTE_ROOT, value.trim().ifEmpty { Config.DEFAULT_REMOTE_ROOT })
-    }
-
-    fun onReplaceModeChange(index: Int) {
-        replaceModeIndex = index.coerceIn(0, MODE_VALUES.lastIndex)
-        writeNow(Config.KEY_REPLACE_MODE, MODE_VALUES[replaceModeIndex])
     }
 
     fun onWifiOnlyChange(checked: Boolean) {
@@ -455,24 +445,9 @@ class SettingsModel : CoroutineScope {
         resetState = ResetState.Idle
     }
 
-    /**
-     * 首次进入设置页时在后台补跑一次接管，同一进程只跑一次。
-     *
-     * <p>“立即接管”按钮已经去掉，改由这里兜底：进设置页时顺手把注册表补齐，不必再点。
-     * 三条纪律：
-     * <ul>
-     *   <li>只跑一次 —— [autoTakeoverAttempted] 是进程级标志，失败也不重试，免得每次
-     *       进设置页都往相册发一条广播；</li>
-     *   <li>不看开关 —— 接管只补注册表记录（不下载、不删除、不改照片与相册行），
-     *       相册不在场时广播被静默丢弃，所以没有“必须先打开某个开关”的前置条件；</li>
-     *   <li>不因未就绪而消耗掉这一次机会 —— 框架还没连上时直接返回，等 ready 后再来。</li>
-     * </ul>
-     */
+    /** 用户启用备份后再补登记相册记录，每个进程只尝试一次。 */
     fun autoTakeoverOnce() {
-        if (autoTakeoverAttempted) {
-            return
-        }
-        if (!ready) {
+        if (!ready || !backupEnabled || autoTakeoverAttempted || !BackupMode.ready(baseUrl)) {
             return
         }
         autoTakeoverAttempted = true
@@ -484,7 +459,7 @@ class SettingsModel : CoroutineScope {
      * 让相册进程把已有的云端行登记进注册表（一个字节都不下载）。
      *
      * <p>与 [resetUploaded] 同一条通道（定向广播给相册进程），因为只有相册能读自己的
-     * cloud 表。维护页里的“重新扫描未接管的照片”与首次进页的自动接管都走这里 ——
+     * cloud 表。维护页里的“重新扫描未接管的照片”与启用备份后的自动接管都走这里 ——
      * 后者只跑一次（见 [autoTakeoverOnce]），前者是用户显式再点一次。
      */
     fun takeoverNow() {
@@ -737,19 +712,14 @@ class SettingsModel : CoroutineScope {
         maxUploadBytesIndex = sizeCapIndexOf(
             readLong(source, Config.KEY_MAX_UPLOAD_BYTES, Config.DEFAULT_MAX_UPLOAD_BYTES)
         )
-        replaceModeIndex = modeIndexOf(source.getString(Config.KEY_REPLACE_MODE, Config.DEFAULT_REPLACE_MODE))
+        replaceModeIndex = backupModeIndex(source)
         slimEnabled = source.getBoolean(Config.KEY_SLIM_ENABLED, Config.DEFAULT_SLIM_ENABLED)
         slimUploadPreview = source.getBoolean(KEY_SLIM_UPLOAD_PREVIEW, DEFAULT_SLIM_UPLOAD_PREVIEW)
         trashSyncEnabled = source.getBoolean(
             Config.KEY_TRASH_SYNC_ENABLED, Config.DEFAULT_TRASH_SYNC_ENABLED
         )
-        // 从老版本升上来时 backup_enabled 还不存在（默认 true，行为不变）；一旦它被关掉，
-        // 界面必须显示"关"，否则会出现"主页说在备份、引擎一个字节都不传"。
-        if (!source.getBoolean(Config.KEY_BACKUP_ENABLED, Config.DEFAULT_BACKUP_ENABLED)) {
-            replaceModeIndex = MODE_VALUES.lastIndex
-        }
         themeModeIndex = source.getInt(KEY_THEME_MODE, THEME_SYSTEM).coerceIn(0, 2)
-        verboseLog = source.getBoolean(KEY_VERBOSE_LOG, false)
+        verboseLog = source.getBoolean(KEY_VERBOSE_LOG, Config.DEFAULT_VERBOSE_LOG)
         // 连上框架（或重连）时凭据可能整批换过：旧配额不再代表这台服务器
         resetQuota()
     }
@@ -781,7 +751,7 @@ class SettingsModel : CoroutineScope {
             Config.KEY_REMOTE_ROOT -> remoteRoot = source.getString(key, Config.DEFAULT_REMOTE_ROOT) ?: ""
             Config.KEY_WIFI_ONLY -> wifiOnly = source.getBoolean(key, true)
             Config.KEY_UI_MASK -> uiMask = source.getBoolean(key, false)
-            KEY_VERBOSE_LOG -> verboseLog = source.getBoolean(key, false)
+            KEY_VERBOSE_LOG -> verboseLog = source.getBoolean(key, Config.DEFAULT_VERBOSE_LOG)
             Config.KEY_REMOTE_LAYOUT -> layoutIndex = layoutIndexOf(readLayout(source))
             Config.KEY_VERIFY_ASYNC -> verifyAsync =
                 source.getBoolean(key, Config.DEFAULT_VERIFY_ASYNC)
@@ -816,8 +786,8 @@ class SettingsModel : CoroutineScope {
                 readLong(source, key, Config.DEFAULT_MAX_UPLOAD_BYTES)
             )
 
-            Config.KEY_REPLACE_MODE -> replaceModeIndex =
-                modeIndexOf(source.getString(key, Config.DEFAULT_REPLACE_MODE))
+            Config.KEY_REPLACE_MODE, Config.KEY_BACKUP_ENABLED ->
+                replaceModeIndex = backupModeIndex(source)
 
             Config.KEY_SLIM_ENABLED ->
                 slimEnabled = source.getBoolean(key, Config.DEFAULT_SLIM_ENABLED)
@@ -827,12 +797,6 @@ class SettingsModel : CoroutineScope {
 
             Config.KEY_TRASH_SYNC_ENABLED ->
                 trashSyncEnabled = source.getBoolean(key, Config.DEFAULT_TRASH_SYNC_ENABLED)
-
-            Config.KEY_BACKUP_ENABLED -> {
-                if (!source.getBoolean(key, Config.DEFAULT_BACKUP_ENABLED)) {
-                    replaceModeIndex = MODE_VALUES.lastIndex
-                }
-            }
 
             KEY_THEME_MODE -> themeModeIndex = source.getInt(key, THEME_SYSTEM).coerceIn(0, 2)
         }
@@ -982,25 +946,16 @@ class SettingsModel : CoroutineScope {
         /** 仅界面读取的键，[Config] 不认识它，Hook 侧收到变更事件只会重解析一次 */
         private const val KEY_THEME_MODE = "ui_theme_mode"
 
-        /**
-         * “云端同步保存高清预览图”的落盘键。
-         *
-         * <p>[Config] 不认识它（core 包不在本模块的改动范围），OS4 由 [SettingsMirror] 实时
-         * 镜像成 config.json 的 {@code slim.upload_preview}，引擎读的是那一份。
-         */
-        const val KEY_SLIM_UPLOAD_PREVIEW = "slim_upload_preview"
+        const val KEY_SLIM_UPLOAD_PREVIEW = Config.KEY_SLIM_UPLOAD_PREVIEW
+        const val DEFAULT_SLIM_UPLOAD_PREVIEW = Config.DEFAULT_SLIM_UPLOAD_PREVIEW
 
-        /** 默认开：关掉就没有云端高清预览图，换机恢复只能整份拉原图 */
-        const val DEFAULT_SLIM_UPLOAD_PREVIEW = true
-
-        /** 详细日志开关：仅界面与模块日志读取，[Config] 不认识它（引擎侧用 config.json 的日志级别） */
-        const val KEY_VERBOSE_LOG = "verbose_log"
+        const val KEY_VERBOSE_LOG = Config.KEY_VERBOSE_LOG
 
         /**
          * “接管相册已有照片”的开关。同样是仅界面/相册侧读的键：[Config] 不认识它，
          * 相册进程（`MetadataRestoreJob`）只在收到“接管”命令时才动手。
          *
-         * <p>首次进设置页的自动接管不再读它（见 [autoTakeoverOnce]），保留键与回调
+         * <p>自动接管不再读它（见 [autoTakeoverOnce]），保留键与回调
          * 只为不改动已有配置。
          */
         const val KEY_WEBDAV_TAKEOVER = "webdavTakeover"
@@ -1015,9 +970,9 @@ class SettingsModel : CoroutineScope {
 
         private const val DEBOUNCE_MS = 500L
 
-        private fun modeIndexOf(value: String?): Int {
-            val index = MODE_VALUES.indexOf(value)
-            return if (index >= 0) index else 0
+        internal fun backupModeIndex(source: SharedPreferences): Int {
+            val mode = Config.readReplaceMode(source)
+            return if (Config.readBackupEnabled(source, mode)) MODE_VALUES.indexOf(mode) else MODE_VALUES.lastIndex
         }
 
         private fun layoutIndexOf(value: String?): Int {

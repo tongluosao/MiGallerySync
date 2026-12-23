@@ -42,7 +42,7 @@
 2. 在 LSPosed 管理器中启用模块，并确认勾选作用域「相册」。
 3. 强行停止相册应用后重新打开。
 4. 打开 **MiGallerySync → 服务器**，填写 WebDAV 地址、账号、密码与远端根目录，点击「测试连接」。
-5. 检查自动备份、自动下载、同步删除、空间优化以及相册范围。首次使用时这些主开关默认开启，建议先选择一个小相册验证。OS4 在配置就绪后自动写入引擎设置，点击「重启相册并应用」让运行中的相册读取新配置。
+5. 首次使用时首页六个开关、恢复模式和演练模式（`dry_run`）均关闭。保存服务器后，先选一个小相册，再手动开启「自动备份到云端」。OS4 用户点击「重启相册并应用」使新配置生效。自动下载、删除同步和空间优化等功能须单独开启。
 
 ### HyperOS 4 备份排查
 
@@ -89,7 +89,12 @@
 
 | 配置项 | 存储键 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| 备份模式 | `replace_mode` | `replace` | `replace` 替换（仅 WebDAV）/ `mirror` 双写（同时传小米云）/ `off` 关闭 |
+| 自动备份到云端 | `backup_enabled` | `false` | 开启后才启动自动备份。旧版显式保存的替换或双写模式继续生效 |
+| 删除同步到云端回收站 | `trash_sync_enabled` | `false` | 关闭时不移动 WebDAV 文件 |
+| 允许空间优化 | `slim_enabled` | `false` | 开启后才允许优化本地原图 |
+| 云端同步保存高清预览图 | `slim_upload_preview` | `false` | 空间优化时额外上传预览图 |
+| 下载时自动优化照片 | `restore_preview_only` | `false` | OS4 使用 `restore.preview_only` |
+| 备份模式 | `replace_mode` | `off` | `replace` 替换（仅 WebDAV）/ `mirror` 双写（同时传小米云）/ `off` 关闭 |
 | 服务器地址 | `base_url` | 空 | WebDAV 根地址；空着时替换模式仍拦截原链路，只是队列 worker 不开工 |
 | 用户名 | `username` | 空 | |
 | 密码 | `password` | 空 | 明文存于 LSPosed 数据库 |
@@ -103,11 +108,11 @@
 | 已上传标记记录方式 | `local_flag_mode` | `shared` | `shared` 写相册 `localFlag` / `per_target` 不碰相册标记、按「主机+账号+远端根+分目录方式」各记一本账 |
 | 保留元数据 | `preserve_metadata` | `true` | 优化图与下载图保留 EXIF（时间、位置、光圈快门等） |
 | HEIC 保持原格式 | `preserve_heic_format` | `true` | 关闭则优化/下载降级转 JPEG |
-| 自动下载原图 | `auto_download_remote_only` | `true` | 把注册表里只有远端副本（`REMOTE_ONLY`）的行自动下回来；仍受仅 Wi-Fi、每轮上限、失败上限约束 |
+| 自动补齐缺失照片 | `auto_download_remote_only` | `false` | 把注册表里只有远端副本（`REMOTE_ONLY`）的行自动下回来；仍受仅 Wi-Fi、每轮上限、失败上限约束 |
 | 自动下载并行路数 | `download_concurrency` | `8` | 1–16，只作用于自动下载；普通补齐下载仍是 2 路固定 worker，互不抢占 |
 | 接管相册已有照片 | `webdavTakeover` | `false` | 只登记、不下字节（App 侧键，不在 `Config` 里） |
 | 伪装备份服务商入口 | `ui_mask` | `false` | 在相册设置页「云同步和云空间」卡下方注入 MiGallerySync 入口 |
-| 详细日志 | `verbose_log` | `true` | 关闭后只留 warn/error |
+| 详细日志 | `verbose_log` | `false` | 关闭后仍保留信息、警告和错误日志 |
 | 最大重试 | `max_retry` | `5` | 无界面项，随偏好下发；用尽后进入退避重试（30 分钟起，最长 6 小时） |
 | 主题模式 | `ui_theme_mode` | `system` | 只影响模块本页配色，不下发相册进程（App 侧键） |
 | 重置备份状态 | —（维护动作） | — | 远端文件误删但相册显示「已备份」时，强制清除标记并重新上传 |

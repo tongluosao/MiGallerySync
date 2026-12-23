@@ -308,7 +308,7 @@ class SettingsMirrorTest {
     }
 
     @Test
-    fun freshInstallUsesProductionSettingsOnlyWhenReady() {
+    fun freshInstallStaysReadOnlyAfterSavingAValidServer() {
         val defaults = SettingsMirror.Snapshot()
         for (bad in listOf("", "http://", "ftp://localhost", "https://user:pass@host", "http://x:99999")) {
             assertNull(SettingsMirror.initialize(null, defaults.copy(baseUrl = bad)))
@@ -318,18 +318,45 @@ class SettingsMirrorTest {
         }
         val config = defaults.copy(baseUrl = "http://127.0.0.1:18080")
         val doc = SettingsMirror.initialize(null, config)!!
-        assertEquals("upload", doc["mode"])
-        for (section in listOf("scan", "download", "slim", "meta")) {
-            assertTrue(SettingsMirror.bool(doc, section, "enabled"))
-        }
-        assertTrue(SettingsMirror.bool(doc, "trash", "watch"))
-        assertTrue(SettingsMirror.bool(doc, "events", "auto_download"))
-        for (section in listOf("patch", "probe", "p31", "p33", "restore")) {
-            assertEquals(false, (doc[section] as Map<*, *>)["enabled"])
+        for (saved in listOf(doc, SettingsMirror.serverEdit(null, config),
+                SettingsMirror.updateOptions(doc, config.copy(uploadConcurrency = 4)))) {
+            assertEquals("read_only", saved["mode"])
+            assertFalse(MediaBackupPolicy.enabled(saved))
+            for (section in listOf("scan", "download", "slim", "patch", "probe", "p31", "p33", "restore")) {
+                assertEquals(false, (saved[section] as Map<*, *>)["enabled"])
+            }
+            for (section in listOf("download", "trash", "slim", "patch", "probe", "p31", "p33", "restore")) {
+                assertEquals(false, (saved[section] as Map<*, *>)["dry_run"])
+            }
+            assertEquals(false, (saved["patch"] as Map<*, *>)["text_dry_run"])
+            assertEquals(false, (saved["restore"] as Map<*, *>)["preview_only"])
+            assertEquals(false, (saved["slim"] as Map<*, *>)["upload_preview"])
+            assertEquals(false, (saved["trash"] as Map<*, *>)["watch"])
+            assertEquals(false, (saved["events"] as Map<*, *>)["auto_download"])
+            assertTrue(SettingsMirror.bool(saved, "meta", "enabled"))
+            assertTrue(SettingsMirror.bool(saved, "upload", "wifi_only"))
         }
         assertEquals(doc, SettingsMirror.initialize(doc, config))
         assertEquals(existing, SettingsMirror.initialize(existing, config))
         assertEquals("read_only", SettingsMirror.serverEdit(doc, defaults)["mode"])
+    }
+
+    @Test
+    fun reopeningAnEnabledInstallationPreservesExplicitChoices() {
+        val on = SettingsMirror.Snapshot(baseUrl = "https://dav.example", backupEnabled = true,
+            autoDownload = true, trashSync = true, slimEnabled = true, previewOnly = true, uploadPreview = true)
+        val saved = SettingsMirror.serverEdit(null, on)
+        assertEquals(saved, SettingsMirror.initialize(saved, SettingsMirror.Snapshot()))
+        val updated = SettingsMirror.updateOptions(saved, on.copy(previewOnly = null, wifiOnly = false))
+        assertTrue(MediaBackupPolicy.enabled(updated))
+        for (section in listOf("scan", "download", "slim")) {
+            assertTrue(SettingsMirror.bool(updated, section, "enabled"))
+        }
+        assertTrue(SettingsMirror.bool(updated, "restore", "preview_only"))
+        assertTrue(SettingsMirror.bool(updated, "slim", "upload_preview"))
+        assertTrue(SettingsMirror.bool(updated, "trash", "watch"))
+        assertTrue(SettingsMirror.bool(updated, "events", "auto_download"))
+        assertFalse(SettingsMirror.bool(updated, "restore", "enabled"))
     }
 
     @Test

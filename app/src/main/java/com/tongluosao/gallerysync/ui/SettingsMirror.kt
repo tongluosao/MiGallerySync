@@ -39,7 +39,7 @@ object SettingsMirror {
      * P3.1 / P3.3 的调试节，键名照抄引擎侧（{@code orig_open_hook.h} 的 {@code p31.*}、
      * {@code video_play_probe.h} 的 {@code p33.*}）。
      *
-     * <p>两个节都默认关、默认只演练：界面把它们放在"高级与调试"里而不是首页，
+     * <p>两个节和演练模式都默认关闭：界面把它们放在"高级与调试"里而不是首页，
      * 就是因为打开之后的每一次 open(2) 都走拦截路径，不能当日常开关。
      */
     const val SECTION_P31 = "p31"
@@ -187,6 +187,7 @@ object SettingsMirror {
 
         val restore = LinkedHashMap<String, Any?>(sectionOf(out, SECTION_RESTORE))
         snapshot.previewOnly?.let { restore[KEY_PREVIEW_ONLY] = it }
+        restore.putIfAbsent(KEY_PREVIEW_ONLY, Config.DEFAULT_RESTORE_PREVIEW_ONLY)
         restore.putIfAbsent(KEY_ENABLED, false)
         restore[KEY_DRY_RUN] = false
         out[SECTION_RESTORE] = restore

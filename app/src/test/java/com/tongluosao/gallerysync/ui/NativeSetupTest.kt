@@ -1,5 +1,6 @@
 package com.tongluosao.gallerysync.ui
 
+import com.tongluosao.gallerysync.testing.FakeSharedPreferences
 import com.tongluosao.gallerysync.core.NativeConfigScript
 import com.tongluosao.gallerysync.core.NativeConfigStore
 import com.tongluosao.gallerysync.core.RootShell
@@ -32,20 +33,45 @@ class NativeSetupTest {
         mirror.load(server)
         mirror.load(server)
         assertEquals(1, shell.writes)
-        assertEquals("upload", mirror.document?.get("mode"))
+        assertEquals("read_only", mirror.document?.get("mode"))
+        assertFalse(MediaBackupPolicy.enabled(mirror.document))
         mirror.saveServer(server.copy(username = ""))
         assertEquals("", mirror.string("webdav", "user"))
         assertEquals(1L, (mirror.document?.get("upload") as Map<*, *>)["recheck_id"])
+        assertEquals("read_only", mirror.document?.get("mode"))
+        mirror.sync(server.copy(backupEnabled = true), backupChanged = true)
+        assertEquals("upload", mirror.document?.get("mode"))
+        assertTrue(MediaBackupPolicy.enabled(mirror.document))
+        assertFalse(mirror.bool("download", "enabled"))
+        assertFalse(mirror.bool("trash", "watch"))
+        assertFalse(mirror.bool("slim", "enabled"))
+        assertFalse(mirror.bool("slim", "upload_preview"))
+        assertFalse(mirror.bool("restore", "enabled"))
+        assertFalse(mirror.bool("restore", "preview_only"))
         mirror.saveServer(SettingsMirror.Snapshot())
         assertFalse(mirror.bool("scan", "enabled"))
         assertEquals("read_only", mirror.document?.get("mode"))
         mirror.close()
     }
 
+    @Test fun homeSwitchReadsBothPartsOfTheLegacyBackupPreference() {
+        val prefs = FakeSharedPreferences().put("base_url", "https://dav.example")
+        fun mode() = SettingsModel.MODE_VALUES[SettingsModel.backupModeIndex(prefs)]
+        assertEquals("off", mode())
+        prefs.put("backup_enabled", true)
+        assertEquals("replace", mode())
+        prefs.put("replace_mode", "mirror")
+        assertEquals("mirror", mode())
+        prefs.put("backup_enabled", false)
+        assertEquals("off", mode())
+        prefs.put("replace_mode", "off").put("backup_enabled", true)
+        assertEquals("off", mode())
+    }
+
     @Test fun pauseSurvivesUnrelatedSettingAndRestoreEditorRereadsLatestFile() {
         val mirror = NativeMirrorModel(store, io, CoroutineScope(io))
         mirror.load(server.copy(backupEnabled = false))
-        mirror.sync(server.copy(wifiOnly = false))
+        mirror.sync(server.copy(wifiOnly = false, backupEnabled = true))
         assertEquals("read_only", mirror.document?.get("mode"))
         val restore = RestoreModel(store, io, CoroutineScope(io))
         restore.load()
@@ -59,7 +85,7 @@ class NativeSetupTest {
         mirror.load(server)
         assertEquals("restore_dcim", mirror.document?.get("mode"))
         assertEquals(listOf("DCIM/Camera"), (mirror.document?.get("scan") as Map<*, *>)["albums"])
-        mirror.sync(server, backupChanged = true)
+        mirror.sync(server.copy(backupEnabled = true), backupChanged = true)
         assertEquals("restore_dcim", mirror.document?.get("mode"))
         restore.onEnabledChange(false)
         restore.save()

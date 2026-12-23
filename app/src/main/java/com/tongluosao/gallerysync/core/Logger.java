@@ -13,7 +13,7 @@ public final class Logger {
     public static final String TAG = "MiGallerySync";
 
     private static volatile XposedInterface sXposed;
-    private static volatile boolean sVerbose = true;
+    private static volatile boolean sVerbose = Config.DEFAULT_VERBOSE_LOG;
 
     private Logger() {
     }

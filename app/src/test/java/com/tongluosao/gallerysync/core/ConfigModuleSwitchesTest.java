@@ -7,17 +7,7 @@ import com.tongluosao.gallerysync.testing.FakeSharedPreferences;
 
 import org.junit.Test;
 
-/**
- * 模块三个独立主开关（备份 / 空间优化 / 回收站）的默认值与读取路径。
- *
- * <p>为什么默认<b>必须</b>是开：{@code backup_enabled} 这类键是这一轮新加的，老用户的
- * SharedPreferences 里根本没有；如果默认成关，升级后所有人的 WebDAV 备份会静默停止 ——
- * 那是最难排查的一类回归。所以这里既钉默认值，也钉"显式关掉时确实关掉"。
- *
- * <p>另一个重点是 {@link AutoDownloadPolicy#moduleAllowsUpload(Config)} 与
- * {@link AutoDownloadPolicy#moduleAllowsAutoDownload(Config)}：OS1/OS3 解绑之后，上传与
- * 原图回填的唯一判据就是这两条纯函数（不再看宿主的 isAutoDownload / DownloadType）。
- */
+/** 首次安装、旧版显式偏好和上传下载开关的组合。 */
 public class ConfigModuleSwitchesTest {
 
     private static FakeSharedPreferences ready() {
@@ -26,20 +16,42 @@ public class ConfigModuleSwitchesTest {
                 .put("base_url", "https://dav.example.com/remote.php/dav/files/u");
     }
 
-    @Test public void switchesDefaultToOnForFreshInstallAndForUpgrade() {
-        Config config = Config.from(new FakeSharedPreferences());
-        assertTrue(config.isBackupEnabled());
-        assertTrue(config.isSlimEnabled());
-        assertTrue(config.isTrashSyncEnabled());
+    private static void assertUnconfigured(Config config) {
+        assertTrue(config.isOff());
+        assertFalse(config.isReplace());
+        assertFalse(config.isBackupEnabled());
+        assertFalse(config.isAutoDownload());
+        assertFalse(config.isSlimEnabled());
+        assertFalse(config.isTrashSyncEnabled());
+        assertFalse(config.isSlimUploadPreview());
+        assertFalse(config.isRestorePreviewOnly());
+        assertFalse(config.isVerboseLog());
+        assertFalse(config.isReady());
+        assertFalse(AutoDownloadPolicy.moduleAllowsUpload(config));
+        assertFalse(AutoDownloadPolicy.moduleAllowsAutoDownload(config));
     }
 
-    @Test public void nullPreferencesFallBackToTheSameDefaults() {
-        Config config = Config.from(null);
-        assertTrue(config.isBackupEnabled());
-        assertTrue(config.isSlimEnabled());
-        assertTrue(config.isTrashSyncEnabled());
-        // 关掉系统云同步不该顺手关掉模块：默认值必须是"模块自己说了算"
-        assertFalse(config.isReady());
+    @Test public void freshInstallAndMissingFrameworkDoNotTakeOverGallery() {
+        assertUnconfigured(Config.from(null));
+        assertUnconfigured(Config.from(new FakeSharedPreferences()));
+    }
+
+    @Test public void credentialsAloneNeverOptIn() {
+        assertUnconfigured(Config.from(new FakeSharedPreferences()
+                .put("base_url", "https://dav.example").put("username", "user").put("password", "pw")));
+        assertFalse(TrashQueue.allowsSync(Config.from(ready())));
+    }
+
+    @Test public void legacyExplicitChoicesSurviveButUnknownModesStayOff() {
+        Config oldMirror = Config.from(ready().put("replace_mode", "mirror"));
+        assertFalse(oldMirror.isReplace());
+        assertTrue(AutoDownloadPolicy.moduleAllowsUpload(oldMirror));
+        FakeSharedPreferences prefs = new FakeSharedPreferences().put("base_url", "https://dav.example")
+                .put("backup_enabled", true);
+        assertTrue(Config.from(prefs).isReplace());
+        assertTrue(AutoDownloadPolicy.moduleAllowsUpload(Config.from(prefs)));
+        assertUnconfigured(Config.from(prefs.put("replace_mode", "off")));
+        assertUnconfigured(Config.from(prefs.put("replace_mode", "unknown")));
     }
 
     @Test public void explicitOffIsHonoured() {
@@ -77,7 +89,7 @@ public class ConfigModuleSwitchesTest {
     }
 
     @Test public void autoDownloadGateAlsoNeedsTheModuleAutoDownloadSwitch() {
-        Config on = Config.from(ready());
+        Config on = Config.from(ready().put("auto_download_remote_only", true));
         assertTrue(on.isAutoDownload());
         assertTrue(AutoDownloadPolicy.moduleAllowsAutoDownload(on));
 
@@ -85,7 +97,8 @@ public class ConfigModuleSwitchesTest {
         assertFalse(off.isAutoDownload());
         assertFalse("关掉原图回填后连判据都不该通过", AutoDownloadPolicy.moduleAllowsAutoDownload(off));
 
-        Config backupOff = Config.from(ready().put("backup_enabled", false));
+        Config backupOff = Config.from(ready().put("backup_enabled", false)
+                .put("auto_download_remote_only", true));
         assertFalse("备份总开关优先", AutoDownloadPolicy.moduleAllowsAutoDownload(backupOff));
     }
 

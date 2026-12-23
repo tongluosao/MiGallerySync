@@ -365,7 +365,7 @@ GuardState guard_init(const char* data_dir) {
             if (state.slim_preview_quality > 100) state.slim_preview_quality = 100;
             // P2.9 cloud preview mirror. Default ON: it is what lets a restored
             // phone pull the preview instead of the whole original.
-            state.slim_upload_preview = get_bool(slim, "upload_preview", true);
+            state.slim_upload_preview = get_bool(slim, "upload_preview", false);
 
             // mgs-meta/2 sidecar / metadata backfill (metadata-v2-spec §8, §11).
             const json::Value* meta = root.find("meta");

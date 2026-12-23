@@ -539,7 +539,7 @@
     <string name="native_recheck">重新核对云端备份</string>
     <string name="native_recheck_hint">下次备份会关闭强制覆盖，逐个回读核对，补传缺失或确认为空的文件。内容冲突时保留云端版本。核对会消耗下载流量。</string>
     <string name="native_server_hint">测试连接成功或返回上一页时保存到相册。重启相册后生效。</string>
-    <string name="native_setup_hint">先在「服务器」填写 WebDAV 地址并测试连接。配置完成前不会扫描上传。</string>
+    <string name="native_setup_hint">先在「服务器」填写 WebDAV 地址并测试连接，再按需开启「自动备份到云端」。</string>
     <string name="native_restore_busy">恢复模式下暂停备份。请在恢复页面关闭恢复并保存，然后重启相册。</string>
     <string name="native_backup_paused">相册引擎尚未启用备份。确认服务器和相册范围后可应用当前设置。</string>
     <string name="native_apply_backup">应用当前备份设置</string>
