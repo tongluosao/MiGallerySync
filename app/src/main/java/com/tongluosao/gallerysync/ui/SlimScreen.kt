@@ -340,7 +340,10 @@ private fun SlimSummaryCard(state: SlimState, now: Long, stale: Boolean) {
  * 用户点了"开始优化"只会看到按钮没反应，容易连点。
  */
 @Composable
-private fun StagingLine(staging: SlimStagingModel.State) {
+internal fun StagingLine(
+    staging: SlimStagingModel.State,
+    modifier: Modifier = Modifier.padding(horizontal = HintMargin)
+) {
     val text = when (staging) {
         SlimStagingModel.State.Idle -> stringResource(R.string.slim_staging_idle)
         SlimStagingModel.State.Running -> stringResource(R.string.slim_staging_running)
@@ -361,7 +364,7 @@ private fun StagingLine(staging: SlimStagingModel.State) {
     }
     Text(
         text = text,
-        modifier = Modifier.padding(horizontal = HintMargin),
+        modifier = modifier,
         style = MiuixTheme.textStyles.footnote1,
         color = MiuixTheme.colorScheme.onSurfaceVariantSummary
     )

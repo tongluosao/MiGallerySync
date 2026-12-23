@@ -49,7 +49,9 @@
     <string name="page_server">云端存储</string>
     <string name="page_sync">备份与恢复</string>
     <string name="page_space">空间优化设置</string>
-    <string name="page_maintenance">外观与记录</string>
+    <string name="page_maintenance">维护</string>
+    <string name="maintenance_native_summary">重新核对云端备份、外观与日志</string>
+    <string name="maintenance_java_summary">重置已上传标记、外观与日志</string>
 
     <!-- 四个一级分区 -->
     <string name="group_cloud">云端存储</string>
@@ -59,13 +61,13 @@
 
     <!-- 首页三个是非题开关（写 SharedPreferences，OS4 同时映射 config.json） -->
     <string name="label_backup_enabled">自动备份到云端</string>
-    <string name="summary_backup_enabled">新照片自动上传到自己的 WebDAV</string>
+    <string name="summary_backup_enabled">拍照或保存图片后自动备份到 WebDAV。系统限制后台运行时，上传可能延迟。</string>
     <string name="label_auto_fill">自动补齐缺失照片</string>
     <string name="summary_auto_fill">本机缺的原图，按需从 WebDAV 下回来</string>
     <string name="label_trash_sync">删除同步到云端回收站</string>
     <string name="summary_trash_sync">相册里删一张，云端对应文件也移进回收站</string>
-    <string name="label_preview_only">换机仅下预览图</string>
-    <string name="summary_preview_only">换机恢复时优先下载云端高清预览图，节省本机存储空间与流量</string>
+    <string name="label_preview_only">下载时自动优化照片</string>
+    <string name="summary_preview_only">有云端高清预览图时直接下载；没有就下载原图，自动压缩并上传高清预览图</string>
     <string name="label_slim_local">允许空间优化</string>
     <string name="summary_slim_local">开启后才允许将已备份原图替换为高清预览图；使用空间优化建议关闭小米云自动备份</string>
     <string name="label_slim_upload_preview">云端同步保存高清预览图</string>
@@ -100,7 +102,7 @@
     <string name="label_verbose_log">详细日志</string>
     <string name="summary_verbose_log">把每个动作与失败原因写进 logcat，排障时再开</string>
     <string name="adv_debug_native_only">本机没有原生引擎，这些开关只在 OS4 生效</string>
-    <string name="adv_debug_hint">改动写入引擎配置后立即生效，无需重启相册</string>
+    <string name="adv_debug_hint">保存后重启相册进程生效</string>
     <string name="mirror_save_failed">未保存到引擎配置：%1$s</string>
     <string name="diag_selfcheck_title">引擎配置自检</string>
     <string name="diag_selfcheck_summary">检查 root 通道、config.json 读取与写入。开关点了不生效时先跑这个。</string>
@@ -184,7 +186,7 @@
     <string name="hint_remote_root">远端根目录</string>
 
     <string name="summary_remote_root">挂在服务器上的起始目录</string>
-    <string name="summary_password">明文存于 LSPosed 数据库</string>
+    <string name="summary_password">更换服务器或账号后请重新输入密码。密码明文存于 LSPosed 数据库。</string>
     <string name="warn_replace_mode">云端查看与释放空间将失效</string>
 
     <string name="label_replace_mode">备份模式</string>
@@ -206,7 +208,7 @@
     <string name="layout_flat">同一目录</string>
 
     <string name="label_verify_async">后台校验</string>
-    <string name="summary_verify_async">上传完成后在后台校验文件</string>
+    <string name="summary_verify_async">后台回读整个文件，核对大小和内容后才算备份完成。会增加下载流量。</string>
     <string name="label_upload_concurrency">同时上传数量</string>
     <string name="summary_upload_concurrency">同时上传的文件越多，占用的带宽越大</string>
     <string name="concurrency_value">%1$d 路</string>
@@ -218,8 +220,8 @@
     <string name="label_webdav_takeover">接管相册已有照片</string>
     <string name="summary_webdav_takeover">仅登记已有的云端照片，不下载原图</string>
 
-    <string name="label_skip_existing_remote">远端有同名文件就跳过</string>
-    <string name="summary_skip_existing_remote">省流量，但不比对内容</string>
+    <string name="label_skip_existing_remote">跳过已验证的备份</string>
+    <string name="summary_skip_existing_remote">同名文件会先核对内容。关闭后可能覆盖云端文件。</string>
     <string name="label_preserve_metadata">保留元数据</string>
     <string name="summary_preserve_metadata">保留拍摄时间、位置等元数据</string>
     <string name="label_preserve_heic_format">保留 HEIC 格式</string>
@@ -265,13 +267,16 @@
     <string name="msg_test_failed">连接失败：%1$s</string>
     <string name="msg_test_auth">认证失败：用户名或密码不对</string>
     <string name="msg_test_not_writable">服务器可达，但这个目录收不了文件：%1$s</string>
-    <string name="msg_fill_url">请先填写服务器地址</string>
+    <string name="msg_fill_url">请输入以 http:// 或 https:// 开头的完整服务器地址</string>
 
     <string name="progress_upload_section">上传</string>
     <string name="progress_download_section">下载</string>
+    <string name="progress_upload_subtitle">本机照片上传到 WebDAV</string>
+    <string name="progress_download_subtitle">从 WebDAV 下载原图到本机</string>
     <string name="progress_upload_idle">暂无进行中的上传</string>
     <string name="progress_download_idle">暂无进行中的下载</string>
     <string name="progress_items">已完成 %1$d / %2$d 项</string>
+    <string name="progress_items_compact">%1$d / %2$d 项</string>
     <string name="progress_speed">总速度 %1$s</string>
     <string name="progress_remaining_items">剩余 %1$d 项</string>
     <string name="progress_eta_seconds">约 %1$d 秒</string>
@@ -317,7 +322,7 @@
     <string name="native_engine_pid">pid %1$d</string>
     <string name="native_engine_mode_read_only">只读</string>
     <string name="native_engine_mode_upload">上传中</string>
-    <string name="native_engine_mode_restore_test">恢复测试</string>
+    <string name="native_engine_mode_restore_test">恢复到镜像目录</string>
     <string name="native_engine_mode_restore_dcim">恢复相册</string>
     <string name="native_engine_value_unknown">未知</string>
     <string name="native_engine_value_absent">未启用</string>
@@ -325,7 +330,7 @@
     <string name="native_engine_scan_running">扫描中</string>
     <string name="native_engine_scan_done">已完成</string>
     <string name="native_engine_scan_cancelled">已取消</string>
-    <string name="native_engine_scan_summary">%1$s · 文件 %2$s · 待处理 %3$s · 重复 %4$s · 错误 %5$s</string>
+    <string name="native_engine_scan_summary">%1$s · 文件 %2$s · 新入队 %3$s · 已记录 %4$s · 错误 %5$s</string>
     <string name="native_engine_queue_summary">待 %1$s · 上传中 %2$s · 完成 %3$s · 失败 %4$s</string>
     <string name="native_engine_bytes_summary">%1$s / %2$s</string>
     <string name="native_engine_webdav_reachable">可达</string>
@@ -347,17 +352,17 @@
     <string name="native_engine_restore_dry_run">演练中</string>
     <!-- P0 原图恢复（M6 v2）：设置写进引擎的 config.json，执行在 native 侧 -->
     <string name="restore_card_title">原图恢复</string>
-    <string name="restore_card_hint">需要 root 权限。保存后，引擎会按以下设置从 WebDAV 恢复原图。</string>
+    <string name="restore_card_hint">需要 root 权限。保存并重启相册后开始恢复，期间暂停上传。完成后请关闭恢复并再次重启相册。</string>
     <string name="restore_loading">正在读取引擎配置…</string>
     <string name="restore_unavailable_no_root">读不到引擎配置：没有 root 权限（su 不可用）。恢复设置要写 config.json，所以需要 root。</string>
     <string name="restore_unavailable_invalid">现有 config.json 不是合法 JSON，已拒绝覆盖，以免清掉引擎的其它配置。</string>
     <string name="restore_unavailable_generic">读不到引擎配置：%1$s</string>
     <string name="restore_enable_title">启用恢复</string>
-    <string name="restore_enable_summary">关闭后，引擎将停止执行恢复任务</string>
+    <string name="restore_enable_summary">自动补齐新照片请使用首页开关。此处用于批量恢复已有原图。</string>
     <string name="restore_mode_title">恢复模式</string>
-    <string name="restore_mode_summary">选择原图的保存位置或仅演练</string>
-    <string name="restore_mode_test">仅演练</string>
-    <string name="restore_mode_mirror">镜像目录</string>
+    <string name="restore_mode_summary">镜像模式也会下载文件，占用本地空间。</string>
+    <string name="restore_mode_test">镜像目录</string>
+    <string name="restore_mode_mirror">隐藏目录 DCIM/.mgs-mirror</string>
     <string name="restore_mode_album">相册原路径</string>
     <string name="restore_allow_album_title">允许写回相册原路径</string>
     <string name="restore_allow_album_summary">允许写回 DCIM、Pictures 和 Movies。遇到大小不同的同名文件时只记录冲突，不覆盖。</string>
@@ -367,11 +372,11 @@
     <string name="restore_auto_download_summary">关闭小米云同步后，跟随相册下载事件从 WebDAV 补齐原图</string>
     <string name="restore_save">保存</string>
     <string name="restore_saving">保存中…</string>
-    <string name="restore_saved">恢复设置已保存</string>
+    <string name="restore_saved">已保存，重启相册生效</string>
     <string name="restore_save_failed">保存失败：%1$s</string>
     <string name="restore_dirty_hint">有未保存的改动</string>
     <string name="restore_engine_mode">保存后的引擎模式：%1$s</string>
-    <string name="restore_warn_album_blocked">请允许写回相册原路径，否则将跳过本轮恢复。</string>
+    <string name="restore_warn_album_blocked">请确认允许写回相册原路径，或选择隐藏目录。</string>
     <string name="restore_warn_dry_run">演练期间不会写入照片。</string>
     <string name="restore_label_restored">本轮恢复</string>
     <string name="restore_label_scanned">相册索引</string>
@@ -395,6 +400,8 @@
     <string name="native_dl_dry_run">演练模式：只判定落点，不写文件</string>
     <string name="native_dl_empty">暂无下载项</string>
     <string name="native_dl_more">还有 %1$d 项未显示</string>
+    <string name="native_dl_load_more">下滑加载更多（还有 %1$d 项）</string>
+    <string name="native_dl_control_ok">操作已发送：%1$s</string>
     <string name="native_dl_control_failed">操作失败：%1$s</string>
     <string name="native_dl_lane_upload">上传</string>
     <string name="native_dl_lane_download">下载</string>
@@ -416,6 +423,25 @@
     <string name="native_dl_state_quarantined">已隔离</string>
     <string name="native_dl_state_retry">待重试</string>
     <string name="native_dl_state_unknown">未知</string>
+    <string name="native_dl_state_post_processing">后处理中</string>
+    <string name="native_dl_post_processing">后台处理中 %1$s 项</string>
+    <!-- 失败原因中文化：引擎短令牌 → 中文；未知令牌在界面上原样显示 -->
+    <string name="native_dl_reason_probe_missing">服务器上找不到对应文件</string>
+    <string name="native_dl_reason_not_found">文件不存在</string>
+    <string name="native_dl_reason_transport">网络连接中断</string>
+    <string name="native_dl_reason_stalled">传输长时间无进展</string>
+    <string name="native_dl_reason_server">服务器返回错误</string>
+    <string name="native_dl_reason_auth">登录凭证失效</string>
+    <string name="native_dl_reason_bad_request">请求被服务器拒绝</string>
+    <string name="native_dl_reason_low_space">本地存储空间不足</string>
+    <string name="native_dl_reason_io">本地读写失败</string>
+    <string name="native_dl_reason_empty_payload">下载到的文件为空</string>
+    <string name="native_dl_reason_invalid_payload">下载内容无效</string>
+    <string name="native_dl_reason_length_mismatch">文件大小与预期不符</string>
+    <string name="native_dl_reason_content_mismatch">文件内容校验不通过</string>
+    <string name="native_dl_reason_destination_conflict">目标位置已有同名文件</string>
+    <string name="native_dl_reason_registry_rejected">相册登记被拒绝</string>
+    <string name="native_dl_reason_unknown">未知原因</string>
 
     <!-- P2.8 原生空间优化 -->
     <string name="native_slim_title">优化记录与恢复</string>
@@ -493,5 +519,31 @@
     <string name="capability_state_ready">就绪</string>
     <string name="capability_state_unavailable">不可用</string>
     <string name="capability_state_failed">失败</string>
+    <!-- 同步相册选择（m05653）：上传范围与空间优化范围共用 -->
+    <string name="page_albums">同步相册</string>
+    <string name="nav_albums_summary">选择要上传和空间优化的相册</string>
+    <string name="album_picker_desc">勾选的相册会上传云端并允许空间优化；取消勾选后不再上传和优化。分类与相册 App 的文件夹一致。</string>
+    <string name="album_picker_summary">已选 %1$d / %2$d 个相册</string>
+    <string name="album_picker_select_all">全选</string>
+    <string name="album_picker_clear_all">全清</string>
+    <string name="album_picker_loading">正在读取相册…</string>
+    <string name="album_picker_empty">没有找到可选择的相册</string>
+    <string name="album_picker_permission">需要媒体读取权限才能列出相册</string>
+    <string name="album_picker_load_failed">读取相册失败：%1$s</string>
+    <string name="album_picker_legacy">同步相册选择仅在 OS4 原生引擎上生效</string>
+    <string name="album_picker_saving">正在保存到引擎配置…</string>
+    <string name="album_picker_saved">已保存到引擎配置</string>
+    <string name="album_picker_save_failed">保存失败：%1$s</string>
+    <string name="album_picker_photo_count">%1$d 张照片</string>
+    <string name="album_picker_video_count">%1$d 个视频</string>
+    <string name="native_recheck">重新核对云端备份</string>
+    <string name="native_recheck_hint">下次备份会关闭强制覆盖，逐个回读核对，补传缺失或确认为空的文件。内容冲突时保留云端版本。核对会消耗下载流量。</string>
+    <string name="native_server_hint">测试连接成功或返回上一页时保存到相册。重启相册后生效。</string>
     <string name="native_setup_hint">先在「服务器」填写 WebDAV 地址并测试连接。配置完成前不会扫描上传。</string>
+    <string name="native_restore_busy">恢复模式下暂停备份。请在恢复页面关闭恢复并保存，然后重启相册。</string>
+    <string name="native_backup_paused">相册引擎尚未启用备份。确认服务器和相册范围后可应用当前设置。</string>
+    <string name="native_apply_backup">应用当前备份设置</string>
+    <string name="native_restart">重启相册并应用</string>
+    <string name="native_round_idle">本轮已结束，等待下次扫描</string>
+    <string name="native_no_probe">暂无连接检测结果</string>
 </resources>

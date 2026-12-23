@@ -77,8 +77,11 @@ private fun EngineRows(state: NativeStatusUiState) {
     EngineRow(stringResource(R.string.native_engine_label_config), configText(status))
     EngineRow(stringResource(R.string.native_engine_label_journal), journalText(status.journal))
     EngineRow(stringResource(R.string.native_engine_label_scan), scanText(status.scan))
-    EngineRow(stringResource(R.string.native_engine_label_queue), queueText(status.queue))
-    EngineRow(stringResource(R.string.native_engine_label_webdav), webdavText(status.webdav))
+    val idle = status.mode == "upload" && status.scan?.state == "done"
+    EngineRow(stringResource(R.string.native_engine_label_queue),
+        if (idle && status.queue == null) stringResource(R.string.native_round_idle) else queueText(status.queue))
+    EngineRow(stringResource(R.string.native_engine_label_webdav),
+        if (status.webdav == null) stringResource(R.string.native_no_probe) else webdavText(status.webdav))
     EngineRow(stringResource(R.string.native_engine_label_patch), patchText(status.patch))
     EngineRow(stringResource(R.string.native_engine_label_restore), restoreText(status.restore))
     // 引擎保证 last_error 里没有 URL 凭据，所以原样展示，不再裁剪或改写

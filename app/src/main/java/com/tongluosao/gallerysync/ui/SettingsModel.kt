@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.tongluosao.gallerysync.App
 import com.tongluosao.gallerysync.R
+import com.tongluosao.gallerysync.core.BackupMode
 import com.tongluosao.gallerysync.core.Config
 import com.tongluosao.gallerysync.core.Logger
 import com.tongluosao.gallerysync.core.ProgressProtocol
@@ -61,7 +62,7 @@ class SettingsModel : CoroutineScope {
     /** 打开后 100% 即让出上传通道，落盘复核挪到后台线程 */
     var verifyAsync by mutableStateOf(Config.DEFAULT_VERIFY_ASYNC)
         private set
-    /** 上传前先看远端有没有同名文件，有就跳过（不比对内容） */
+    /** 同名候选经内容校验后才跳过 */
     var skipExistingRemote by mutableStateOf(Config.DEFAULT_SKIP_EXISTING_REMOTE)
         private set
     /** 优化图与 HQ 下载是否保留原图元数据 */
@@ -202,7 +203,7 @@ class SettingsModel : CoroutineScope {
         private set
 
     /** 是否已经填了服务器地址：没填时不显示"远端容量：未知"，那只是噪音 */
-    val quotaConfigured: Boolean get() = baseUrl.trim().isNotEmpty()
+    val quotaConfigured: Boolean get() = BackupMode.ready(baseUrl)
 
     /** 上一次真的发出配额请求的时刻（毫秒），节流与"失败也要等满一个周期"都靠它 */
     private var quotaRequestedAt = 0L
@@ -228,7 +229,7 @@ class SettingsModel : CoroutineScope {
 
     private var prefs: SharedPreferences? = null
     private val pendingValues = HashMap<String, Any>()
-    private val pendingJobs = HashMap<String, Job>()
+    private var pendingJob: Job? = null
 
     /** 参数可空：service 死亡时框架侧回调的就是 null */
     private val serviceListener = Consumer<XposedService?> { service -> launch { applyService(service) } }
@@ -243,23 +244,61 @@ class SettingsModel : CoroutineScope {
 
     // region 界面回调
 
+    var serverEdited by mutableStateOf(false)
+        private set
+
+    var serverCommitRequested by mutableStateOf(false)
+        private set
+
+    fun requestServerCommit() {
+        if (serverEdited) serverCommitRequested = true
+    }
+
+    private fun serverChanged() {
+        resetQuota()
+        serverCommitRequested = false
+        serverEdited = true
+        testState = TestState.Idle
+    }
+
+    fun consumeServerEdit(): SettingsMirror.Snapshot {
+        flushPending()
+        serverEdited = false
+        serverCommitRequested = false
+        return snapshot()
+    }
+
     fun onBaseUrlChange(value: String) {
+        serverChanged()
+        if (!ServerSafety.sameServer(baseUrl, value)) {
+            username = ""
+            password = ""
+            scheduleWrite(Config.KEY_USERNAME, "")
+            scheduleWrite(Config.KEY_PASSWORD, "")
+        }
         baseUrl = value
         scheduleWrite(Config.KEY_BASE_URL, value.trim())
     }
 
     fun onUsernameChange(value: String) {
+        serverChanged()
+        if (username.trim() != value.trim() && password.isNotEmpty()) {
+            password = ""
+            scheduleWrite(Config.KEY_PASSWORD, "")
+        }
         username = value
         scheduleWrite(Config.KEY_USERNAME, value.trim())
     }
 
     /** 密码不 trim：空格可能是口令的一部分 */
     fun onPasswordChange(value: String) {
+        serverChanged()
         password = value
         scheduleWrite(Config.KEY_PASSWORD, value)
     }
 
     fun onRemoteRootChange(value: String) {
+        serverChanged()
         remoteRoot = value
         scheduleWrite(Config.KEY_REMOTE_ROOT, value.trim().ifEmpty { Config.DEFAULT_REMOTE_ROOT })
     }
@@ -291,12 +330,13 @@ class SettingsModel : CoroutineScope {
      * 免得引擎 schema 里凭空长出一堆没人读的键。
      */
     fun snapshot(): SettingsMirror.Snapshot = SettingsMirror.Snapshot(
-        baseUrl = baseUrl,
-        username = username,
+        baseUrl = baseUrl.trim(),
+        username = username.trim(),
         password = password,
-        remoteRoot = remoteRoot,
+        remoteRoot = remoteRoot.trim().ifEmpty { Config.DEFAULT_REMOTE_ROOT },
         wifiOnly = wifiOnly,
         uploadConcurrency = concurrencyIndex + 1,
+        downloadConcurrency = downloadConcurrencyIndex + 1,
         maxUploadBytes = SIZE_CAP_VALUES[maxUploadBytesIndex.coerceIn(0, SIZE_CAP_VALUES.lastIndex)],
         autoDownload = autoDownload,
         trashSync = trashSyncEnabled,
@@ -477,7 +517,7 @@ class SettingsModel : CoroutineScope {
 
     fun testConnection() {
         val url = baseUrl.trim()
-        if (url.isEmpty()) {
+        if (!BackupMode.ready(url)) {
             testState = TestState.NeedUrl
             return
         }
@@ -490,7 +530,7 @@ class SettingsModel : CoroutineScope {
         val root = remoteRoot.trim().ifEmpty { Config.DEFAULT_REMOTE_ROOT }
         val client = WebDavClient(url, user, secret)
         launch(Dispatchers.IO) {
-            testState = try {
+            val result = try {
                 val code = client.probe("/")
                 if (code == 401 || code == 403) {
                     TestState.AuthFailed
@@ -503,7 +543,11 @@ class SettingsModel : CoroutineScope {
                 // 详情进日志，界面只给一句话，避免把堆栈或类名甩给用户
                 Logger.w("event=ui_test_failed target=" + Config.safeHost(url), t)
                 TestState.Failure(t.message ?: t.javaClass.simpleName)
+            } finally {
+                client.close()
             }
+            if (url == baseUrl.trim() && user == username.trim() && secret == password &&
+                root == remoteRoot.trim().ifEmpty { Config.DEFAULT_REMOTE_ROOT }) testState = result
         }
     }
 
@@ -524,7 +568,7 @@ class SettingsModel : CoroutineScope {
             return
         }
         val url = baseUrl.trim()
-        if (url.isEmpty()) {
+        if (!BackupMode.ready(url)) {
             remoteQuota = null
             return
         }
@@ -553,7 +597,7 @@ class SettingsModel : CoroutineScope {
                     Logger.d("event=ui_quota_close_failed detail=" + t.message)
                 }
             }
-            remoteQuota = quota
+            if (url == baseUrl.trim() && user == username.trim() && secret == password) remoteQuota = quota
         }
     }
 
@@ -581,20 +625,18 @@ class SettingsModel : CoroutineScope {
         } else {
             WebDavClient.joinPath(root, WebDavClient.monthDir(System.currentTimeMillis()))
         }
-        val probe = WebDavClient.joinPath(dir, PROBE_NAME)
         return try {
-            client.putBytes(probe, PROBE_NAME.toByteArray())
+            ServerSafety.probe(dir, { path, bytes -> client.putBytes(path, bytes) }) { path ->
+                try {
+                    client.delete(path)
+                } catch (t: Throwable) {
+                    Logger.w("event=ui_probe_cleanup_failed", t)
+                }
+            }
             TestState.Success
         } catch (t: Throwable) {
             Logger.w("event=ui_write_probe_failed", t)
             TestState.NotWritable(t.message ?: t.javaClass.simpleName)
-        } finally {
-            try {
-                client.delete(probe)
-            } catch (t: Throwable) {
-                // 删不掉只是留了个探针文件，不影响"可写入"这个结论
-                Logger.w("event=ui_probe_cleanup_failed", t)
-            }
         }
     }
 
@@ -608,9 +650,10 @@ class SettingsModel : CoroutineScope {
         }
         val snapshot = HashMap(pendingValues)
         pendingValues.clear()
-        pendingJobs.values.forEach { it.cancel() }
-        pendingJobs.clear()
-        snapshot.forEach { (key, value) -> writeNow(key, value) }
+        pendingJob?.cancel()
+        pendingJob = null
+        // Publish endpoint and credentials in one edit, including when leaving mid-debounce.
+        writeBatch(snapshot)
     }
 
     fun dispose() {
@@ -796,16 +839,17 @@ class SettingsModel : CoroutineScope {
 
     private fun scheduleWrite(key: String, value: Any) {
         pendingValues[key] = value
-        pendingJobs.remove(key)?.cancel()
-        pendingJobs[key] = launch {
+        pendingJob?.cancel()
+        pendingJob = launch {
             delay(DEBOUNCE_MS)
-            val latest = pendingValues.remove(key) ?: return@launch
-            pendingJobs.remove(key)
-            writeNow(key, latest)
+            pendingJob = null
+            flushPending()
         }
     }
 
-    private fun writeNow(key: String, value: Any) {
+    private fun writeNow(key: String, value: Any) = writeBatch(mapOf(key to value))
+
+    private fun writeBatch(values: Map<String, Any>) {
         val target = prefs
         if (target == null) {
             writeFailed = true
@@ -813,17 +857,19 @@ class SettingsModel : CoroutineScope {
         }
         try {
             val editor = target.edit()
-            when (value) {
-                is String -> editor.putString(key, value)
-                is Boolean -> editor.putBoolean(key, value)
-                is Int -> editor.putInt(key, value)
-                is Long -> editor.putLong(key, value)
+            for ((key, value) in values) {
+                when (value) {
+                    is String -> editor.putString(key, value)
+                    is Boolean -> editor.putBoolean(key, value)
+                    is Int -> editor.putInt(key, value)
+                    is Long -> editor.putLong(key, value)
+                }
             }
             editor.apply()
             writeFailed = false
         } catch (t: Throwable) {
             writeFailed = true
-            Logger.w("event=ui_write_failed key=$key", t)
+            Logger.w("event=ui_write_failed keys=${values.keys}", t)
         }
     }
 
@@ -967,7 +1013,6 @@ class SettingsModel : CoroutineScope {
         private var autoTakeoverAttempted = false
 
         private const val DEBOUNCE_MS = 500L
-        private const val PROBE_NAME = ".migallerysync_probe"
 
         private fun modeIndexOf(value: String?): Int {
             val index = MODE_VALUES.indexOf(value)

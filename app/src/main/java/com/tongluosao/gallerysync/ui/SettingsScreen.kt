@@ -31,9 +31,11 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.tongluosao.gallerysync.R
 import com.tongluosao.gallerysync.core.Config
+import com.tongluosao.gallerysync.core.BackupMode
 import com.tongluosao.gallerysync.core.NativeControlAction
 import com.tongluosao.gallerysync.core.NativeStatusRepository
 import com.tongluosao.gallerysync.core.RootSelfCheck
@@ -85,8 +87,28 @@ internal fun SettingsContent(
     engine: EngineConfigModel,
     mirror: NativeMirrorModel,
     backend: DeviceBackend,
+    mediaPermission: Boolean,
+    onRequestMediaPermission: () -> Unit,
     onOpen: (Screen) -> Unit
 ) {
+    if (screen == Screen.ALBUMS) {
+        // 相册选择页自己管理列表与缩略图，不嵌套进通用 LazyColumn
+        val direction = LocalLayoutDirection.current
+        AlbumPickerContent(
+            mirror = mirror,
+            native = backend.isNative,
+            mediaPermission = mediaPermission,
+            onRequestMediaPermission = onRequestMediaPermission,
+            modifier = Modifier.imePadding().nestedScroll(scrollBehavior.nestedScrollConnection),
+            contentPadding = PaddingValues(
+                start = innerPadding.calculateStartPadding(direction),
+                end = innerPadding.calculateEndPadding(direction),
+                top = innerPadding.calculateTopPadding() + SectionGap,
+                bottom = innerPadding.calculateBottomPadding() + BottomSpace
+            )
+        )
+        return
+    }
     LaunchedEffect(model.ready) {
         if (model.ready) model.autoTakeoverOnce()
     }
@@ -112,11 +134,16 @@ internal fun SettingsContent(
         }
         when (screen) {
             Screen.HOME -> item(key = "home") { SettingsHome(model, mirror, backend, onOpen) }
-            Screen.ADVANCED -> item {
-                AdvancedSettings(mirror, backend, repository, onOpen)
+            Screen.ADVANCED -> {
+                item(key = "advanced") { AdvancedSettings(mirror, backend, repository, onOpen, model.backupEnabled) }
             }
             Screen.ENGINE -> item { EngineConfigCard(engine) }
-            Screen.RESTORE -> item { RestoreCard(restore, repository.state.collectAsState().value) }
+            Screen.RESTORE -> item {
+                RestoreCard(restore, repository.state.collectAsState().value)
+                if (backend.isNative && restore.saveState == RestoreModel.SaveState.Saved) {
+                    ApplySettingsButton(R.string.native_restart, mirror::restartGallery)
+                }
+            }
             Screen.DIAGNOSTICS -> {
                 item {
                     Card(modifier = Modifier.padding(horizontal = ScreenMargin)) {
@@ -155,7 +182,13 @@ internal fun SettingsContent(
             }
             // 服务器页有自己的骨架（连接概况卡 + 两张分组表单卡 + 整宽主按钮），
             // 不再走 PageContent 的通用分段渲染
-            Screen.SERVER -> item(key = "server") { ServerPage(model) }
+            Screen.SERVER -> item(key = "server") {
+                ServerPage(model)
+                if (backend.isNative) {
+                    HintLine(stringResource(R.string.native_server_hint))
+                    MirrorStatusHint(mirror)
+                }
+            }
             Screen.SPACE -> item(key = "space") {
                 Column(verticalArrangement = Arrangement.spacedBy(BlockGap)) {
                     PageContent(SettingsPage.SPACE, model)
@@ -165,7 +198,9 @@ internal fun SettingsContent(
                 }
             }
             Screen.TRANSFERS, Screen.SLIM -> error("Unexpected settings destination: $screen")
-            else -> item(key = screen.name) { PageContent(requireNotNull(screen.settings), model) }
+            else -> item(key = screen.name) {
+                PageContent(requireNotNull(screen.settings), model, mirror, backend)
+            }
         }
     }
 }
@@ -201,7 +236,7 @@ private fun SettingsHome(
                 checked = model.backupEnabled,
                 onCheckedChange = { enabled ->
                     model.onBackupEnabledChange(enabled)
-                    mirrorAfterPrefs(mirror, model, backend)
+                    if (native) mirror.sync(model.snapshot(), backupChanged = true)
                 },
                 title = stringResource(R.string.label_backup_enabled),
                 summary = stringResource(R.string.summary_backup_enabled)
@@ -238,7 +273,25 @@ private fun SettingsHome(
                 summary = R.string.summary_preview_only,
                 enabled = native
             )
-            MirrorStatusHint(mirror)
+            if (native) {
+                val restoring = mirror.bool(SettingsMirror.SECTION_RESTORE, SettingsMirror.KEY_ENABLED)
+                val configured = BackupMode.ready(model.baseUrl)
+                when {
+                    restoring && model.backupEnabled -> HintLine(stringResource(R.string.native_restore_busy))
+                    !configured -> HintLine(stringResource(R.string.native_setup_hint))
+                    model.ready && mirror.available && model.backupEnabled &&
+                        (mirror.document?.get("mode") != "upload" || !mirror.bool("scan", "enabled")) -> {
+                        HintLine(stringResource(R.string.native_backup_paused), error = true)
+                        ApplySettingsButton(R.string.native_apply_backup,
+                            onClick = { mirror.sync(model.snapshot(), backupChanged = true) })
+                    }
+                }
+                MirrorStatusHint(mirror)
+            }
+            NavRow(
+                MiuixIcons.Symbol.Photos, Screen.ALBUMS,
+                stringResource(R.string.nav_albums_summary), onOpen
+            )
             NavRow(MiuixIcons.Symbol.Refresh, Screen.SYNC, syncSummary(model), onOpen)
             NavRow(
                 MiuixIcons.Symbol.Download, Screen.TRANSFERS,
@@ -300,13 +353,17 @@ private fun AdvancedSettings(
     mirror: NativeMirrorModel,
     backend: DeviceBackend,
     repository: NativeStatusRepository,
-    onOpen: (Screen) -> Unit
+    onOpen: (Screen) -> Unit,
+    backupEnabled: Boolean
 ) {
     val native = backend.isNative
     Column(verticalArrangement = Arrangement.spacedBy(SectionGap)) {
-        NativeEngineCard(repository)
-        CapabilityCard(repository.state.collectAsState().value)
         SettingsGroup(R.string.group_advanced) {
+            NavRow(
+                MiuixIcons.Symbol.Tune, Screen.MAINTENANCE,
+                stringResource(if (native) R.string.maintenance_native_summary else R.string.maintenance_java_summary),
+                onOpen
+            )
             NavRow(MiuixIcons.Symbol.Processor, Screen.ENGINE, stringResource(R.string.nav_engine), onOpen)
             NavRow(MiuixIcons.Symbol.Download, Screen.QUEUE, stringResource(R.string.nav_queue), onOpen)
             NavRow(
@@ -317,11 +374,13 @@ private fun AdvancedSettings(
                 MiuixIcons.Symbol.DigitalStatistics, Screen.DIAGNOSTICS,
                 stringResource(R.string.nav_diagnostics), onOpen
             )
-            NavRow(
-                MiuixIcons.Symbol.Tune, Screen.MAINTENANCE,
-                stringResource(R.string.page_maintenance), onOpen
-            )
         }
+        NativeEngineCard(repository)
+        if (native && backupEnabled && BackupMode.restoring(repository.state.collectAsState().value.status?.mode)) {
+            HintLine(stringResource(R.string.native_restore_busy), error = true)
+        }
+        if (native) MirrorStatusHint(mirror)
+        CapabilityCard(repository.state.collectAsState().value)
         SettingsGroup(R.string.group_debug) {
             MirroredSwitch(
                 mirror = mirror,
@@ -349,21 +408,12 @@ private fun AdvancedSettings(
             )
             MirroredSwitch(
                 mirror = mirror,
-                section = SettingsMirror.SECTION_P31,
-                key = SettingsMirror.KEY_DRY_RUN,
-                title = R.string.label_p3_dry_run,
-                summary = R.string.summary_p3_dry_run,
-                enabled = native
-            )
-            MirroredSwitch(
-                mirror = mirror,
                 section = SettingsMirror.SECTION_P33,
                 key = SettingsMirror.KEY_ENABLED,
                 title = R.string.label_p3_video,
                 summary = R.string.summary_p3_video,
                 enabled = native
             )
-            MirrorStatusHint(mirror)
             HintLine(
                 stringResource(
                     if (native) R.string.adv_debug_hint else R.string.adv_debug_native_only
@@ -375,7 +425,7 @@ private fun AdvancedSettings(
 }
 
 /**
- * 直接落在 config.json 里的开关（删除同步、换机仅下预览图、空间优化、P2.5/P2.6/P3）。
+ * 直接落在 config.json 里的开关（删除同步、下载时自动优化照片、空间优化、P2.5/P2.6/P3）。
  *
  * <p>值从 [NativeMirrorModel] 的文档快照读，拨动后"读整份 → 改这个键 → 写回"。LEGACY 下
  * 不隐藏：开关灰着 + 一句本机由相册自带流程处理，比"这行凭空消失"诚实。
@@ -408,6 +458,9 @@ private fun MirrorStatusHint(mirror: NativeMirrorModel) {
     val reason = (state as? NativeMirrorModel.SaveState.Failed)?.reason ?: mirror.reason
     if (reason != null) {
         HintLine(stringResource(R.string.mirror_save_failed, reason), error = true)
+    } else if (state == NativeMirrorModel.SaveState.Saved) {
+        HintLine(stringResource(R.string.engine_cfg_saved))
+        ApplySettingsButton(R.string.native_restart, mirror::restartGallery)
     }
 }
 
@@ -490,10 +543,17 @@ private fun maintenanceSummary(model: SettingsModel): String = stringResource(
 
 /** 长设置页按用途拆卡，仍由 SettingsPage 统一声明配置归属和顺序。 */
 @Composable
-private fun PageContent(page: SettingsPage, model: SettingsModel) {
+private fun PageContent(
+    page: SettingsPage,
+    model: SettingsModel,
+    mirror: NativeMirrorModel? = null,
+    backend: DeviceBackend? = null
+) {
     val focusManager = LocalFocusManager.current
     Column(verticalArrangement = Arrangement.spacedBy(BlockGap)) {
-        for (run in runsOf(page.items)) {
+        val runs = runsOf(page.items)
+        val visible = if (page == SettingsPage.MAINTENANCE) runs.sortedBy { it.kind != ItemKind.ACTION } else runs
+        for (run in visible) {
             when (run.kind) {
                 // 目前没有哪一页还留着裸输入框（服务器页自己排卡），保留这条通路只是
                 // 为了让"以后往某页加一个输入框"不必再动渲染代码：照样进一张分组卡
@@ -502,7 +562,9 @@ private fun PageContent(page: SettingsPage, model: SettingsModel) {
                 }
                 ItemKind.ACTION -> Column(verticalArrangement = Arrangement.spacedBy(HintGap)) {
                     SmallTitle(text = stringResource(R.string.section_maintenance))
-                    run.ids.forEach { ActionItem(it, model) }
+                    run.ids.sortedBy { it != SettingId.RESET_UPLOADED }.forEach {
+                        ActionItem(it, model, mirror?.takeIf { backend?.isNative == true })
+                    }
                 }
                 ItemKind.PREFERENCE -> {
                     val groups = run.ids.groupBy { id ->
@@ -518,7 +580,7 @@ private fun PageContent(page: SettingsPage, model: SettingsModel) {
                         }
                     }
                     groups.forEach { (title, ids) ->
-                        SettingsGroup(title) { ids.forEach { PrefItem(it, model) } }
+                        SettingsGroup(title) { ids.forEach { PrefItem(it, model, mirror, backend) } }
                     }
                 }
             }
@@ -532,13 +594,21 @@ private fun PageContent(page: SettingsPage, model: SettingsModel) {
  * <p>对服务器页可见：目录结构那一行要和远端根目录同处一张卡，因此由 [ServerPage] 直接调用。
  */
 @Composable
-internal fun PrefItem(id: String, model: SettingsModel) {
+internal fun PrefItem(
+    id: String,
+    model: SettingsModel,
+    mirror: NativeMirrorModel? = null,
+    backend: DeviceBackend? = null
+) {
     when (id) {
         // 备份模式不再有独立下拉：首页的"自动备份到云端"就是它（开 = replace、关 = off）。
         // 保留原有落盘值，所以历史上选过"双写"的机器仍然按双写跑。
         SettingId.WIFI_ONLY -> SwitchPreference(
             checked = model.wifiOnly,
-            onCheckedChange = model::onWifiOnlyChange,
+            onCheckedChange = {
+                model.onWifiOnlyChange(it)
+                if (backend?.isNative == true) mirror?.sync(model.snapshot())
+            },
             title = stringResource(R.string.label_wifi_only),
             summary = stringResource(R.string.summary_wifi_only)
         )
@@ -592,7 +662,10 @@ internal fun PrefItem(id: String, model: SettingsModel) {
             max = Config.MAX_UPLOAD_CONCURRENCY,
             title = stringResource(R.string.label_upload_concurrency),
             summary = stringResource(R.string.summary_upload_concurrency),
-            onChange = model::onConcurrencyChange
+            onChange = { index ->
+                model.onConcurrencyChange(index)
+                if (backend?.isNative == true) mirror?.sync(model.snapshot())
+            }
         )
 
         SettingId.DOWNLOAD_CONCURRENCY -> ConcurrencySlider(
@@ -600,7 +673,10 @@ internal fun PrefItem(id: String, model: SettingsModel) {
             max = Config.MAX_DOWNLOAD_CONCURRENCY,
             title = stringResource(R.string.label_download_concurrency),
             summary = stringResource(R.string.summary_download_concurrency),
-            onChange = model::onDownloadConcurrencyChange
+            onChange = { index ->
+                model.onDownloadConcurrencyChange(index)
+                if (backend?.isNative == true) mirror?.sync(model.snapshot())
+            }
         )
 
         SettingId.MAX_UPLOAD_BYTES -> OverlayDropdownPreference(
@@ -614,7 +690,10 @@ internal fun PrefItem(id: String, model: SettingsModel) {
             selectedIndex = model.maxUploadBytesIndex,
             title = stringResource(R.string.label_max_upload_bytes),
             summary = stringResource(R.string.summary_max_upload_bytes),
-            onSelectedIndexChange = model::onMaxUploadBytesChange
+            onSelectedIndexChange = {
+                model.onMaxUploadBytesChange(it)
+                if (backend?.isNative == true) mirror?.sync(model.snapshot())
+            }
         )
 
         SettingId.PRESERVE_METADATA -> SwitchPreference(
@@ -717,10 +796,10 @@ private fun ConcurrencySlider(
  * 也不像这一页的一员。
  */
 @Composable
-private fun ActionItem(id: String, model: SettingsModel) {
+private fun ActionItem(id: String, model: SettingsModel, mirror: NativeMirrorModel?) {
     when (id) {
         SettingId.TAKEOVER_NOW -> TakeoverAction(model)
-        SettingId.RESET_UPLOADED -> ResetUploadedAction(model)
+        SettingId.RESET_UPLOADED -> ResetUploadedAction(model, mirror)
         else -> error("没有为 $id 定义动作项")
     }
 }
@@ -759,7 +838,8 @@ private fun TakeoverAction(model: SettingsModel) {
  * 所以标题用告警色的 [BasicComponent]，还要过一次确认框。
  */
 @Composable
-private fun ResetUploadedAction(model: SettingsModel) {
+private fun ResetUploadedAction(model: SettingsModel, mirror: NativeMirrorModel?) {
+    val native = mirror != null
     var confirming by remember { mutableStateOf(false) }
     val spec = resetResult(model.resetState)
     val dismiss = model::dismissResetResult
@@ -771,27 +851,29 @@ private fun ResetUploadedAction(model: SettingsModel) {
     Column(verticalArrangement = Arrangement.spacedBy(HintGap)) {
         Card(modifier = Modifier.padding(horizontal = ScreenMargin)) {
             BasicComponent(
-                title = stringResource(R.string.action_reset_uploaded),
+                title = stringResource(if (native) R.string.native_recheck else R.string.action_reset_uploaded),
                 titleColor = BasicComponentDefaults.titleColor(
-                    color = MiuixTheme.colorScheme.error
+                    color = if (native) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.error
                 ),
-                summary = stringResource(R.string.summary_reset_uploaded),
-                enabled = model.ready && model.isReplaceMode && model.resetState !is ResetState.Running,
+                summary = stringResource(if (native) R.string.native_recheck_hint else R.string.summary_reset_uploaded),
+                enabled = if (mirror != null) mirror.available && mirror.saveState != NativeMirrorModel.SaveState.Saving
+                    else model.ready && model.isReplaceMode && model.resetState !is ResetState.Running,
                 onClick = { confirming = true },
                 bottomAction = result
             )
         }
         // 替换模式下相册的"已上传"标记归模块管，重置才有意义；别的模式下相册自己
         // 还在跟小米云打交道，替它重置等于打乱它自己的账
-        if (!model.isReplaceMode) {
+        if (mirror != null) MirrorStatusHint(mirror)
+        else if (!model.isReplaceMode) {
             HintLine(stringResource(R.string.warn_reset_needs_replace), error = true)
         }
     }
 
     WindowDialog(
         show = confirming,
-        title = stringResource(R.string.dialog_reset_title),
-        summary = stringResource(R.string.dialog_reset_summary),
+        title = stringResource(if (native) R.string.native_recheck else R.string.dialog_reset_title),
+        summary = stringResource(if (native) R.string.native_recheck_hint else R.string.dialog_reset_summary),
         onDismissRequest = { confirming = false },
         content = {
             val dismissState = LocalDismissState.current
@@ -805,7 +887,7 @@ private fun ResetUploadedAction(model: SettingsModel) {
                 TextButton(
                     text = stringResource(R.string.action_reset_confirm),
                     onClick = {
-                        model.resetUploaded()
+                        if (mirror != null) mirror.recheck() else model.resetUploaded()
                         dismissState?.invoke()
                     },
                     modifier = Modifier.weight(1f),
@@ -961,10 +1043,19 @@ private fun RootSelfCheckCard() {
 }
 
 @Composable
-internal fun HintLine(text: String, error: Boolean = false) {
+private fun ApplySettingsButton(label: Int, onClick: () -> Unit) {
+    TextButton(
+        text = stringResource(label),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = ContentInset, vertical = HintGap),
+        onClick = onClick
+    )
+}
+
+@Composable
+internal fun HintLine(text: String, error: Boolean = false, inset: Dp = ContentInset) {
     Text(
         text = text,
-        modifier = Modifier.padding(horizontal = HintMargin),
+        modifier = Modifier.padding(horizontal = inset, vertical = 4.dp),
         style = MiuixTheme.textStyles.body2,
         color = if (error) {
             MiuixTheme.colorScheme.error

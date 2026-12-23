@@ -1,9 +1,8 @@
 package com.tongluosao.gallerysync.ui
 
-import androidx.compose.foundation.background
+import top.yukonga.miuix.kmp.basic.Badge
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -12,7 +11,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
@@ -191,11 +189,7 @@ private fun OverviewBadge(status: ServerOverview.Status) {
             ServerOverview.Status.FAILED -> R.string.server_badge_failed
         }
     )
-    Box(
-        modifier = Modifier
-            .background(color.copy(alpha = 0.13f), RoundedCornerShape(percent = 50))
-            .padding(horizontal = 10.dp, vertical = 4.dp)
-    ) {
+    Badge(containerColor = color.copy(alpha = 0.13f), contentColor = color) {
         Text(text = label, style = MiuixTheme.textStyles.footnote2, color = color)
     }
 }
@@ -223,7 +217,7 @@ internal fun FormField(id: String, model: SettingsModel, focusManager: FocusMana
             masked = spec.masked,
             modifier = Modifier.fillMaxWidth()
         )
-        spec.hint?.let { HintLine(stringResource(it)) }
+        spec.hint?.let { HintLine(stringResource(it), inset = 0.dp) }
     }
 }
 

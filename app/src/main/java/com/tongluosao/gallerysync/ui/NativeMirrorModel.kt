@@ -4,7 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.tongluosao.gallerysync.core.NativeConfigStore
-import com.tongluosao.gallerysync.core.NativeJsonWriter
+import com.tongluosao.gallerysync.core.SuRootShell
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -66,21 +66,43 @@ class NativeMirrorModel(
 
     fun string(section: String, key: String): String? = SettingsMirror.string(document, section, key)
 
-    /** 首次进入时读一遍：只为把开关的初值摆对，不写 */
-    fun load() {
+    fun load(snapshot: SettingsMirror.Snapshot? = null) {
+        mutate(loading = true) { base ->
+            if (snapshot == null) base else SettingsMirror.initialize(base, snapshot)
+        }
+    }
+
+    fun saveServer(snapshot: SettingsMirror.Snapshot) = mutate { SettingsMirror.serverEdit(it, snapshot) }
+
+    fun recheck() = mutate { SettingsMirror.recheck(it) }
+
+    /** User-triggered only. A running gallery reads the config only at startup. */
+    fun restartGallery() {
         scope.launch {
-            val read = withContext(io) { store.read() }
-            doc = when (read) {
-                is NativeConfigStore.Read.Present -> Doc.Ready(read.document)
-                NativeConfigStore.Read.Missing -> Doc.Ready(null)
-                is NativeConfigStore.Read.Unavailable -> Doc.Unavailable(read.reason)
+            mutex.withLock {
+                saveState = SaveState.Saving
+                val ok = withContext(io) {
+                    runCatching {
+                        SuRootShell().exec("am force-stop com.miui.gallery && " +
+                            "am start -n com.miui.gallery/.MainActivity").ok
+                    }.getOrDefault(false)
+                }
+                saveState = if (ok) SaveState.Idle else SaveState.Failed("restart_failed")
             }
         }
     }
 
     /** 备份与恢复那组开关一次落盘 */
-    fun sync(snapshot: SettingsMirror.Snapshot) {
-        mutate { base -> SettingsMirror.merge(base, snapshot) }
+    fun sync(snapshot: SettingsMirror.Snapshot, backupChanged: Boolean = false) {
+        mutate { base ->
+            if (backupChanged) SettingsMirror.merge(base, snapshot)
+            else SettingsMirror.updateOptions(base, snapshot)
+        }
+    }
+
+    /** 相册勾选：scan.albums 与 slim.albums 同步写入，上传与优化共用一份范围 */
+    fun saveAlbumScope(albums: List<String>) {
+        mutate { base -> SettingsMirror.mergeAlbumScope(base, albums) }
     }
 
     /** 单项开关（高级与调试里的 P2.5/P2.6/P3 调试开关） */
@@ -101,34 +123,28 @@ class NativeMirrorModel(
      * 统一的"读 → 改 → 写"：串行化（[mutex]）避免连点两下开关时两次读改写交错，
      * 后一次把前一次的新值盖回旧值。
      */
-    private fun mutate(edit: (Map<String, Any?>?) -> Map<String, Any?>) {
+    private fun mutate(
+        loading: Boolean = false,
+        edit: (Map<String, Any?>?) -> Map<String, Any?>?
+    ) {
         scope.launch {
-            saveState = SaveState.Saving
-            val state = mutex.withLock {
-                withContext(io) {
-                    when (val read = store.read()) {
-                        is NativeConfigStore.Read.Unavailable -> SaveState.Failed(read.reason)
-                        is NativeConfigStore.Read.Present -> write(edit(read.document))
-                        NativeConfigStore.Read.Missing -> write(edit(null))
+            mutex.withLock {
+                if (!loading) saveState = SaveState.Saving
+                var changed = false
+                val read = withContext(io) {
+                    store.update { base ->
+                        edit(base).also { changed = it != null && it != base }
                     }
                 }
-            }
-            saveState = state
-            if (state is SaveState.Saved) {
-                val read = withContext(io) { store.read() }
                 doc = when (read) {
                     is NativeConfigStore.Read.Present -> Doc.Ready(read.document)
                     NativeConfigStore.Read.Missing -> Doc.Ready(null)
                     is NativeConfigStore.Read.Unavailable -> Doc.Unavailable(read.reason)
                 }
+                if (read is NativeConfigStore.Read.Unavailable) saveState = SaveState.Failed(read.reason)
+                else if (!loading || changed) saveState = SaveState.Saved
+                else if (saveState is SaveState.Failed) saveState = SaveState.Idle
             }
         }
     }
-
-    /** 读阶段已经成功，写失败只报原因，绝不假装成功（也更不回写半截文档） */
-    private fun write(document: Map<String, Any?>): SaveState =
-        when (val result = store.write(NativeJsonWriter.encode(document))) {
-            NativeConfigStore.Write.Ok -> SaveState.Saved
-            is NativeConfigStore.Write.Failed -> SaveState.Failed(result.reason)
-        }
 }

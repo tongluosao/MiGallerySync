@@ -19,6 +19,7 @@ internal enum class Screen(val title: Int, val parent: Screen? = null, val setti
     SERVER(R.string.page_server, HOME, SettingsPage.SERVER),
     SYNC(R.string.page_sync, HOME, SettingsPage.SYNC),
     SPACE(R.string.page_space, HOME, SettingsPage.SPACE),
+    ALBUMS(R.string.page_albums, HOME),
     RESTORE(R.string.restore_card_title, HOME),
     NATIVE_SLIM(R.string.native_slim_title, HOME),
     ADVANCED(R.string.page_advanced, HOME),

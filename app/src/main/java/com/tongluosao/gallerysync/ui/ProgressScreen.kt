@@ -1,7 +1,10 @@
 package com.tongluosao.gallerysync.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,19 +20,24 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -60,7 +68,7 @@ import top.yukonga.miuix.kmp.utils.overScrollVertical
 private const val STALE_MS = 12_000L
 
 /** 行内缩略图的边长 */
-private val RowThumbSize = 40.dp
+private val RowThumbSize = 48.dp
 
 /** 行内缩略图的圆角 */
 private val RowThumbCorner = 6.dp
@@ -144,10 +152,12 @@ fun ProgressContent(
     var uploadExpanded by rememberSaveable { mutableStateOf(false) }
     var downloadExpanded by rememberSaveable { mutableStateOf(false) }
 
-    // 高度分配看"实际要画多少行"：原生队列的行数优先，否则按广播帧的任务数
-    val uploadCount = uploadLane?.rows?.size ?: uploadRows.size
-    val downloadCount = downloadLane?.rows?.size ?: downloadRows.size
-    val (uploadWeight, downloadWeight) = ProgressSections.blockWeights(uploadCount, downloadCount)
+    // 两侧都有任务时各占可用高度的一半；没有任务的一侧收起，让另一侧借用
+    // 它的高度（见 ProgressSections.blockWeights）。
+    val uploadTaskCount = uploadLane?.activeRows?.size ?: uploadRows.size
+    val downloadTaskCount = downloadLane?.activeRows?.size ?: downloadRows.size
+    val (uploadWeight, downloadWeight) =
+        ProgressSections.blockWeights(uploadTaskCount, downloadTaskCount)
     val direction = LocalLayoutDirection.current
     Column(
         modifier = Modifier
@@ -209,9 +219,9 @@ fun ProgressContent(
             } else {
                 null
             },
-            // 没内容就不参与分配高度：空区块按内容高，另一边拿走剩下的空间
-            modifier = if (uploadCount == 0) Modifier else Modifier.weight(uploadWeight),
-            nativeLane = uploadLane
+            modifier = if (uploadWeight > 0f) Modifier.weight(uploadWeight) else Modifier,
+            nativeLane = uploadLane,
+            nativeSubtitle = stringResource(R.string.progress_upload_subtitle)
         )
         ProgressBlock(
             title = stringResource(R.string.progress_download_section),
@@ -224,8 +234,9 @@ fun ProgressContent(
             expanded = downloadExpanded,
             onToggleExpanded = { downloadExpanded = !downloadExpanded },
             footerNote = null,
-            modifier = if (downloadCount == 0) Modifier else Modifier.weight(downloadWeight),
+            modifier = if (downloadWeight > 0f) Modifier.weight(downloadWeight) else Modifier,
             nativeLane = downloadLane,
+            nativeSubtitle = stringResource(R.string.progress_download_subtitle),
             // 原生下载队列的控制按钮挂在下载汇总卡里：暂停/恢复/重试失败项/立即下载
             nativeActions = if (downloadLane != null && nativeView.enabled) {
                 {
@@ -270,19 +281,23 @@ private fun ProgressBlock(
     footerNote: String?,
     modifier: Modifier = Modifier,
     nativeLane: NativeDownloads.LaneView? = null,
+    /** 原生车道卡的小字说明（由页面传资源文案） */
+    nativeSubtitle: String? = null,
     /** 汇总卡里的额外控件（下载车道的暂停/恢复/重试/立即下载） */
     nativeActions: (@Composable () -> Unit)? = null
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
-        SmallTitle(text = title)
         if (nativeLane != null) {
             NativeBlock(
                 lane = nativeLane,
                 emptyText = emptyText,
-                actions = nativeActions
+                actions = nativeActions,
+                title = title,
+                subtitle = nativeSubtitle
             )
             return@Column
         }
+        SmallTitle(text = title)
         val fold = ProgressSections.fold(rows, expanded)
         // 一条数据都没有时整张汇总卡都不出现：半屏一张"已完成 0 / 0 项 · 0%"的卡片
         // 就是用户说的那种无意义空态，那时只有下面那句"暂无进行中的…"
@@ -342,30 +357,81 @@ private fun ProgressBlock(
     }
 }
 
+/** 钉顶检查的输入：是否已在顶部、是否应钉顶、用户/程序是否正在滚动。 */
+private data class TopPinSignal(val atTop: Boolean, val pinned: Boolean, val scrolling: Boolean)
+
 /**
- * 原生队列版的一块：总览卡（总进度条 + 已完成/总数 + 实时速度 + 下载控制） + 每张图一行。
+ * 原生队列版的一块：带标题的着色汇总卡（总进度条 + 已完成/总数 + 实时速度 + 下载控制）
+ * + 逐项列表。
  *
- * <p>行不折叠：原生 {@code items[]} 只报最近 N 条，本来就是短的；再叠一层折叠
- * 会让"重试失败项"和列表里的失败行对不上号。
+ * <p>首屏只铺真实进行中的行和 [NativeDownloads.TRANSFER_WAITING_PEEK] 个等待/失败行；
+ * 列表底部有"下滑加载更多"哨兵，滚到底才每次追加 [NativeDownloads.TRANSFER_PAGE_SIZE] 行。
+ * 已完成/跳过/后处理/已隔离的行始终不出现，汇总卡仍用完整计数算总进度。
  */
 @Composable
 private fun ColumnScope.NativeBlock(
     lane: NativeDownloads.LaneView,
     emptyText: String,
+    title: String? = null,
+    subtitle: String? = null,
     actions: (@Composable () -> Unit)? = null
 ) {
-    if (lane.hasTotals || lane.rows.isNotEmpty()) {
-        NativeLaneSummaryCard(
-            lane = lane,
-            speedBps = lane.speedBps,
-            actions = actions
-        )
+    val rows = lane.activeRows
+    var extraPages by rememberSaveable(lane.lane.name) { mutableIntStateOf(0) }
+    var userScrolled by rememberSaveable(lane.lane.name) { mutableStateOf(false) }
+    // 用户停在顶部时始终钉在第 0 项：活跃行/等待行重排插入到前面时，
+    // LazyColumn 默认会锚定旧首项（index 变成 >0）导致顶部离开视口。
+    var pinnedToTop by rememberSaveable(lane.lane.name) { mutableStateOf(true) }
+    val listState = rememberLazyListState()
+    val dragging by listState.interactionSource.collectIsDraggedAsState()
+    val initial = NativeDownloads.initialVisibleCount(rows)
+    val visibleCount = NativeDownloads.visibleCount(rows.size, initial, extraPages)
+    // 初始帧哨兵可能已经落在可视区（尾部只剩很少内容时）。必须等用户真的
+    // 拖动过列表才允许懒加载，否则首屏会被自动追加一整页，又回到"几十条
+    // 等待项挤在页面里"的老问题。数据重排本身不能算成用户滚动。
+    LaunchedEffect(listState, dragging) {
+        if (!dragging) return@LaunchedEffect
+        snapshotFlow {
+            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0
+        }.collect { moved ->
+            if (moved) {
+                pinnedToTop = false
+                userScrolled = true
+            }
+        }
     }
-    if (lane.rows.isEmpty()) {
+    // 滑回顶部后重新进入"钉顶"状态。
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+        }.collect { atTop -> if (atTop) pinnedToTop = true }
+    }
+    // 数据刷新/重排后的布局调整（非滚动进行中）把钉顶列表拉回真正的顶部；
+    // 用户正在拖动或已向下滚动时不抢滚动位置。
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            val top = listState.firstVisibleItemIndex == 0 &&
+                listState.firstVisibleItemScrollOffset == 0
+            TopPinSignal(atTop = top, pinned = pinnedToTop, scrolling = listState.isScrollInProgress)
+        }.collect { signal ->
+            if (signal.pinned && !signal.scrolling && !signal.atTop) {
+                listState.scrollToItem(0)
+            }
+        }
+    }
+    NativeLaneSummaryCard(
+        lane = lane,
+        speedBps = lane.speedBps,
+        actions = actions,
+        title = title,
+        subtitle = subtitle
+    )
+    if (rows.isEmpty()) {
         EmptyLine(emptyText)
         return
     }
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .weight(1f)
             .fillMaxWidth()
@@ -374,14 +440,38 @@ private fun ColumnScope.NativeBlock(
         verticalArrangement = Arrangement.spacedBy(BlockGap)
     ) {
         items(
-            lane.rows,
-            key = { it.pathHash + ":" + (it.state ?: "") + ":" + (it.updatedAt ?: 0L) }
+            rows.take(visibleCount),
+            // 稳定 key：进度/状态刷新不重建行，避免列表锚点漂移与动画遮挡。
+            key = { it.pathHash }
         ) { row ->
             NativeTransferRow(
                 row = row,
-                lane = lane.lane,
                 modifier = Modifier.animateItem()
             )
+        }
+        if (visibleCount < rows.size) {
+            item(key = "load_more") {
+                // 哨兵进入可视区才追加一页；追加后哨兵被新行推离屏幕，滚动到底再继续。
+                LaunchedEffect(visibleCount, rows.size, userScrolled) {
+                    if (userScrolled) extraPages += 1
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { extraPages += 1 }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.native_dl_load_more,
+                            rows.size - visibleCount
+                        ),
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                    )
+                }
+            }
         }
     }
 }
@@ -577,16 +667,20 @@ private fun taskSpeedText(task: ProgressTask, speedBytesPerSecond: Long): String
 }
 
 /**
- * 行内缩略图。没有权限或解码失败时退回占位底 —— 进度动画不依赖图片，
- * 所以读不到图不该让整行塌掉。
+ * 行内缩略图：48dp 圆角小图 + 视频播放角标。
+ *
+ * <p>照片取本地小尺寸解码，视频取首帧；没有权限、本地文件还没落盘或解码失败时
+ * 退回图片/视频占位图标。进度动画不依赖图片，所以读不到图不该让整行塌掉。
  */
 @Composable
-private fun RowThumbnail(path: String, video: Boolean, permissionGranted: Boolean) {
+internal fun RowThumbnail(path: String?, video: Boolean, permissionGranted: Boolean) {
     val thumbnail = rememberThumbnail(path, video, permissionGranted)
     Box(
         modifier = Modifier
             .size(RowThumbSize)
             .clip(RoundedCornerShape(RowThumbCorner))
+            .background(MiuixTheme.colorScheme.surfaceContainer),
+        contentAlignment = Alignment.Center
     ) {
         if (thumbnail != null) {
             Image(
@@ -596,29 +690,85 @@ private fun RowThumbnail(path: String, video: Boolean, permissionGranted: Boolea
                 modifier = Modifier.fillMaxSize()
             )
         } else {
-            Box(
+            ThumbnailPlaceholder(video)
+        }
+        if (video) {
+            VideoPlayBadge(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .background(MiuixTheme.colorScheme.surfaceContainer)
+                    .align(Alignment.BottomEnd)
+                    .padding(2.dp)
             )
         }
     }
 }
 
+/** 没有本地文件时的占位：照片画山景，视频画播放三角，一眼能分出类型 */
+@Composable
+private fun ThumbnailPlaceholder(video: Boolean) {
+    val color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+    Canvas(modifier = Modifier.size(20.dp)) {
+        val w = size.width
+        val h = size.height
+        if (video) {
+            val triangle = Path().apply {
+                moveTo(w * 0.34f, h * 0.24f)
+                lineTo(w * 0.76f, h * 0.5f)
+                lineTo(w * 0.34f, h * 0.76f)
+                close()
+            }
+            drawPath(triangle, color.copy(alpha = 0.7f))
+        } else {
+            drawCircle(
+                color = color.copy(alpha = 0.7f),
+                radius = w * 0.11f,
+                center = androidx.compose.ui.geometry.Offset(w * 0.3f, h * 0.3f)
+            )
+            val mountain = Path().apply {
+                moveTo(w * 0.1f, h * 0.78f)
+                lineTo(w * 0.38f, h * 0.44f)
+                lineTo(w * 0.56f, h * 0.64f)
+                lineTo(w * 0.7f, h * 0.5f)
+                lineTo(w * 0.9f, h * 0.78f)
+                close()
+            }
+            drawPath(mountain, color.copy(alpha = 0.5f))
+        }
+    }
+}
+
+/** 视频角标：半透明黑底 + 白色播放三角，尺寸小到不遮住首帧主体 */
+@Composable
+private fun VideoPlayBadge(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier.size(14.dp)) {
+        drawCircle(color = Color.Black.copy(alpha = 0.55f))
+        val triangle = Path().apply {
+            moveTo(size.width * 0.38f, size.height * 0.3f)
+            lineTo(size.width * 0.72f, size.height * 0.5f)
+            lineTo(size.width * 0.38f, size.height * 0.7f)
+            close()
+        }
+        drawPath(triangle, Color.White)
+    }
+}
+
 /**
- * 缩略图。没有权限或解码失败时返回 null，行里退回占位底 —— 进度条不依赖图片，
- * 所以读不到图不该让整页变成空白。
+ * 缩略图。没有权限、路径为空或解码失败时返回 null，行里退回占位图标 ——
+ * 进度条不依赖图片，所以读不到图不该让整页变成空白。
  */
 @Composable
 private fun rememberThumbnail(
-    path: String,
+    path: String?,
     video: Boolean,
     enabled: Boolean,
     targetPx: Int = ThumbnailLoader.ROW_PX
 ): ImageBitmap? {
     var bitmap by remember(path, targetPx) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(path, enabled, targetPx) {
-        bitmap = if (enabled) ThumbnailLoader.load(path, video, targetPx) else null
+        bitmap = if (enabled && path != null) {
+            ThumbnailLoader.load(path, video, targetPx)
+        } else {
+            null
+        }
     }
     return bitmap
 }

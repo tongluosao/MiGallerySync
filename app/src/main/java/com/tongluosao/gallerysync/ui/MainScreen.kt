@@ -39,9 +39,6 @@ import top.yukonga.miuix.kmp.icon.symbol.Refresh
 import top.yukonga.miuix.kmp.icon.symbol.Settings
 import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.symbol.toImageVector
-import top.yukonga.miuix.kmp.theme.ColorSchemeMode
-import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.theme.ThemeController
 import top.yukonga.miuix.kmp.window.WindowDialog
 
 @Composable
@@ -54,102 +51,113 @@ fun MainScreen(
     onSlimStart: (Int) -> Unit,
     onSlimStop: () -> Unit
 ) {
-    val schemeMode = when (settings.themeModeIndex) {
-        SettingsModel.THEME_LIGHT -> ColorSchemeMode.Light
-        SettingsModel.THEME_DARK -> ColorSchemeMode.Dark
-        else -> ColorSchemeMode.System
+    var screen by rememberSaveable { mutableStateOf(Screen.HOME) }
+    var slimParent by rememberSaveable { mutableStateOf(Screen.HOME) }
+    val open: (Screen) -> Unit = { next ->
+        if (next == Screen.NATIVE_SLIM) slimParent = screen
+        screen = next
     }
-    val controller = remember(schemeMode) { ThemeController(colorSchemeMode = schemeMode) }
-    MiuixTheme(controller = controller) {
-        var screen by rememberSaveable { mutableStateOf(Screen.HOME) }
-        val states = rememberSaveableStateHolder()
-        val scope = rememberCoroutineScope()
-        val context = LocalContext.current
-        val repository = remember {
-            NativeStatusRepository(scope = scope, restoredScanner = MediaScannerSink(context))
+    val parent = if (screen == Screen.NATIVE_SLIM) slimParent else screen.parent
+    val states = rememberSaveableStateHolder()
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val repository = remember {
+        NativeStatusRepository(scope = scope, restoredScanner = MediaScannerSink(context))
+    }
+    val control = remember { NativeControlModel(repository, scope) }
+    val restore = remember { RestoreModel() }
+    val engine = remember { EngineConfigModel() }
+    val mirror = remember { NativeMirrorModel() }
+    // 后端识别要在 IO 上跑（要 root 看相册进程），先给 LEGACY 让界面立即可用，识别完再切
+    var backend by remember { mutableStateOf(DeviceBackend.LEGACY) }
+    LaunchedEffect(Unit) {
+        val evidence = withContext(Dispatchers.IO) { RootBackendProbe().probe() }
+        backend = evidence.backend
+        Logger.i("backend_probe backend=" + evidence.backend + " reason=" + evidence.reason)
+    }
+    // 原生引擎下底栏"空间优化"也展示引擎状态，需要同样的轮询；旧版相册继续走广播。
+    val observeEngine = screen.observesEngine || (screen == Screen.SLIM && backend.isNative)
+    DisposableEffect(observeEngine) {
+        if (observeEngine) repository.start()
+        onDispose { repository.pause() }
+    }
+    // 后端确定后把 config.json 读进内存：首页那几个"只在原生引擎生效"的开关要显示真值
+    LaunchedEffect(backend, settings.ready, restore.saveState, engine.saveState) {
+        if (backend.isNative) mirror.load(if (settings.ready) settings.snapshot() else null)
+    }
+    // Commit a completed form, never a partly typed hostname.
+    LaunchedEffect(backend, settings.ready, screen, settings.testState, settings.serverEdited, settings.serverCommitRequested) {
+        if (backend.isNative && settings.ready && settings.serverEdited &&
+            (screen != Screen.SERVER || settings.serverCommitRequested || settings.testState == SettingsModel.TestState.Success)) {
+            mirror.saveServer(settings.consumeServerEdit())
         }
-        val control = remember { NativeControlModel(repository, scope) }
-        val restore = remember { RestoreModel() }
-        val engine = remember { EngineConfigModel() }
-        val mirror = remember { NativeMirrorModel() }
-        // 后端识别要在 IO 上跑（要 root 看相册进程），先给 LEGACY 让界面立即可用，识别完再切
-        var backend by remember { mutableStateOf(DeviceBackend.LEGACY) }
-        LaunchedEffect(Unit) {
-            val evidence = withContext(Dispatchers.IO) { RootBackendProbe().probe() }
-            backend = evidence.backend
-            Logger.i("backend_probe backend=" + evidence.backend + " reason=" + evidence.reason)
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            restore.close()
+            engine.close()
+            mirror.close()
+            repository.close()
         }
-        DisposableEffect(screen.observesEngine) {
-            if (screen.observesEngine) repository.start()
-            onDispose { repository.pause() }
+    }
+    // 两个编辑器共用一份文件，只在进入对应编辑页时读取最新配置。
+    LaunchedEffect(screen) {
+        when (screen) {
+            Screen.RESTORE -> restore.load()
+            Screen.ENGINE -> engine.load()
+            Screen.NATIVE_SLIM, Screen.QUEUE, Screen.TRANSFER_QUEUE -> control.clearResult()
+            Screen.SLIM -> if (backend.isNative) control.clearResult()
+            else -> Unit
         }
-        // 后端确定后把 config.json 读进内存：首页那几个"只在原生引擎生效"的开关要显示真值
-        LaunchedEffect(backend) {
-            if (backend.isNative) mirror.load()
-        }
-        DisposableEffect(Unit) {
-            onDispose {
-                restore.close()
-                engine.close()
-                mirror.close()
-                repository.close()
+    }
+    var confirmExit by remember(screen) { mutableStateOf(false) }
+    val saving = when (screen) {
+        Screen.RESTORE -> restore.saveState == RestoreModel.SaveState.Saving
+        Screen.ENGINE -> engine.saveState == EngineConfigModel.SaveState.Saving
+        else -> false
+    }
+    val back = {
+        if (!saving) {
+            if ((screen == Screen.RESTORE && restore.dirty) || (screen == Screen.ENGINE && engine.dirty)) {
+                confirmExit = true
+            } else {
+                parent?.let { screen = it }
             }
         }
-        // 两个编辑器共用一份文件，只在进入对应编辑页时读取最新配置。
-        LaunchedEffect(screen) {
-            when (screen) {
-                Screen.RESTORE -> restore.load()
-                Screen.ENGINE -> engine.load()
-                Screen.NATIVE_SLIM, Screen.QUEUE, Screen.TRANSFER_QUEUE -> control.clearResult()
-                else -> Unit
-            }
-        }
-        var confirmExit by remember(screen) { mutableStateOf(false) }
-        val saving = when (screen) {
-            Screen.RESTORE -> restore.saveState == RestoreModel.SaveState.Saving
-            Screen.ENGINE -> engine.saveState == EngineConfigModel.SaveState.Saving
-            else -> false
-        }
-        val back = {
-            if (!saving) {
-                if ((screen == Screen.RESTORE && restore.dirty) || (screen == Screen.ENGINE && engine.dirty)) {
-                    confirmExit = true
-                } else {
-                    screen.parent?.let { screen = it }
+    }
+    BackHandler(enabled = screen.parent != null, onBack = back)
+    WindowDialog(
+        show = confirmExit,
+        title = stringResource(R.string.discard_title),
+        summary = stringResource(R.string.discard_summary),
+        onDismissRequest = { confirmExit = false }
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(BlockGap)) {
+            TextButton(
+                text = stringResource(R.string.keep_editing), modifier = Modifier.weight(1f),
+                onClick = { confirmExit = false }
+            )
+            TextButton(
+                text = stringResource(R.string.discard_changes), modifier = Modifier.weight(1f),
+                onClick = {
+                    confirmExit = false
+                    parent?.let { screen = it }
                 }
-            }
+            )
         }
-        BackHandler(enabled = screen.parent != null, onBack = back)
-        WindowDialog(
-            show = confirmExit,
-            title = stringResource(R.string.discard_title),
-            summary = stringResource(R.string.discard_summary),
-            onDismissRequest = { confirmExit = false }
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(BlockGap)) {
-                TextButton(
-                    text = stringResource(R.string.keep_editing), modifier = Modifier.weight(1f),
-                    onClick = { confirmExit = false }
-                )
-                TextButton(
-                    text = stringResource(R.string.discard_changes), modifier = Modifier.weight(1f),
-                    onClick = {
-                        confirmExit = false
-                        screen.parent?.let { screen = it }
-                    }
-                )
-            }
-        }
-        // 切换页签或返回上级时同时恢复列表位置和大标题的收起程度。
-        states.SaveableStateProvider(screen.name) {
+    }
+    // 切换页签或返回上级时同时恢复列表位置和大标题的收起程度。
+    run {
+        val destination = screen
+        states.SaveableStateProvider(destination.name) {
             val scrollBehavior = MiuixScrollBehavior()
             Scaffold(
                 topBar = {
-                    if (screen.parent == null) {
-                        TopAppBar(title = stringResource(screen.title), scrollBehavior = scrollBehavior)
+                    if (destination.parent == null) {
+                        TopAppBar(title = stringResource(destination.title), scrollBehavior = scrollBehavior)
                     } else {
                         SmallTopAppBar(
-                            title = stringResource(screen.title),
+                            title = stringResource(destination.title),
                             scrollBehavior = scrollBehavior,
                             navigationIcon = {
                                 IconButton(onClick = back, enabled = !saving) {
@@ -163,22 +171,22 @@ fun MainScreen(
                     }
                 },
                 bottomBar = {
-                    if (screen.parent == null) {
+                    if (destination.parent == null) {
                         NavigationBar {
                             NavigationBarItem(
-                                selected = screen == Screen.HOME,
+                                selected = destination == Screen.HOME,
                                 onClick = { screen = Screen.HOME },
                                 icon = remember { MiuixIcons.Symbol.Settings.toImageVector() },
                                 label = stringResource(R.string.tab_settings)
                             )
                             NavigationBarItem(
-                                selected = screen == Screen.TRANSFERS,
+                                selected = destination == Screen.TRANSFERS,
                                 onClick = { screen = Screen.TRANSFERS },
                                 icon = remember { MiuixIcons.Symbol.Refresh.toImageVector() },
                                 label = stringResource(Screen.TRANSFERS.title)
                             )
                             NavigationBarItem(
-                                selected = screen == Screen.SLIM,
+                                selected = destination == Screen.SLIM,
                                 onClick = { screen = Screen.SLIM },
                                 icon = remember { MiuixIcons.Symbol.Photos.toImageVector() },
                                 label = stringResource(Screen.SLIM.title)
@@ -187,7 +195,7 @@ fun MainScreen(
                     }
                 }
             ) { padding ->
-                when (screen) {
+                when (destination) {
                     Screen.TRANSFERS -> ProgressContent(
                         progress = progress,
                         innerPadding = padding,
@@ -201,17 +209,29 @@ fun MainScreen(
                         controlState = control.state.collectAsState().value,
                         onControl = control::send
                     )
-                    Screen.SLIM -> SlimContent(
-                        state = slim,
-                        innerPadding = padding,
-                        scrollBehavior = scrollBehavior,
-                        onStart = onSlimStart,
-                        onStop = onSlimStop,
-                        staging = staging
-                    )
+                    // 原生引擎下旧版的 CMD_SLIM_START 广播通道不再由相册接收；空间优化页直接
+                    // 复用原生引擎的状态卡与控制（含压图预置 + slim_now），旧版相册保留原页面。
+                    Screen.SLIM -> if (backend.isNative) {
+                        SettingsContent(
+                            settings, padding, scrollBehavior, Screen.NATIVE_SLIM,
+                            repository, control, restore, engine, mirror, backend,
+                            progress.mediaPermission, onRequestMediaPermission,
+                            onOpen = open
+                        )
+                    } else {
+                        SlimContent(
+                            state = slim,
+                            innerPadding = padding,
+                            scrollBehavior = scrollBehavior,
+                            onStart = onSlimStart,
+                            onStop = onSlimStop,
+                            staging = staging
+                        )
+                    }
                     else -> SettingsContent(
-                        settings, padding, scrollBehavior, screen, repository, control, restore, engine,
-                        mirror, backend, onOpen = { screen = it }
+                        settings, padding, scrollBehavior, destination, repository, control, restore, engine,
+                        mirror, backend, progress.mediaPermission, onRequestMediaPermission,
+                        onOpen = open
                     )
                 }
             }

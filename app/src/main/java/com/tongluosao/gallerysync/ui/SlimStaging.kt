@@ -66,8 +66,9 @@ class SlimStagingModel(
      * 优化按钮变砖，引擎仍有它自己的老化/大小判定）。
      */
     fun start(context: Context, onReady: () -> Unit) {
+        // 正在压图时再点一次不能立刻发开始命令：引擎会遇到半成品预置图，
+        // 用户看到的是"优化完成、跳过一半"，所以重复触发直接忽略。
         if (job?.isActive == true) {
-            onReady()
             return
         }
         job = scope.launch {
