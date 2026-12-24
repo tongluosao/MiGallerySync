@@ -851,12 +851,7 @@ private fun TakeoverAction(model: SettingsModel) {
     }
 }
 
-/**
- * 重置“已上传标记”：只放“会真的动相册数据”的动作。
- *
- * <p>与其它配置项性质不同 —— 其余项改了只是换个行为，这一项点下去是**不可逆的重传**，
- * 所以标题用告警色的 [BasicComponent]，还要过一次确认框。
- */
+/** OS4 核对云端备份，旧版重置已上传标记。确认文案与执行的操作保持一致。 */
 @Composable
 private fun ResetUploadedAction(model: SettingsModel, mirror: NativeMirrorModel?) {
     val native = mirror != null
@@ -905,7 +900,7 @@ private fun ResetUploadedAction(model: SettingsModel, mirror: NativeMirrorModel?
                 )
                 Spacer(Modifier.width(20.dp))
                 TextButton(
-                    text = stringResource(R.string.action_reset_confirm),
+                    text = stringResource(if (native) R.string.native_recheck_confirm else R.string.action_reset_confirm),
                     onClick = {
                         if (mirror != null) mirror.recheck() else model.resetUploaded()
                         dismissState?.invoke()
