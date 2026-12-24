@@ -37,7 +37,7 @@ internal enum class Screen(val title: Int, val parent: Screen? = null, val setti
      */
     val observesEngine: Boolean
         get() = when (this) {
-            HOME, TRANSFERS, RESTORE, ADVANCED, DIAGNOSTICS, NATIVE_SLIM, QUEUE, TRANSFER_QUEUE -> true
+            HOME, TRANSFERS, RESTORE, ADVANCED, MAINTENANCE, DIAGNOSTICS, NATIVE_SLIM, QUEUE, TRANSFER_QUEUE -> true
             else -> false
         }
 }

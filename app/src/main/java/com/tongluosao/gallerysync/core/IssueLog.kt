@@ -16,7 +16,7 @@ internal class IssueLog private constructor(val text: String, val events: Int) {
     enum class Source { ENGINE, NATIVE, MODULE, QUEUE }
 
     companion object {
-        private val versions = Regex("""[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,3}(?:\.[0-9]{1,3})?(?:-[0-9]{1,5}-cn)?""")
+        private val versions = Regex("""[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,3}(?:\.[0-9]{1,3})?(?:-[0-9]{1,5}-cn|-rc[1-9][0-9]?)?""")
         private val modes = setOf("read_only", "upload", "restore_dcim", "restore_test")
         private val events = """
             media_scan media_scan_reconcile media_scan_storage webdav_config control_listen
@@ -58,6 +58,7 @@ internal class IssueLog private constructor(val text: String, val events: Int) {
             ContentLengthMismatch InsecureRedirect RedirectLoop integrity_fail downloaded_origin
             mi_native_preview slim_ledger slim_preview slim_preview_hash slim_size_unknown no_row lookup
             local_gone local_changed remote_same mkcol_failed transport bad_schema meta_disabled
+            existing_complete mismatch_length meta_conflict meta_stale orphan_sidecar propfind_failed sha_read_failed
             existing_v2 unknown_kind bytes_not_verified no_ready_context request_write_failed
             io network tls auth forbidden offline no_space failed unsupported
         """.trim().split(Regex("""\s+""")).toSet()
@@ -69,12 +70,12 @@ internal class IssueLog private constructor(val text: String, val events: Int) {
         private val levels = mapOf("V" to "TRACE", "D" to "DEBUG", "I" to "INFO", "W" to "WARN", "E" to "ERROR", "F" to "FATAL")
         private val counters = setOf("dirs", "files", "cand", "queued", "dup", "err", "errors", "excl", "unstable",
             "attempted", "uploaded", "skipped", "failed", "pending", "done", "failed_total", "count",
-            "concurrency", "attempt", "interval_ms", "duration_ms", "ms", "max_files", "records", "post_processing")
+            "batch", "concurrency", "attempt", "interval_ms", "duration_ms", "ms", "max_files", "records", "post_processing")
         private val phases = setOf("prepare_start", "prepare_done", "resolve_start", "resolve_done",
             "probe_start", "probe_done", "put_start", "put_sent", "put_response_wait", "put_done",
             "verify_start", "verify_done", "sidecar_check", "get_start", "finalize_start", "finalize_done")
         private val flags = setOf("safe_lock", "crash", "config_valid", "config_present", "wifi_only",
-            "wifi_blocked", "overwrite", "budget", "cancel", "ok", "dry_run", "hooked")
+            "wifi_blocked", "overwrite", "more", "budget", "byte_budget", "cancel", "ok", "dry_run", "hooked")
         private val number = Regex("""[0-9]{1,7}""")
         private fun validTime(value: Long?) = value?.takeIf { it in 946684800000L..4102444799999L }
         private fun reason(value: String) = when {

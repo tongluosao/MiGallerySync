@@ -154,6 +154,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
+          prerelease: ${{ contains(steps.version.outputs.tag, '-rc') }}
           target_commitish: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
           files: dist/*.apk
           body_path: ${{ hashFiles(format('docs/releases/{0}.md', steps.version.outputs.tag)) && format('docs/releases/{0}.md', steps.version.outputs.tag) || '' }}

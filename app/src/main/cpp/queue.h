@@ -192,6 +192,8 @@ class Queue {
         int skipped = 0;
         int failed = 0;
         bool budget_hit = false;
+        bool byte_budget_hit = false;
+        int64_t bytes_charged = 0;  // only when a byte limit applies, retries counted once
         bool cancelled = false;
         bool safe_lock = false;
         bool wifi_blocked = false;
@@ -206,6 +208,7 @@ class Queue {
         int post_processing = 0;
         int done = 0;    // ok + skip
         int failed = 0;  // terminal failures
+        int local_changed = 0;  // subset requiring a fresh stability check
         int skipped = 0;  // v2: subset of done that was already in the cloud
         int64_t bytes_total = 0;  // sum of sizes of all tracked items
         // Sum of body bytes actually written to the network across every item
@@ -247,7 +250,8 @@ class Queue {
 
     // Uploads ready items until the budget is hit, the queue drains, cancel is
     // set or SAFE_LOCK appears. Retries happen in place with backoff.
-    RunStats run(std::atomic<bool>* cancel);
+    // A self-drive scan may issue several file batches under one byte cap.
+    RunStats run(std::atomic<bool>* cancel, int64_t prior_batch_bytes = 0);
 
     Counters counters() const;
     std::vector<QueueItemView> items() const;

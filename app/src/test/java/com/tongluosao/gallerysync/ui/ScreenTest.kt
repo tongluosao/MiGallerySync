@@ -26,10 +26,10 @@ class ScreenTest {
     fun engineStatusPagesKeepPollingIncludingTheAdvancedHub() {
         // 高级页第一屏就是引擎运行状态与能力矩阵；不轮询会一直显示"未启动"
         listOf(Screen.HOME, Screen.TRANSFERS, Screen.RESTORE, Screen.ADVANCED,
-            Screen.DIAGNOSTICS, Screen.NATIVE_SLIM, Screen.QUEUE, Screen.TRANSFER_QUEUE).forEach {
+            Screen.MAINTENANCE, Screen.DIAGNOSTICS, Screen.NATIVE_SLIM, Screen.QUEUE, Screen.TRANSFER_QUEUE).forEach {
             assertTrue(it.name, it.observesEngine)
         }
-        listOf(Screen.SLIM, Screen.SERVER, Screen.SYNC, Screen.ALBUMS, Screen.SPACE, Screen.ENGINE, Screen.MAINTENANCE)
+        listOf(Screen.SLIM, Screen.SERVER, Screen.SYNC, Screen.ALBUMS, Screen.SPACE, Screen.ENGINE)
             .forEach { assertFalse(it.name, it.observesEngine) }
     }
 

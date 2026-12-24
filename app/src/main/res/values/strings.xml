@@ -539,6 +539,7 @@
     <string name="album_picker_video_count">%1$d 个视频</string>
     <string name="native_recheck">重新核对云端备份</string>
     <string name="native_recheck_confirm">开始核对</string>
+    <string name="native_recheck_busy">正在扫描或备份，剩余文件会自动继续处理。完成后可重新核对。</string>
     <string name="native_recheck_hint">下次备份会关闭强制覆盖，逐个回读核对，补传缺失或确认为空的文件。内容冲突时保留云端版本。核对会消耗下载流量。</string>
     <string name="native_server_hint">测试连接成功或返回上一页时保存到相册。重启相册后生效。</string>
     <string name="native_setup_hint">先在「服务器」填写 WebDAV 地址并测试连接，再按需开启「自动备份到云端」。</string>

@@ -37,7 +37,9 @@ import com.tongluosao.gallerysync.R
 import com.tongluosao.gallerysync.core.Config
 import com.tongluosao.gallerysync.core.BackupMode
 import com.tongluosao.gallerysync.core.NativeControlAction
+import com.tongluosao.gallerysync.core.NativeStatusPhase
 import com.tongluosao.gallerysync.core.NativeStatusRepository
+import com.tongluosao.gallerysync.core.NativeStatusUiState
 import com.tongluosao.gallerysync.core.RootSelfCheck
 import com.tongluosao.gallerysync.ui.SettingsModel.ResetState
 import com.tongluosao.gallerysync.ui.SettingsModel.TestState
@@ -200,7 +202,9 @@ internal fun SettingsContent(
             }
             Screen.TRANSFERS, Screen.SLIM -> error("Unexpected settings destination: $screen")
             else -> item(key = screen.name) {
-                PageContent(requireNotNull(screen.settings), model, mirror, backend)
+                val busy = screen == Screen.MAINTENANCE && backend.isNative &&
+                    repository.state.collectAsState().value.uploadInProgress()
+                PageContent(requireNotNull(screen.settings), model, mirror, backend, busy)
             }
         }
     }
@@ -548,7 +552,8 @@ private fun PageContent(
     page: SettingsPage,
     model: SettingsModel,
     mirror: NativeMirrorModel? = null,
-    backend: DeviceBackend? = null
+    backend: DeviceBackend? = null,
+    uploadBusy: Boolean = false
 ) {
     val focusManager = LocalFocusManager.current
     Column(verticalArrangement = Arrangement.spacedBy(BlockGap)) {
@@ -564,7 +569,7 @@ private fun PageContent(
                 ItemKind.ACTION -> Column(verticalArrangement = Arrangement.spacedBy(HintGap)) {
                     SmallTitle(text = stringResource(R.string.section_maintenance))
                     run.ids.sortedBy { it != SettingId.RESET_UPLOADED }.forEach {
-                        ActionItem(it, model, mirror?.takeIf { backend?.isNative == true })
+                        ActionItem(it, model, mirror?.takeIf { backend?.isNative == true }, uploadBusy)
                     }
                 }
                 ItemKind.PREFERENCE -> {
@@ -816,10 +821,10 @@ private fun ConcurrencySlider(
  * 也不像这一页的一员。
  */
 @Composable
-private fun ActionItem(id: String, model: SettingsModel, mirror: NativeMirrorModel?) {
+private fun ActionItem(id: String, model: SettingsModel, mirror: NativeMirrorModel?, uploadBusy: Boolean) {
     when (id) {
         SettingId.TAKEOVER_NOW -> TakeoverAction(model)
-        SettingId.RESET_UPLOADED -> ResetUploadedAction(model, mirror)
+        SettingId.RESET_UPLOADED -> ResetUploadedAction(model, mirror, uploadBusy)
         else -> error("没有为 $id 定义动作项")
     }
 }
@@ -851,11 +856,22 @@ private fun TakeoverAction(model: SettingsModel) {
     }
 }
 
+/** A fresh recheck generation would invalidate the progress of the current one. */
+internal fun NativeStatusUiState.uploadInProgress(): Boolean {
+    if (phase != NativeStatusPhase.ACTIVE) return false
+    val current = status ?: return false
+    return current.scan?.state == "running" ||
+        (current.upload?.running ?: current.queue?.uploading ?: 0L) > 0 ||
+        (current.upload?.queued ?: current.queue?.pending ?: 0L) > 0 ||
+        (current.upload?.postProcessing ?: 0L) > 0
+}
+
 /** OS4 核对云端备份，旧版重置已上传标记。确认文案与执行的操作保持一致。 */
 @Composable
-private fun ResetUploadedAction(model: SettingsModel, mirror: NativeMirrorModel?) {
+private fun ResetUploadedAction(model: SettingsModel, mirror: NativeMirrorModel?, uploadBusy: Boolean) {
     val native = mirror != null
     var confirming by remember { mutableStateOf(false) }
+    LaunchedEffect(uploadBusy) { if (uploadBusy) confirming = false }
     val spec = resetResult(model.resetState)
     val dismiss = model::dismissResetResult
     val result: (@Composable () -> Unit)? = if (spec == null) {
@@ -870,8 +886,12 @@ private fun ResetUploadedAction(model: SettingsModel, mirror: NativeMirrorModel?
                 titleColor = BasicComponentDefaults.titleColor(
                     color = if (native) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.error
                 ),
-                summary = stringResource(if (native) R.string.native_recheck_hint else R.string.summary_reset_uploaded),
-                enabled = if (mirror != null) mirror.available && mirror.saveState != NativeMirrorModel.SaveState.Saving
+                summary = stringResource(when {
+                    uploadBusy -> R.string.native_recheck_busy
+                    native -> R.string.native_recheck_hint
+                    else -> R.string.summary_reset_uploaded
+                }),
+                enabled = if (mirror != null) !uploadBusy && mirror.available && mirror.saveState != NativeMirrorModel.SaveState.Saving
                     else model.ready && model.isReplaceMode && model.resetState !is ResetState.Running,
                 onClick = { confirming = true },
                 bottomAction = result
@@ -886,7 +906,7 @@ private fun ResetUploadedAction(model: SettingsModel, mirror: NativeMirrorModel?
     }
 
     WindowDialog(
-        show = confirming,
+        show = confirming && !uploadBusy,
         title = stringResource(if (native) R.string.native_recheck else R.string.dialog_reset_title),
         summary = stringResource(if (native) R.string.native_recheck_hint else R.string.dialog_reset_summary),
         onDismissRequest = { confirming = false },

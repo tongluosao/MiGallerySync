@@ -65,7 +65,8 @@ bool upload_self_drive_allowed(const GuardState& guard, bool guard_ready, bool w
 // Extracted from the old mgs_native startup thread so host tests can run the
 // real Scanner + Queue + StatusStore against a temporary tree and a fake DavOps.
 // Each call opens/closes its own Journal and Queue, registers queue providers
-// only after Queue::open succeeds, and always clears them before returning.
+// only after Queue::open succeeds, and detaches them before returning. Pending
+// or failed work remains visible as a bounded snapshot until the next scan.
 struct UploadRoundConfig {
     ScanConfig scan;
     QueueConfig queue;

@@ -18,7 +18,11 @@
 #include <unistd.h>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <io.h>
+#include <windows.h>
 #else
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -79,12 +83,30 @@ bool truncate_fd(int fd, uint64_t size) {
 bool stat_file(const std::string& path, int64_t* size, int64_t* mtime, FileRevision* revision = nullptr) {
 #ifdef _WIN32
     struct _stat64 st;
-    if (_stat64(path.c_str(), &st) != 0) return false;
+    if (revision) {
+        // The Windows CRT sets st_ino to zero. Read identity and timestamps
+        // from the same open file so an atomic replacement cannot pass as the
+        // source just verified, even when size and mtime were preserved.
+        const int fd = _open(path.c_str(), _O_RDONLY | _O_BINARY);
+        if (fd < 0) return false;
+        BY_HANDLE_FILE_INFORMATION info{};
+        const bool ok = _fstat64(fd, &st) == 0 &&
+                GetFileInformationByHandle(reinterpret_cast<HANDLE>(_get_osfhandle(fd)), &info);
+        _close(fd);
+        if (!ok) return false;
+        *revision = FileRevision::from(st);
+        revision->inode = static_cast<int64_t>(
+                (static_cast<uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow);
+        revision->modified_ns = ((static_cast<uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                                 info.ftLastWriteTime.dwLowDateTime) % 10000000 * 100;
+    } else if (_stat64(path.c_str(), &st) != 0) {
+        return false;
+    }
 #else
     struct stat st;
     if (::stat(path.c_str(), &st) != 0) return false;
-#endif
     if (revision) *revision = FileRevision::from(st);
+#endif
     *size = static_cast<int64_t>(st.st_size);
     *mtime = static_cast<int64_t>(st.st_mtime);
     return true;
@@ -743,7 +765,10 @@ Queue::Counters Queue::counters_locked(bool session_only) const {
                 ++next.done;
                 ++next.skipped;
                 break;
-            case ItemState::Fail: ++next.failed; break;
+            case ItemState::Fail:
+                ++next.failed;
+                if (item.reason == "local_changed") ++next.local_changed;
+                break;
         }
         // Real network traffic, kept even when the item ends as remote_same:
         // the bytes were already uploaded before the skip was detected.
@@ -1217,7 +1242,7 @@ bool Queue::admit_known(const std::string& path, int64_t size, int64_t mtime) {
     // An atomic replacement can preserve both length and second-resolution mtime.
     if (item.state == ItemState::Fail && item.reason == "local_changed") return false;
     // Preserve retry deadlines and terminal failures until an explicit recheck.
-    if (item.state == ItemState::Pending) item.session = true;
+    if (item.state == ItemState::Pending || item.state == ItemState::Fail) item.session = true;
     return true;
 }
 
@@ -2400,7 +2425,7 @@ void Queue::run_post(PostJob* job) {
     post_fail(item, job, code);
 }
 
-Queue::RunStats Queue::run(std::atomic<bool>* cancel) {
+Queue::RunStats Queue::run(std::atomic<bool>* cancel, int64_t prior_batch_bytes) {
     RunStats stats;
     std::atomic<int> uploaded{0};
     std::atomic<int> skipped{0};
@@ -2494,7 +2519,8 @@ Queue::RunStats Queue::run(std::atomic<bool>* cancel) {
     }
 
     int files_started = 0;
-    int64_t bytes_started = 0;
+    const int64_t byte_limit = std::max<int64_t>(0, config_.max_bytes_per_run);
+    const int64_t allowance = byte_limit - std::clamp<int64_t>(prior_batch_bytes, 0, byte_limit);
     for (;;) {
         if (cancel_requested(cancel)) {
             stats.cancelled = true;
@@ -2555,12 +2581,14 @@ Queue::RunStats Queue::run(std::atomic<bool>* cancel) {
             counted = pick->budget_counted;
         }
         if (!counted) {
-            if (config_.max_files_per_run > 0 && files_started >= config_.max_files_per_run) {
+            // Check bytes first so an exact file/byte boundary never schedules
+            // an empty follow-up batch. Subtraction avoids signed overflow.
+            if (byte_limit > 0 && pick->size > allowance - stats.bytes_charged) {
                 stats.budget_hit = true;
+                stats.byte_budget_hit = true;
                 break;
             }
-            if (config_.max_bytes_per_run > 0 &&
-                bytes_started + pick->size > config_.max_bytes_per_run) {
+            if (config_.max_files_per_run > 0 && files_started >= config_.max_files_per_run) {
                 stats.budget_hit = true;
                 break;
             }
@@ -2571,7 +2599,7 @@ Queue::RunStats Queue::run(std::atomic<bool>* cancel) {
             if (!counted) {
                 pick->budget_counted = true;
                 ++files_started;
-                bytes_started += pick->size;
+                if (byte_limit > 0) stats.bytes_charged += pick->size;
                 ++stats.attempted;
             }
         }
