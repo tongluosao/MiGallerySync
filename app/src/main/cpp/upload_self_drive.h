@@ -153,6 +153,7 @@ class UploadSelfDrive {
     void start();
     void stop();  // idempotent; wakes the wait and joins the thread
     bool running() const;
+    void request_round() { clock_->wake(); }
     bool stop_requested() const;
     int64_t interval_ms() const { return interval_ms_; }
 

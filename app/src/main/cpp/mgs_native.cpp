@@ -612,6 +612,9 @@ std::atomic<bool> g_scan_cancel{false};
 // t11: upload self-drive thread (owns the serial scan+queue rounds). Process
 // lifetime; never detached, and UploadSelfDrive::stop() joins when asked.
 std::mutex g_upload_self_drive_mu;
+std::mutex g_failure_mu;
+mgs::FailureAction g_failure_action = mgs::FailureAction::None;
+std::map<std::string, mgs::FailureAction> g_failure_items;
 mgs::UploadSelfDrive* g_upload_self_drive = nullptr;
 
 // Optional WebDAV quota probe for /status (M4): one PROPFIND, then a refresh
@@ -887,7 +890,14 @@ void start_scanner_if_enabled() {
         return mgs::upload_self_drive_gate(g_guard, g_guard_ready, wifi && wifi->wifi_up());
     };
     hooks.run_round = [round_config, round_hooks, mi_guard]() {
-        return mgs::run_upload_round(round_config, round_hooks, &g_scan_cancel);
+        auto next = round_config;
+        {
+            std::lock_guard<std::mutex> lock(g_failure_mu);
+            next.queue.failures = g_failure_action;
+            g_failure_action = mgs::FailureAction::None;
+            next.queue.failure_items.swap(g_failure_items);
+        }
+        return mgs::run_upload_round(next, round_hooks, &g_scan_cancel);
     };
     hooks.cancelled = [] { return g_scan_cancel.load(); };
     hooks.log = emit_self_drive;
@@ -2594,6 +2604,26 @@ mgs::preview::PreviewMirror* preview_mirror_instance() {
 // shared_ptr copy: the service's own lock is taken after it is released, so a
 // long download cycle can never block /status.
 bool control_dispatch(const mgs::ControlRequest& request, std::string* reason) {
+    if (request.action == "retry_upload" || request.action == "dismiss_upload") {
+        std::lock_guard<std::mutex> lock(g_upload_self_drive_mu);
+        if (!g_upload_self_drive || !g_upload_self_drive->running()) {
+            if (reason) *reason = "upload_unavailable";
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> pending(g_failure_mu);
+            const auto action = request.action == "retry_upload" ? mgs::FailureAction::Retry
+                                                                  : mgs::FailureAction::Dismiss;
+            if (request.path_hash.empty()) {
+                g_failure_items.clear();
+                g_failure_action = action;
+            } else {
+                g_failure_items[request.path_hash] = action;
+            }
+        }
+        g_upload_self_drive->request_round();
+        return true;
+    }
     // P2.8 slim verbs do not need the download service.
     if (request.action == "slim_now" || request.action == "restore_original") {
         return slim_run_job(request.action, request.path, reason);

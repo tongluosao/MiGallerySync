@@ -1058,6 +1058,21 @@ bool Queue::replay_line(const std::string& line, bool* ok) {
         }
         return true;
     }
+    if (op_name == "retry_upload" || op_name == "dismiss_upload") {
+        auto it = items_.find(rel);
+        if (it != items_.end() && it->second.state == ItemState::Fail) {
+            Item& item = it->second;
+            if (op_name == "retry_upload") {
+                item.state = ItemState::Pending;
+                item.attempts = 0;
+                item.retry_at_ms = item.sent = 0;
+                item.reason.clear();
+            } else {
+                item.reason = "user_ignored";
+            }
+        }
+        return true;
+    }
     if (op_name == "attempt") {
         Item& item = ensure_item();
         item.state = ItemState::Uploading;
@@ -1264,6 +1279,31 @@ bool Queue::admit_known(const std::string& path, int64_t size, int64_t mtime) {
         return false;
     // An atomic replacement can preserve both length and second-resolution mtime.
     if (item.state == ItemState::Fail && item.reason == "local_changed") return false;
+    // Only act on unchanged failed sources still present in the selected albums.
+    // Dismissal never grants "uploaded" status. A new revision or recheck supersedes it.
+    if (item.state == ItemState::Fail) {
+        if (item.reason == "user_ignored") return true;
+        auto action = config_.failures;
+        if (!config_.failure_items.empty()) {
+            const auto key = dav::Sha256::hex_of(path.data(), path.size());
+            const auto target = config_.failure_items.find(key);
+            if (target != config_.failure_items.end()) action = target->second;
+        }
+        if (action != FailureAction::None) {
+            const bool retry = action == FailureAction::Retry;
+            const std::string op = retry ? "retry_upload" : "dismiss_upload";
+            const auto event = "{\"op\":\"" + op + "\"," + event_path(path) + "}\n";
+            std::string err;
+            // Compaction inside append_event must see the updated item.
+            const Item previous = item;
+            bool ok = false;
+            if (!replay_line(event, &ok) || !ok || !append_event(event, &err)) {
+                item = previous;
+            } else if (!retry) {
+                return true;
+            }
+        }
+    }
     // Preserve retry deadlines and terminal failures until an explicit recheck.
     if (item.state == ItemState::Pending || item.state == ItemState::Fail) item.session = true;
     return true;

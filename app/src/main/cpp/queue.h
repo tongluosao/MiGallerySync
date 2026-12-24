@@ -150,6 +150,8 @@ WifiCheck* system_wifi_check();
 DavOps* make_dav_ops(const dav::Options& options, const std::string& user,
                      const std::string& pass);
 
+enum class FailureAction { None, Retry, Dismiss };
+
 struct QueueConfig {
     std::string data_dir;
     std::string storage_root = "/storage/emulated/0";
@@ -167,6 +169,8 @@ struct QueueConfig {
     dav::Options dav_options;
     int64_t recheck_id = 0;
     bool scanned_only = false;
+    FailureAction failures = FailureAction::None;
+    std::map<std::string, FailureAction> failure_items;  // full relative-path digests
 };
 
 // Live upload progress: one sample per >=64 KiB or >=250 ms, and the speed

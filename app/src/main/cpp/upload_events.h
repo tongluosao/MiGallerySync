@@ -61,7 +61,7 @@ class UploadMediaClock final : public UploadSelfDriveClock {
             if (fds[1].revents & POLLIN) {
                 uint64_t ignored;
                 (void)read(wake_, &ignored, sizeof(ignored));
-                if (stop.load()) return true;
+                return stop.load();
             }
             if (fds[0].revents & (POLLERR | POLLNVAL | POLLHUP)) {
                 close(fd_); fd_ = -1;

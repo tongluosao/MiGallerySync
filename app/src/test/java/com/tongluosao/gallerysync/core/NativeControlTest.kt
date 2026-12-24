@@ -8,6 +8,18 @@ import org.junit.Test
 /** /control 的报文与响应解释（纯函数）+ 端口扫描 / token 读取的失败分支 */
 class NativeControlTest {
 
+    @Test fun uploadTargetMustNeverFallBackToBatch() {
+        for (action in listOf(NativeControlAction.RETRY_UPLOAD, NativeControlAction.DISMISS_UPLOAD)) {
+            val hash = "ab".repeat(32)
+            assertEquals("""{"action":"${action.wire}","path_hash":"$hash"}""",
+                NativeControlRequest.body(action, hash))
+            assertEquals("""{"action":"${action.wire}"}""", NativeControlRequest.body(action))
+            for (invalid in listOf("", "deadbeef", "Z".repeat(64))) {
+                assertTrue(runCatching { NativeControlRequest.body(action, invalid) }.isFailure)
+            }
+        }
+    }
+
     private class FakeTokenSource(private val token: String?) : ControlTokenSource {
         var reads = 0
             private set
