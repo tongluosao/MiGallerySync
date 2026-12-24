@@ -263,6 +263,7 @@ GuardState guard_init(const char* data_dir) {
             state.p1a_enabled = get_bool(events, "auto_download",
                                          get_bool(events, "enabled", false));
             const json::Value* trash = root.find("trash");
+            state.trash_since_ms = get_int64(trash, "since_ms", 0);
             state.p1c_enabled = get_bool(trash, "watch", get_bool(trash, "enabled", false));
 
             const json::Value* scan = root.find("scan");

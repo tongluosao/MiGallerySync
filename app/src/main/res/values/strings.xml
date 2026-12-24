@@ -65,7 +65,7 @@
     <string name="label_auto_fill">自动补齐缺失照片</string>
     <string name="summary_auto_fill">本机缺的原图，按需从 WebDAV 下回来</string>
     <string name="label_trash_sync">删除同步到云端回收站</string>
-    <string name="summary_trash_sync">相册里删一张，云端对应文件也移进回收站</string>
+    <string name="summary_trash_sync">自动备份开启时，将相册中新删除且已核验的备份移入云端回收站。核验会读取云端原片</string>
     <string name="label_preview_only">下载时自动优化照片</string>
     <string name="summary_preview_only">有云端高清预览图时直接下载；没有就下载原图，自动压缩并上传高清预览图</string>
     <string name="label_slim_local">允许空间优化</string>
@@ -486,8 +486,8 @@
     <string name="engine_cfg_download_summary">根据 WebDAV 文件清单补齐缺失的原图</string>
     <string name="engine_cfg_dry_run">下载演练模式</string>
     <string name="engine_cfg_dry_run_summary">只检查保存位置和文件冲突，不写入文件</string>
-    <string name="engine_cfg_trash">记录删除操作</string>
-    <string name="engine_cfg_trash_summary">仅记录相册中的删除操作，不移动或删除云端文件</string>
+    <string name="engine_cfg_trash">删除同步到云端回收站</string>
+    <string name="engine_cfg_trash_summary">自动备份开启时，核验后将对应文件移入云端回收站</string>
     <string name="engine_cfg_scan">启用本地扫描</string>
     <string name="engine_cfg_scan_summary">将指定目录中的新照片加入上传队列</string>
     <string name="engine_cfg_slim">启用原生空间优化</string>

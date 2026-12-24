@@ -42,16 +42,13 @@ const char* const kLibCandidates[] = {"libsqlite.so", "libsqlite3.so", "libsqlit
 
 SqliteApi g_api;
 char g_lib[32] = {};
-bool g_load_tried = false;
 
 template <typename T>
 void resolve(void* handle, const char* name, T* out) {
     *out = reinterpret_cast<T>(dlsym(handle, name));
 }
 
-bool load_api() {
-    if (g_load_tried) return g_api.handle != nullptr;
-    g_load_tried = true;
+bool resolve_api() {
     for (const char* name : kLibCandidates) {
         void* handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
         if (!handle) continue;
@@ -79,6 +76,12 @@ bool load_api() {
         return true;
     }
     return false;
+}
+
+// Both gallery watchers can start together. Publish the complete table once.
+bool load_api() {
+    static const bool ready = resolve_api();
+    return ready;
 }
 #endif
 
@@ -225,7 +228,7 @@ bool sqlite_ro_available() {
 
 const char* sqlite_ro_lib() {
 #if !defined(_WIN32)
-    return g_lib;
+    return load_api() ? g_lib : "";
 #else
     return "";
 #endif

@@ -3,6 +3,8 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <chrono>
+#include <unordered_map>
 #include <thread>
 #include <utility>
 
@@ -146,7 +148,7 @@ bool build_delete_record_query(const TrashSchema& schema, int limit, std::string
     if (safe_limit > 1000) safe_limit = 1000;
 
     std::string out = "SELECT ";
-    out += id.empty() ? "0" : ("IFNULL(" + quote_identifier(id) + ",0)");
+    out += id.empty() ? "rowid" : ("IFNULL(" + quote_identifier(id) + ",0)");
     out += ",";
     out += timestamp.empty() ? "0" : ("IFNULL(" + quote_identifier(timestamp) + ",0)");
     out += ",IFNULL(" + quote_identifier(file_path) + ",'')";
@@ -207,7 +209,10 @@ bool parse_delete_record_row(const SqliteRow& row, TrashRecord* out) {
     if (row[2].null || row[2].text.empty()) return false;  // no path: nothing to match
     TrashRecord record;
     record.id = sqlite_cell_int(row[0]);
-    record.timestamp = sqlite_cell_int(row[1]);
+    const int64_t raw = sqlite_cell_int(row[1]);
+    if (raw <= 0 || raw > 9999999999999LL) return false;
+    record.deleted_ms = raw < 10000000000LL ? raw * 1000 : raw;
+    record.timestamp = record.deleted_ms / 1000;
     record.file_path = row[2].text;
     record.reason = row[3].null || row[3].text.empty() ? -1
                                                        : static_cast<int>(sqlite_cell_int(row[3]));
@@ -227,6 +232,11 @@ bool parse_trash_sync_tag_row(const SqliteRow& row, std::string* account, std::s
 }
 
 // --- ledger -----------------------------------------------------------------
+
+bool TrashLedger::contains(const TrashRecord& r) const {
+    if (r.id > 0) return ids_.count(r.id) != 0;
+    return keys_.count(r.file_path + '|' + std::to_string(r.timestamp) + '|' + r.tag) != 0;
+}
 
 bool TrashLedger::ingest(const TrashRecord& record) {
     if (ids_.size() + keys_.size() > kLedgerMaxEntries) {
@@ -399,13 +409,16 @@ TrashConfig p1c_config_from_guard(const GuardState& state) {
     TrashConfig config;
     // Default off, and never on with an unusable config: trash.watch /
     // trash.enabled is an explicit operator decision.
-    config.enabled = state.p1c_enabled && state.config_valid;
+    config.enabled = state.p1c_enabled && state.config_valid && !state.safe_lock &&
+                     !state.crash_flag && state.mode == Mode::Upload;
+    config.since_ms = state.trash_since_ms;
+    config.recheck_id = state.recheck_id;
+    config.wifi_only = state.wifi_only;
     config.sub_db_path = std::string(kGalleryDbDir) + "/" + kGallerySubDbName;
     config.gallery_db_path = std::string(kGalleryDbDir) + "/" + kGalleryDbName;
     // dry_run defaults off; p1c_start_for_process still re-reads the switch
     // itself with p1c_read_dry_run() before starting the thread.
     config.dry_run = false;
-    config.journal_path = "journal.log";  // the caller resolves it against data_dir
     config.webdav_url = state.webdav_url;
     config.webdav_root = state.webdav_root.empty() ? std::string("/MiGallerySync")
                                                    : state.webdav_root;
@@ -435,7 +448,15 @@ bool trash_move_due(const TrashRecord& record, int64_t now_s, int64_t ttl_second
     if (record.timestamp <= 0) return false;  // unknown/never: never due
     if (now_s < record.timestamp) return false;  // clock went backwards
     const int64_t age = now_s - record.timestamp;
-    return age >= ttl_seconds;
+    // TTL bounds the age of pending work, never delay a new deletion by 30 days.
+    return ttl_seconds > 0 && age < ttl_seconds;
+}
+
+bool trash_record_eligible(const TrashRecord& r, int64_t since_ms, int64_t now_s) {
+    if (since_ms <= 0 || r.deleted_ms < since_ms || r.is_thumbnail ||
+        r.reason <= 0 || r.reason == 13 || r.reason == 93 ||
+        r.tag == "MediaScanner" || r.tag == "clean_no_file_trash") return false;
+    return trash_move_due(r, now_s);
 }
 
 namespace {
@@ -648,7 +669,7 @@ TrashMoveOutcome TrashMover::move(const TrashRecord& record, int64_t now_s) {
     return out;
 }
 
-bool p1c_read_dry_run(const char* data_dir) {
+bool p1c_read_dry_run(const char* data_dir, const TrashConfig* expected) {
     if (!data_dir || !*data_dir) return true;
     std::string path(data_dir);
     if (path.back() != '/') path += '/';
@@ -656,12 +677,37 @@ bool p1c_read_dry_run(const char* data_dir) {
     json::Value root;
     char err[64] = {0};
     if (!json::parse_file(path.c_str(), 1u << 20, &root, err, sizeof(err))) {
-        return false;  // missing/unreadable config: dry_run defaults off
+        return true;
     }
     const json::Value* trash = root.find("trash");
-    if (!trash || !trash->is_object()) return false;
-    const json::Value* dry = trash->find("dry_run");
-    if (!dry || !dry->is_bool()) return false;  // absent or mistyped: default off
+    if (!trash || !trash->is_object()) return true;
+    const auto* watch = trash->find("watch");
+    const auto* dry = trash->find("dry_run");
+    if (!watch || !watch->is_bool() || !watch->boolean || !dry || !dry->is_bool()) return true;
+    if (expected) {
+        const auto* mode = root.find("mode");
+        const auto* dav = root.find("webdav");
+        const auto* upload = root.find("upload");
+        if (!mode || !mode->is_string() || mode->str != "upload" || !dav || !dav->is_object())
+            return true;
+        auto matches = [](const json::Value* v, const std::string& value,
+                          const std::string& fallback = "") {
+            return v ? v->is_string() && v->str == value : value == fallback;
+        };
+        const auto* since = trash->find("since_ms");
+        const auto* generation = upload ? upload->find("recheck_id") : nullptr;
+        const auto* wifi = upload ? upload->find("wifi_only") : nullptr;
+        if (!matches(dav->find("url"), expected->webdav_url) ||
+            !matches(dav->find("root"), expected->webdav_root, "/MiGallerySync") ||
+            !matches(dav->find("user"), expected->webdav_user) ||
+            !matches(dav->find("pass"), expected->webdav_pass) ||
+            (since && (!since->is_number() || since->number != expected->since_ms)) ||
+            (!since && expected->since_ms != 0) ||
+            (generation && !generation->is_number()) ||
+            (generation ? generation->number : 0) != expected->recheck_id ||
+            (wifi && !wifi->is_bool()) || (wifi ? wifi->boolean : true) != expected->wifi_only)
+            return true;
+    }
     return dry->boolean;
 }
 
@@ -676,7 +722,9 @@ bool p1c_read_dry_run(const char* data_dir) {
 #include <cerrno>
 #include <sys/stat.h>
 
-#include "dav.h"  // dav::move_request: device-only, the host tests never link this
+#include "dav_verify.h"
+#include "queue.h"
+#include <memory>
 
 namespace mgs {
 namespace {
@@ -763,7 +811,13 @@ MoveEndpoint make_move_endpoint(const TrashConfig& config) {
 
 struct MoveContext {
     MoveEndpoint endpoint;
+    const TrashConfig* initial = nullptr;
     std::string lock_path;
+    std::string data_dir;
+    std::string local;
+    int64_t expected_size = 0;
+    std::string expected_sha;
+    bool wifi_only = true;
 };
 
 bool p1c_safe_lock_hook(void* raw) {
@@ -780,13 +834,32 @@ bool p1c_move_hook(void* raw, const std::string& src_path, const std::string& ds
         return false;
     }
     dav::Url src = ctx->endpoint.base;
-    src.path = src_path;
+    std::string prefix = src.path;
+    while (!prefix.empty() && prefix.back() == '/') prefix.pop_back();
+    src.path = prefix + src_path;
     src.query.clear();
     dav::Url dst = ctx->endpoint.base;
-    dst.path = dst_path;
+    dst.path = prefix + dst_path;
     dst.query.clear();
+    auto permitted = [&]() {
+        struct stat st {};
+        return !ctx->local.empty() && lstat(ctx->local.c_str(), &st) != 0 && errno == ENOENT &&
+               !p1c_safe_lock_hook(ctx) && !p1c_read_dry_run(ctx->data_dir.c_str(), ctx->initial) &&
+               (!ctx->wifi_only || (system_wifi_check() && system_wifi_check()->wifi_up()));
+    };
+    std::string digest, error;
+    auto block = [&](const std::string& reason) {
+        if (detail) *detail = reason;
+        return false;
+    };
+    if (!permitted() || ctx->expected_sha.size() != 64) return block("policy");
+    if (!dav::read_original_digest(src, ctx->endpoint.options, ctx->expected_size, &digest, &error))
+        return block("verify_" + error);
+    if (digest != ctx->expected_sha) return block("content_changed");
+    if (!permitted()) return block("policy");
     const dav::Result result =
             dav::move_request(src, dst, ctx->endpoint.options, /*overwrite=*/false);
+    if (result.status == 412) return block("destination_exists");
     if (result.error == dav::Error::Ok) {
         if (detail) *detail = result.status == 201 ? "moved_created" : "moved";
         return true;
@@ -866,63 +939,21 @@ std::vector<std::string> path_variants(const std::string& path) {
 }
 
 TrashSignals::Tri local_exists_for(const std::string& path) {
-    bool saw_absent = false;
-    for (const std::string& candidate : path_variants(path)) {
-        struct stat st {};
-        if (stat(candidate.c_str(), &st) == 0) return TrashSignals::Tri::Yes;
-        if (errno == ENOENT) {
-            saw_absent = true;
-        } else {
-            // EACCES / ELOOP / ... is not evidence of a delete.
-            return TrashSignals::Tri::Unknown;
-        }
-    }
-    // Only a definitive "every variant is absent" counts as No.
-    return saw_absent ? TrashSignals::Tri::No : TrashSignals::Tri::Unknown;
+    struct stat st {};
+    if (lstat(path.c_str(), &st) == 0) return TrashSignals::Tri::Yes;
+    return errno == ENOENT ? TrashSignals::Tri::No : TrashSignals::Tri::Unknown;
 }
 
 TrashSignals::Tri cloud_row_for(SnapshotCache* cache, const std::string& path) {
     std::string sql;
     if (!build_cloud_row_query(&sql)) return TrashSignals::Tri::Unknown;
     const SnapshotPolicy policy;
-    bool any_ok = false;
     for (const std::string& candidate : path_variants(path)) {
         int64_t count = -1;
         const SnapshotQueryResult result = snapshot_query(cache, sql.c_str(), candidate.c_str(),
                                                           count_row_cb, &count, monotonic_ms(), policy);
-        if (!result.ok) continue;
-        any_ok = true;
+        if (!result.ok || count < 0) return TrashSignals::Tri::Unknown;
         if (count > 0) return TrashSignals::Tri::Yes;
-    }
-    return any_ok ? TrashSignals::Tri::No : TrashSignals::Tri::Unknown;
-}
-
-using PathSet = std::unordered_set<std::string>;
-
-bool load_upload_journal(const std::string& journal_path, PathSet* paths) {
-    if (!paths) return false;
-    FILE* fp = std::fopen(journal_path.c_str(), "re");
-    if (!fp) return false;
-    paths->clear();
-    char line[1024];
-    while (std::fgets(line, sizeof(line), fp)) {
-        const char* op = std::strstr(line, "\"op\":\"add\"");
-        const char* field = std::strstr(line, "\"path\":\"");
-        if (!op || !field) continue;
-        field += std::strlen("\"path\":\"");
-        const char* end = std::strchr(field, '"');
-        if (!end || end <= field) continue;
-        paths->insert(std::string(field, static_cast<size_t>(end - field)));
-    }
-    std::fclose(fp);
-    return true;
-}
-
-TrashSignals::Tri remote_exists_for(const PathSet& paths, bool loaded, const std::string& path) {
-    if (!loaded) return TrashSignals::Tri::Unknown;
-    if (paths.empty()) return TrashSignals::Tri::No;
-    for (const std::string& candidate : path_variants(path)) {
-        if (paths.find(candidate) != paths.end()) return TrashSignals::Tri::Yes;
     }
     return TrashSignals::Tri::No;
 }
@@ -933,8 +964,10 @@ struct RoundContext {
     SnapshotCache* cloud_snapshot = nullptr;  // private copy of gallery.db
     const std::string* data_dir = nullptr;
     TrashLedger* ledger = nullptr;
-    PathSet* journal = nullptr;
-    bool journal_loaded = false;
+    MoveContext* move_ctx = nullptr;
+    std::unique_ptr<Queue> receipts;
+    bool loaded = false;
+    std::unordered_map<int64_t, int64_t>* retry_after = nullptr;
     int64_t now_s = 0;
     int64_t now_ms = 0;
     TrashMover* mover = nullptr;  // null in dry-run: no MOVE is ever attempted
@@ -951,15 +984,37 @@ bool delete_row_cb(void* raw, const SqliteRow& row) {
     if (!ctx || !ctx->planner) return true;
     TrashRecord record;
     if (!parse_delete_record_row(row, &record)) return true;
-    if (!ctx->ledger->ingest(record)) {
+    if (!trash_record_eligible(record, ctx->config->since_ms, ctx->now_s)) return true;
+    if (record.file_path.empty()) return true;
+    if (record.file_path.front() != '/') record.file_path.insert(0, "/storage/emulated/0/");
+    std::string rel, error;
+    if (!trash_relative_path(record.file_path, &rel, &error)) return true;
+    if (ctx->ledger->contains(record)) {
         ++ctx->planner->status().duplicates;
         return true;
     }
+    auto& retry = *ctx->retry_after;
+    if (retry.size() > kLedgerMaxEntries) retry.clear();
+    if (retry[record.id] > ctx->now_s) return true;
+    retry[record.id] = ctx->now_s + 60;
+    if (!ctx->receipts) {
+        QueueConfig qc;
+        qc.data_dir = *ctx->data_dir;
+        qc.recheck_id = ctx->config->recheck_id;
+        ctx->receipts = std::make_unique<Queue>(qc, nullptr, nullptr, nullptr, nullptr);
+        ctx->loaded = ctx->receipts->load_receipts();
+    }
+    auto& move = *ctx->move_ctx;
+    move.local = record.file_path;
     TrashSignals signals;
+    signals.remote_exists = ctx->loaded && ctx->receipts->receipt(
+            rel, record.deleted_ms, &move.expected_size, &move.expected_sha)
+            ? TrashSignals::Tri::Yes : TrashSignals::Tri::Unknown;
     signals.local_exists = local_exists_for(record.file_path);
-    signals.cloud_row_present = cloud_row_for(ctx->cloud_snapshot, record.file_path);
-    signals.remote_exists =
-            remote_exists_for(*ctx->journal, ctx->journal_loaded, record.file_path);
+    if (signals.remote_exists == TrashSignals::Tri::Yes &&
+        signals.local_exists == TrashSignals::Tri::No) {
+        signals.cloud_row_present = cloud_row_for(ctx->cloud_snapshot, record.file_path);
+    }
     // MediaStore is owned by the media provider; native code cannot see it.
     signals.mediastore_present = TrashSignals::Tri::Unknown;
 
@@ -986,11 +1041,26 @@ bool delete_row_cb(void* raw, const SqliteRow& row) {
         }
         if (outcome.state == TrashMoveState::Moved) {
             ++ctx->moved;
+            ctx->ledger->ingest(record);
+            retry.erase(record.id);
         } else if (outcome.state == TrashMoveState::Failed) {
             ++ctx->move_failed;
+            if (outcome.detail == "destination_exists" || outcome.detail == "content_changed" ||
+                outcome.detail == "verify_remote_size" || outcome.detail == "verify_BodyTooLarge") {
+                // A persistent conflict must not repeatedly download a large video.
+                ctx->ledger->ingest(record);
+                retry.erase(record.id);
+            } else {
+                retry[record.id] = ctx->now_s + 600;
+            }
             engine_log(ctx->data_dir->c_str(), "p1c_move_failed id=%lld reason=%s",
                        static_cast<long long>(record.id), outcome.detail.c_str());
         }
+    }
+    if ((ctx->loaded && decision.action == TrashAction::SkipNoRemote) ||
+        decision.action == TrashAction::SkipLocalOnly || ctx->config->dry_run) {
+        ctx->ledger->ingest(record);
+        retry.erase(record.id);
     }
     if (!ctx->log_throttled) {
         ctx->log_throttled = true;
@@ -1018,10 +1088,6 @@ namespace {
 
 void p1c_thread_main(std::string data_dir, TrashStatusSink sink, std::atomic<bool>* cancel,
                      TrashConfig config) {
-    config.journal_path = join_path(data_dir, "journal.log");
-    // guard.{h,cpp} carries no trash.dry_run (it belongs to the integration
-    // task), so P1c reads its own switch here. Fail closed: anything but a
-    // literal false keeps the dry-run plan.
     config.dry_run = p1c_read_dry_run(data_dir.c_str());
     TrashPlanner planner(config.dry_run, kTrashMaxPlansPerRound);
     planner.status().enabled = true;
@@ -1029,8 +1095,17 @@ void p1c_thread_main(std::string data_dir, TrashStatusSink sink, std::atomic<boo
 
     // Real mover. SAFE_LOCK was checked by p1c_start_for_process before this
     // thread existed, and p1c_safe_lock_hook re-checks it before every MOVE.
+    const TrashConfig initial = config;
     MoveContext move_ctx;
+    move_ctx.initial = &initial;
     move_ctx.endpoint = make_move_endpoint(config);
+    move_ctx.data_dir = data_dir;
+    move_ctx.wifi_only = config.wifi_only;
+    if (config.since_ms <= 0) {
+        // Upgrade from builds without an opt-in timestamp: leave historical rows alone.
+        config.since_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+    }
     move_ctx.lock_path = join_path(data_dir, "SAFE_LOCK");
     TrashMoverConfig mover_config;
     mover_config.dry_run = config.dry_run;
@@ -1113,9 +1188,7 @@ void p1c_thread_main(std::string data_dir, TrashStatusSink sink, std::atomic<boo
                config.debounce_ms, config.poll_ms, kTrashMaxPlansPerRound,
                sub_snapshot.dir.c_str());
 
-    PathSet journal;
-    bool journal_loaded = false;
-    int64_t journal_mtime = -1;
+    std::unordered_map<int64_t, int64_t> retry_after;
     TrashLedger ledger;
     int64_t next_poll_ms = 0;
     int64_t next_publish_ms = 0;
@@ -1170,16 +1243,6 @@ void p1c_thread_main(std::string data_dir, TrashStatusSink sink, std::atomic<boo
         }
         if (!schema_ok) continue;
 
-        struct stat jst {};
-        if (stat(config.journal_path.c_str(), &jst) == 0) {
-            if (!journal_loaded || jst.st_mtime != journal_mtime) {
-                journal_loaded = load_upload_journal(config.journal_path, &journal);
-                journal_mtime = jst.st_mtime;
-            }
-        } else {
-            journal_loaded = false;
-        }
-
         std::string sql;
         std::string error;
         if (!build_delete_record_query(schema, config.max_rows, &sql, &error)) {
@@ -1193,8 +1256,8 @@ void p1c_thread_main(std::string data_dir, TrashStatusSink sink, std::atomic<boo
         ctx.cloud_snapshot = &cloud_snapshot;
         ctx.data_dir = &data_dir;
         ctx.ledger = &ledger;
-        ctx.journal = &journal;
-        ctx.journal_loaded = journal_loaded;
+        ctx.move_ctx = &move_ctx;
+        ctx.retry_after = &retry_after;
         ctx.mover = mover.enabled() ? &mover : nullptr;
         ctx.now_s = static_cast<int64_t>(time(nullptr));
         ctx.now_ms = now;

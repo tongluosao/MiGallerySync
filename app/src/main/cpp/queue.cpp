@@ -1080,6 +1080,7 @@ bool Queue::replay_line(const std::string& line, bool* ok) {
     if (op_name == "skip") {
         Item& item = ensure_item();
         item.state = ItemState::Skip;
+        item.sha256 = json_string(value.find("sha256"), "");
         item.reason = json_string(value.find("reason"), "skipped");
         item.sent = json_number(value.find("sent"), item.sent);
         item.retry_at_ms = 0;
@@ -1139,12 +1140,34 @@ bool Queue::replay_journal(std::string* err) {
         start = newline + 1;
     }
     const uint64_t end = text.size();
+    if (end > good && jsonl_fd_ < 0) return false;
     if (end > good && jsonl_fd_ >= 0) {
         if (!truncate_fd(jsonl_fd_, good)) {
             set_err(err, "queue journal truncate: %s", strerror(errno));
             return false;
         }
     }
+    return true;
+}
+
+bool Queue::load_receipts() {
+    if (jsonl_fd_ >= 0 || data_dir_.empty()) return false;
+    items_.clear();
+    std::string err;
+    return load_snapshot(&err) && replay_journal(&err);
+}
+
+bool Queue::receipt(const std::string& rel, int64_t deleted_ms, int64_t* size,
+                    std::string* sha) const {
+    const auto it = items_.find(rel);
+    if (it == items_.end()) return false;
+    const auto& item = it->second;
+    if (item.state != ItemState::Ok &&
+        !(item.state == ItemState::Skip && item.reason == "remote_same")) return false;
+    if (item.sha256.size() != 64 || item.size <= 0 || item.ts <= 0 ||
+        item.ts > deleted_ms || item.recheck_id != config_.recheck_id) return false;
+    *size = item.size;
+    *sha = item.sha256;
     return true;
 }
 
@@ -1537,7 +1560,7 @@ void Queue::process(Item* item, std::atomic<bool>* cancel, RunStats* stats,
                         ++*failed;
                         return;
                     }
-                    skip_item(item, "remote_same");
+                    skip_item(item, "remote_same", local_sha);
                     ++*skipped;
                     return;
                 }
@@ -1877,14 +1900,16 @@ void Queue::cancel_attempt(Item* item, int attempt) {
     }
 }
 
-void Queue::skip_item(Item* item, const char* reason) {
+void Queue::skip_item(Item* item, const char* reason, const std::string& sha) {
     std::lock_guard<std::mutex> lock(mu_);
     item->state = ItemState::Skip;
+    item->sha256 = sha;
     item->reason = reason;
     item->retry_at_ms = 0;
     item->ts = now_ms();
     std::string write_err;
-    append_event("{\"op\":\"skip\"," + event_path(item->path) + ",\"reason\":\"" +
+    append_event("{\"op\":\"skip\"," + event_path(item->path) +
+                         ",\"sha256\":\"" + journal_escape(sha) + "\",\"reason\":\"" +
                          journal_escape(reason) + "\",\"sent\":" +
                          std::to_string(item->sent) + ",\"ts\":" + std::to_string(item->ts) + "}\n",
                  &write_err);

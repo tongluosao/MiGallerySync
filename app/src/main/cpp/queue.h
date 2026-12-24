@@ -236,6 +236,9 @@ class Queue {
     // Idempotent by path: an unchanged (size,mtime) record keeps its state, a
     // changed one resets to pending. Returns false only on a bad path/IO error.
     // Match only durable queue entries for the current target/reset generation.
+    // Read-only snapshot for trash checks. Never opens the writable journal.
+    bool load_receipts();
+    bool receipt(const std::string& rel, int64_t deleted_ms, int64_t* size, std::string* sha) const;
     bool admit_known(const std::string& path, int64_t size, int64_t mtime);
     bool enqueue(const std::string& rel_path, int64_t size, int64_t mtime, std::string* err);
 
@@ -348,7 +351,7 @@ class Queue {
     bool post_late_landing(Item* item, PostJob* job);
     void return_to_pending(Item* item, const char* reason);
     void cancel_attempt(Item* item, int attempt);
-    void skip_item(Item* item, const char* reason);
+    void skip_item(Item* item, const char* reason, const std::string& sha = {});
     void ok_item(Item* item, const std::string& sha256);
     void terminal(Item* item, const std::string& code);
     // "" when the local bytes may be uploaded, else the skip reason

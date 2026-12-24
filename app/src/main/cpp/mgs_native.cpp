@@ -918,7 +918,7 @@ void start_scanner_if_enabled() {
 //   and the P0.0 byte check both pass. Nothing downloads: events are log lines
 //   and /status counters, and P1b consumes them later.
 //   P1c watches gallery_sub.db-wal, reads DeleteRecord and records delete
-//   decisions in trash_plan.jsonl (0600); there is no mover in this phase.
+//   decisions in trash_plan.jsonl (0600). Verified backups can move to trash.
 // Wakes the P1b queue without owning it: the service may already be gone when a
 // late P1a callback lands, and copying the shared_ptr under the lock keeps that
 // safe. False means no service was listening, so the caller must not treat the
@@ -2742,7 +2742,7 @@ void start_meta_backfill_if_enabled() {
 
 void start_p1ac_if_enabled() {
     if (!g_guard_ready) return;
-    // Read-only watchers, but they still write trash_plan.jsonl: keep them out
+    // P1c can move remote files. Keep both watchers out
     // of a safe-locked / post-crash session.
     if (g_guard.safe_lock || g_guard.crash_flag) {
         // Both watchers are skipped here, so both say so: a parse of

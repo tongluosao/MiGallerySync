@@ -97,6 +97,7 @@ struct GuardState {
     // observes automatic-download events, P1c follows gallery_sub.db deletes.
     // Neither starts without an operator switch in config.json.
     bool p1a_enabled = false;  // events.auto_download / events.enabled
+    int64_t trash_since_ms = 0;
     bool p1c_enabled = false;  // trash.watch / trash.enabled
 
     bool restore_enabled = false;

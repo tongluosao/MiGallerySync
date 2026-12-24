@@ -139,6 +139,21 @@ int main() {
     run_upload_round(config, hooks, &cancel);
     assert(cloud.probes == after_stop + 71 && cloud.puts == 71 && backfills == 3);
     assert(status.snapshot().queue.pending == 0 && status.snapshot().queue.failed == 1);
+    {
+        Queue receipts(config.queue, nullptr, nullptr, nullptr, nullptr);
+        assert(receipts.load_receipts());
+        int64_t bytes = 0;
+        std::string hash;
+        assert(receipts.receipt("DCIM/1100.jpg", INT64_MAX, &bytes, &hash));
+        assert(bytes == 4 && hash.size() == 64);
+        assert(!receipts.receipt("DCIM/1100.jpg", 1, &bytes, &hash));
+        assert(!receipts.receipt("DCIM/1022.jpg", INT64_MAX, &bytes, &hash));
+        auto next = config.queue;
+        ++next.recheck_id;
+        Queue stale(next, nullptr, nullptr, nullptr, nullptr);
+        assert(stale.load_receipts());
+        assert(!stale.receipt("DCIM/1100.jpg", INT64_MAX, &bytes, &hash));
+    }
     // Old installations can have both limits. A generous byte allowance
     // must not stop the queue at 50. A smaller one must span all batches.
     for (const auto limit : {4096, 200, 241}) {
