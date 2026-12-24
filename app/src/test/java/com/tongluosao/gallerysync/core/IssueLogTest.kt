@@ -8,6 +8,13 @@ class IssueLogTest {
     private fun build(raw: String) = IssueLog.build(snapshot, 37, "1.3.0", "5.4.2.26-1008-cn",
         mapOf(IssueLog.Source.ENGINE to raw))
 
+    @Test fun reportsRcVersionWithoutAllowingArbitrarySuffixes() {
+        fun header(version: String) = IssueLog.build(snapshot, 37, version, "5.4.3.12-1116-cn",
+            emptyMap()).text.lineSequence().drop(1).first()
+        assertEquals("app=1.3.2-rc1 gallery=5.4.3.12-1116-cn sdk=37", header("1.3.2-rc1"))
+        assertTrue(header("1.3.2-rc1-private").startsWith("app=unknown "))
+    }
+
     @Test fun uploadBatchProgressIsVisibleWithoutMediaDetails() {
         val report = build("""
             queue_done attempted=50 pending=3039 budget=1 byte_budget=0 batch=1 more=1 path=/private

@@ -16,7 +16,7 @@ internal class IssueLog private constructor(val text: String, val events: Int) {
     enum class Source { ENGINE, NATIVE, MODULE, QUEUE }
 
     companion object {
-        private val versions = Regex("""[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,3}(?:\.[0-9]{1,3})?(?:-[0-9]{1,5}-cn)?""")
+        private val versions = Regex("""[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,3}(?:\.[0-9]{1,3})?(?:-[0-9]{1,5}-cn|-rc[1-9][0-9]?)?""")
         private val modes = setOf("read_only", "upload", "restore_dcim", "restore_test")
         private val events = """
             media_scan media_scan_reconcile media_scan_storage webdav_config control_listen
