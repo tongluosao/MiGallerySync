@@ -27,6 +27,49 @@ std::string linef(const char* fmt, ...) {
     return std::string(buf);
 }
 
+QueueStatus queue_status(const Queue::Counters& c) {
+    QueueStatus result;
+    result.pending = c.pending;
+    result.uploading = c.uploading;
+    result.done = c.done;
+    result.failed = c.failed;
+    result.bytes_total = c.bytes_total;
+    result.bytes_sent = c.bytes_sent;
+    result.skipped = c.skipped;
+    result.bytes_done = c.bytes_done;
+    result.speed_bps = c.speed_bps;
+    result.post_processing = c.post_processing;
+    result.updated_at = c.updated_at_ms / 1000;
+    return result;
+}
+
+// Keep a bounded, detached snapshot for unfinished work and conflicts. Never
+// retain the closed Queue, its DAV client or a reference to the round's hooks.
+void finish_status(StatusStore* status, const Queue::Counters& counters) {
+    if (!status) return;
+    if (counters.pending == 0 && counters.failed == 0) {
+        status->clear_queue();
+        return;
+    }
+    auto summary = queue_status(counters);
+    summary.speed_bps = 0;
+    auto rows = status->queue_items();
+    std::erase_if(rows, [](const QueueItemStatus& row) { return row.state == "done"; });
+    constexpr size_t kRetainedRows = kMaxQueueLimit;
+    if (rows.size() > kRetainedRows) {
+        std::stable_partition(rows.begin(), rows.end(),
+                              [](const QueueItemStatus& row) { return row.state == "failed"; });
+        rows.resize(kRetainedRows);
+    }
+    status->set_queue_providers(
+            [summary](QueueStatus* out) {
+                if (!out) return false;
+                *out = summary;
+                return true;
+            },
+            [rows = std::move(rows)] { return rows; });
+}
+
 class CvUploadSelfDriveClock final : public UploadSelfDriveClock {
   public:
     bool wait_for(int64_t ms, const std::atomic<bool>& stop) override {
@@ -199,17 +242,7 @@ UploadRoundStats run_upload_round(const UploadRoundConfig& config, const UploadR
                                 const auto q = weak_queue.lock();
                                 if (!q || !qout) return false;
                                 const mgs::Queue::Counters c = q->session_counters();
-                                qout->pending = c.pending;
-                                qout->uploading = c.uploading;
-                                qout->done = c.done;
-                                qout->failed = c.failed;
-                                qout->bytes_total = c.bytes_total;
-                                qout->bytes_sent = c.bytes_sent;
-                                qout->skipped = c.skipped;
-                                qout->bytes_done = c.bytes_done;
-                                qout->speed_bps = c.speed_bps;
-                                qout->post_processing = c.post_processing;
-                                qout->updated_at = c.updated_at_ms / 1000;
+                                *qout = queue_status(c);
                                 return true;
                             },
                             [weak_queue]() {
@@ -322,29 +355,46 @@ UploadRoundStats run_upload_round(const UploadRoundConfig& config, const UploadR
                       stats.skipped_origin, stats.skipped_ext, stats.skipped_zero,
                       stats.skipped_unstable, stats.skipped_dup, stats.skipped_excluded,
                       stats.errors, stats.budget_hit ? 1 : 0, stats.cancelled ? 1 : 0));
-    if (queue) {
-        const Queue::RunStats qs = queue->run(cancel);
+    // A file cap bounds one worker batch, not the time until the next file.
+    // Reuse this scan and its live status across batches. A byte budget remains
+    // a hard round limit, including when the very first file exceeds it.
+    Queue::Counters counters = queue->session_counters();
+    int batch = 0;
+    int64_t charged = 0;
+    for (;;) {
+        const int pending_before = counters.pending;
+        const Queue::RunStats qs = queue->run(cancel, charged);
+        charged += qs.bytes_charged;
         out.queue_ran = true;
         if (qs.cancelled) out.cancelled = true;
-        const Queue::Counters counters = queue->counters();
+        counters = queue->session_counters();
+        const bool more = qs.budget_hit && config.queue.max_files_per_run > 0 &&
+                !qs.byte_budget_hit && qs.attempted > 0 &&
+                counters.pending > 0 && counters.pending < pending_before &&
+                !qs.safe_lock && !out.cancelled && !(cancel && cancel->load());
         const std::string line = linef(
                 "queue_done attempted=%d uploaded=%d skipped=%d failed=%d budget=%d cancel=%d "
                 "safe_lock=%d wifi_blocked=%d pending=%d done=%d failed_total=%d "
-                "bytes_total=%lld bytes_sent=%lld post_processing=%d",
+                "bytes_total=%lld bytes_sent=%lld post_processing=%d byte_budget=%d batch=%d more=%d",
                 qs.attempted, qs.uploaded, qs.skipped, qs.failed, qs.budget_hit ? 1 : 0,
                 qs.cancelled ? 1 : 0, qs.safe_lock ? 1 : 0, qs.wifi_blocked ? 1 : 0,
                 counters.pending, counters.done, counters.failed,
                 static_cast<long long>(counters.bytes_total),
-                static_cast<long long>(counters.bytes_sent), counters.post_processing);
+                static_cast<long long>(counters.bytes_sent), counters.post_processing,
+                qs.byte_budget_hit ? 1 : 0, ++batch, more ? 1 : 0);
         emit(line);
         emit_engine(line);
-        if (hooks.status) hooks.status->clear_queue();
-        queue->close();
-        queue.reset();
+        if (!more) break;
     }
+    // An interrupted scan or a file replaced during verification needs a fresh
+    // stability check. Do not treat a permanent conflict as a reason to rescan.
+    if (counters.local_changed > 0 && !out.revisit_ms) out.revisit_ms = 15000;
+    finish_status(hooks.status, counters);
+    queue->close();
+    queue.reset();
     // metadata-v2-spec §8: backfill old remotes after the upload queue is
     // closed (independent connection options, bounded, cancellable).
-    if (hooks.meta_backfill_round &&
+    if (hooks.meta_backfill_round && !out.cancelled && !out.revisit_ms && counters.pending == 0 &&
         !(cancel && cancel->load()) && !config.queue.data_dir.empty()) {
         hooks.meta_backfill_round();
     }

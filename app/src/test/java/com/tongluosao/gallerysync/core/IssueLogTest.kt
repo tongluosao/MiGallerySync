@@ -8,6 +8,19 @@ class IssueLogTest {
     private fun build(raw: String) = IssueLog.build(snapshot, 37, "1.3.0", "5.4.2.26-1008-cn",
         mapOf(IssueLog.Source.ENGINE to raw))
 
+    @Test fun uploadBatchProgressIsVisibleWithoutMediaDetails() {
+        val report = build("""
+            queue_done attempted=50 pending=3039 budget=1 byte_budget=0 batch=1 more=1 path=/private
+            queue_done attempted=39 pending=0 budget=0 batch=62 more=0 name=private
+            event=meta_backfill_skip reason=mismatch_length
+            queue_done batch=private more=private
+        """.trimIndent()).text
+        assertTrue("byte_budget=0 batch=1 more=1" in report)
+        assertTrue("batch=62 more=0" in report)
+        assertTrue("reason=mismatch_length" in report)
+        assertFalse("private" in report)
+    }
+
     @Test fun knownDebugStagesSurviveWithoutFreeTextOrMediaKeys() {
         val report = IssueLog.build(snapshot, 37, null, null, mapOf(
             IssueLog.Source.ENGINE to """
