@@ -425,6 +425,10 @@ public final class RemoteHashes {
                 } catch (IOException first) {
                     client.putBytesDirect(remotePath, body);
                 }
+                if (!RemoteByteCheck.verifyComplete(client, remotePath, body.length,
+                        OriginalStore.sha256(body))) {
+                    throw new IOException("remote hash sidecar readback failed");
+                }
             }
 
             @Override

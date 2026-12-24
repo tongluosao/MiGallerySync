@@ -139,7 +139,7 @@ public final class ModuleMain extends XposedModule {
     }
 
     private void applyConfig(Config config) {
-        Logger.setVerbose(config.isVerboseLog());
+        Logger.setVerboseUntil(config.getVerboseUntil());
         GalleryHooks hooks = mHooks;
         if (hooks != null) {
             hooks.setConfig(config);

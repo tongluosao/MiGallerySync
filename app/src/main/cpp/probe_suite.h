@@ -250,7 +250,7 @@ void p26_observe(int slot, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t calle
 
 struct P26Status {
     bool enabled = false;
-    bool dry_run = true;
+    bool dry_run = false;
     int installed = 0;
     int a_slots = 0;
     int a_names = 0;

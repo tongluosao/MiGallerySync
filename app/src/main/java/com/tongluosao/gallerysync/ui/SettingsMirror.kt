@@ -1,5 +1,8 @@
 package com.tongluosao.gallerysync.ui
 
+import com.tongluosao.gallerysync.core.BackupMode
+import com.tongluosao.gallerysync.core.Config
+import com.tongluosao.gallerysync.core.AlbumScope
 import com.tongluosao.gallerysync.core.EngineConfig
 
 /**
@@ -16,8 +19,7 @@ import com.tongluosao.gallerysync.core.EngineConfig
  *       其余原样带出去；</li>
  *   <li><b>空值不覆盖</b>：界面上没填的 URL/账号/密码不能把引擎里已有的值抹成空串 ——
  *       那等于把已配好的备份悄悄关掉；</li>
- *   <li><b>不碰 {@code mode} 的恢复分支</b>：只在 {@code read_only}/{@code upload} 之间切；
- *       用户手动改成 {@code restore_*} 时，界面开关不许把它改回去。</li>
+ *   <li>恢复开启时保留恢复模式，关闭后按备份开关和 WebDAV 地址选择模式。</li>
  * </ol>
  */
 object SettingsMirror {
@@ -37,7 +39,7 @@ object SettingsMirror {
      * P3.1 / P3.3 的调试节，键名照抄引擎侧（{@code orig_open_hook.h} 的 {@code p31.*}、
      * {@code video_play_probe.h} 的 {@code p33.*}）。
      *
-     * <p>两个节都默认关、默认只演练：界面把它们放在"高级与调试"里而不是首页，
+     * <p>两个节和演练模式都默认关闭：界面把它们放在"高级与调试"里而不是首页，
      * 就是因为打开之后的每一次 open(2) 都走拦截路径，不能当日常开关。
      */
     const val SECTION_P31 = "p31"
@@ -49,7 +51,7 @@ object SettingsMirror {
     const val KEY_PASS = "pass"
     const val KEY_WIFI_ONLY = "wifi_only"
     const val KEY_CONCURRENCY = "concurrency"
-    const val KEY_MAX_BYTES = "max_bytes_per_run"
+    const val KEY_MAX_BYTES = "max_file_bytes"
     const val KEY_AUTO_DOWNLOAD = "auto_download"
     const val KEY_ENABLED = "enabled"
     const val KEY_WATCH = "watch"
@@ -100,18 +102,11 @@ object SettingsMirror {
         val password: String = "",
         val remoteRoot: String = "",
         val wifiOnly: Boolean = true,
-        val uploadConcurrency: Int = 1,
+        val uploadConcurrency: Int = 3,
+        val downloadConcurrency: Int = 8,
         val maxUploadBytes: Long = 0L,
-        val autoDownload: Boolean = false,
-        val trashSync: Boolean = false,
-        /**
-         * 高级设置里**显式**选择的"下载演练"；{@code null} 表示界面没设过，按主开关推导。
-         *
-         * <p>引擎的 {@code download.dry_run} 默认 true（宁可只判定不落盘），所以打开
-         * "自动补齐"时必须显式写 false，下载队列才真的下字节；反过来，高级设置里显式开着
-         * 演练的机器也不能被首页开关悄悄改掉 —— 那时传 true，这里就尊重它。
-         */
-        val downloadDryRun: Boolean? = null,
+        val autoDownload: Boolean = Config.DEFAULT_AUTO_DOWNLOAD,
+        val trashSync: Boolean = Config.DEFAULT_TRASH_SYNC_ENABLED,
         /**
          * "换机只下预览图"；{@code null} 表示这次不动引擎里已有的值。
          *
@@ -120,15 +115,15 @@ object SettingsMirror {
          * 写别的设置都会顺手把它抹成 false。
          */
         val previewOnly: Boolean? = null,
-        val slimEnabled: Boolean = false,
+        val slimEnabled: Boolean = Config.DEFAULT_SLIM_ENABLED,
         /**
          * "云端同步保存高清预览图"；{@code null} 表示这次不动引擎里已有的键。
          *
          * <p>键在 {@code slim.upload_preview}，节里还有引擎自己的 {@code dry_run} /
          * {@code preview_max_edge}，所以只覆盖自己那一个键，别的原样带出去。
          */
-        val uploadPreview: Boolean? = null,
-        val backupEnabled: Boolean = false
+        val uploadPreview: Boolean? = Config.DEFAULT_SLIM_UPLOAD_PREVIEW,
+        val backupEnabled: Boolean = Config.DEFAULT_BACKUP_ENABLED
     )
 
     /**
@@ -140,16 +135,30 @@ object SettingsMirror {
         val out = LinkedHashMap<String, Any?>(document ?: emptyMap())
 
         val webdav = LinkedHashMap<String, Any?>(sectionOf(out, SECTION_WEBDAV))
-        putIfPresent(webdav, KEY_URL, snapshot.baseUrl)
+        val oldUrl = webdav[KEY_URL]
+        val oldRoot = webdav[KEY_ROOT]
+        val oldUser = webdav[KEY_USER]
+        putIfPresent(webdav, KEY_URL, snapshot.baseUrl.trim())
+        // Never carry credentials from another server/account into a new one.
+        if (oldUrl != webdav[KEY_URL]) webdav[KEY_USER] = snapshot.username
+        if (oldUrl != webdav[KEY_URL] || (snapshot.username.isNotBlank() && oldUser != snapshot.username)) {
+            webdav[KEY_PASS] = snapshot.password
+        }
         putIfPresent(webdav, KEY_USER, snapshot.username)
         putIfPresent(webdav, KEY_PASS, snapshot.password)
         if (snapshot.remoteRoot.isNotBlank()) webdav[KEY_ROOT] = normalizeRoot(snapshot.remoteRoot)
         out[SECTION_WEBDAV] = webdav
 
         val upload = LinkedHashMap<String, Any?>(sectionOf(out, SECTION_UPLOAD))
+        if (oldUrl != null && (oldUrl != webdav[KEY_URL] || oldRoot != webdav[KEY_ROOT] ||
+                oldUser != webdav[KEY_USER])) bumpRecheck(upload)
+        upload.putIfAbsent("max_files_per_run", 0)
         upload[KEY_WIFI_ONLY] = snapshot.wifiOnly
-        upload[KEY_CONCURRENCY] = snapshot.uploadConcurrency.coerceIn(MIN_CONCURRENCY, MAX_CONCURRENCY)
-        upload[KEY_MAX_BYTES] = if (snapshot.maxUploadBytes > 0) snapshot.maxUploadBytes else 0L
+        upload[KEY_CONCURRENCY] = snapshot.uploadConcurrency.coerceIn(MIN_CONCURRENCY, MAX_UPLOAD_CONCURRENCY)
+        // Earlier builds wrote the per-file slider into the per-round budget.
+        if (KEY_MAX_BYTES !in upload && (upload["max_bytes_per_run"] as? Number)?.toLong() ==
+            snapshot.maxUploadBytes) upload["max_bytes_per_run"] = 0L
+        upload[KEY_MAX_BYTES] = snapshot.maxUploadBytes.coerceAtLeast(0L)
         out[SECTION_UPLOAD] = upload
 
         // P1a：相册自己的下载事件（events.auto_download；旧键 events.enabled 引擎仍兼容读取）。
@@ -161,55 +170,128 @@ object SettingsMirror {
 
         val download = LinkedHashMap<String, Any?>(sectionOf(out, SECTION_DOWNLOAD))
         download[KEY_ENABLED] = snapshot.autoDownload
-        // dry_run 默认 true（引擎 fail-closed）：主开关打开时必须落到 false，否则队列只记账。
-        // 高级设置显式给了值时尊重它；关闭主开关时不动这个键，下次打开仍按当时的显式选择走。
-        (snapshot.downloadDryRun ?: if (snapshot.autoDownload) false else null)
-            ?.let { download[KEY_DRY_RUN] = it }
+        // 并行路数必须和引擎 download.concurrency 对齐：缺这个键时引擎只按 1 路跑。
+        download[KEY_CONCURRENCY] = snapshot.downloadConcurrency.coerceIn(MIN_CONCURRENCY, MAX_DOWNLOAD_CONCURRENCY)
+        // dry_run 不再作为界面开关暴露，默认关闭；每次写这一节都固定落 false。
+        download[KEY_DRY_RUN] = false
         // 落点必须显式写：原位 album 是界面与引擎的契约（镜像目录只作冲突兜底）。
         // 用户手改过别的模式（mirror 等）时保留他的选择 —— 界面不许改回去
         download[KEY_MODE] = downloadMode(download[KEY_MODE] as? String)
         out[SECTION_DOWNLOAD] = download
 
-        // P1c：删除观察 + 远端 MOVE 进回收站。watch 决定"看不看删除"，dry_run 决定
-        // "真搬还是只写计划"；回收站开关打开就是要真搬，所以这里显式落 false。
+        // P1c：删除观察 + 远端 MOVE 进回收站。dry_run 不再作为用户开关，固定落 false。
         val trash = LinkedHashMap<String, Any?>(sectionOf(out, SECTION_TRASH))
         trash[KEY_WATCH] = snapshot.trashSync
-        if (snapshot.trashSync) trash[KEY_DRY_RUN] = false
+        trash[KEY_DRY_RUN] = false
         out[SECTION_TRASH] = trash
 
         val restore = LinkedHashMap<String, Any?>(sectionOf(out, SECTION_RESTORE))
         snapshot.previewOnly?.let { restore[KEY_PREVIEW_ONLY] = it }
+        restore.putIfAbsent(KEY_PREVIEW_ONLY, Config.DEFAULT_RESTORE_PREVIEW_ONLY)
+        restore.putIfAbsent(KEY_ENABLED, false)
+        restore[KEY_DRY_RUN] = false
         out[SECTION_RESTORE] = restore
 
         // 扫描是备份这一侧的前置：mode=upload 而 scan.enabled 没开时引擎根本不扫相册，
         // 界面看着在备份、实际一个文件都不会进队列（H4 实测的缺口）。它跟主开关走。
         val scan = LinkedHashMap<String, Any?>(sectionOf(out, SECTION_SCAN))
-        scan[KEY_ENABLED] = snapshot.backupEnabled
+        scan[KEY_ENABLED] = snapshot.backupEnabled && BackupMode.ready(webdav[KEY_URL] as? String)
         out[SECTION_SCAN] = scan
 
         val slim = LinkedHashMap<String, Any?>(sectionOf(out, SECTION_SLIM))
         slim[KEY_ENABLED] = snapshot.slimEnabled
+        slim[KEY_DRY_RUN] = false
         snapshot.uploadPreview?.let { slim[KEY_UPLOAD_PREVIEW] = it }
         // 白名单只清测试残留：App 不定义策略，但也不能把 "DCIM/P28Real" 这类验收脚本的
         // 遗留目录当成人配的策略带出去。
         EngineConfig.sanitizeAlbums(slim[KEY_ALBUMS])?.let { slim[KEY_ALBUMS] = it }
         out[SECTION_SLIM] = slim
 
-        modeFor(out["mode"] as? String, snapshot.backupEnabled)?.let { out["mode"] = it }
+        // 其余历史节里的 dry_run（含 patch 的 text_dry_run / 嵌套 text.dry_run）也归一为
+        // false：普通设置没有演练开关，不能让旧文档的 true 悄悄把引擎留在演练模式。
+        out.putIfAbsent("version", 1L)
+        val meta = LinkedHashMap(sectionOf(out, "meta"))
+        for (key in listOf(KEY_ENABLED, "backfill_enabled", "restore_enabled")) meta.putIfAbsent(key, true)
+        out["meta"] = meta
+        for (section in listOf(SECTION_PATCH, SECTION_PROBE, SECTION_P31, SECTION_P33)) {
+            out.putIfAbsent(section, mapOf(KEY_ENABLED to false))
+            val node = out[section] as? Map<*, *> ?: continue
+            val copy = LinkedHashMap<String, Any?>()
+            for ((key, value) in node) copy[key as String] = value
+            copy[KEY_DRY_RUN] = false
+            if (section == SECTION_PATCH) {
+                copy["text_dry_run"] = false
+                val text = copy["text"] as? Map<*, *>
+                if (text != null) {
+                    val nested = LinkedHashMap<String, Any?>()
+                    for ((key, value) in text) nested[key as String] = value
+                    nested[KEY_DRY_RUN] = false
+                    copy["text"] = nested
+                }
+            }
+            out[section] = copy
+        }
+
+        BackupMode.apply(out)
         return out
     }
 
-    /**
-     * 主开关 → 顶层 {@code mode}。
-     *
-     * <p>只动 read_only/upload 这一对：{@code restore_test}/{@code restore_dcim} 是用户显式选的
-     * 恢复演练，覆盖它就是"界面自作主张改了引擎的干活方式"。
-     */
-    fun modeFor(current: String?, backupEnabled: Boolean): String? = when {
-        current == null -> if (backupEnabled) MODE_UPLOAD else null
-        current != MODE_READ_ONLY && current != MODE_UPLOAD -> null
-        backupEnabled -> MODE_UPLOAD
-        else -> MODE_READ_ONLY
+    /** Changing an unrelated option must not resume an explicitly paused device. */
+    fun updateOptions(document: Map<String, Any?>?, snapshot: Snapshot): Map<String, Any?> {
+        val paused = document?.get(KEY_MODE) == MODE_READ_ONLY &&
+            !bool(document, SECTION_SCAN, KEY_ENABLED) &&
+            BackupMode.ready(string(document, SECTION_WEBDAV, KEY_URL))
+        return merge(document, if (paused) snapshot.copy(backupEnabled = false) else snapshot)
+    }
+
+    /** Explicit server edits allow clearing credentials, unlike partial switch updates. */
+    fun serverEdit(document: Map<String, Any?>?, snapshot: Snapshot): Map<String, Any?> {
+        val merged = merge(document, snapshot)
+        val webdav = LinkedHashMap(sectionOf(merged, SECTION_WEBDAV))
+        val accountCleared = !(webdav[KEY_USER] as? String).isNullOrBlank() && snapshot.username.isBlank()
+        webdav[KEY_URL] = snapshot.baseUrl
+        webdav[KEY_USER] = snapshot.username
+        webdav[KEY_PASS] = snapshot.password
+        val out = LinkedHashMap(merged)
+        out[SECTION_WEBDAV] = webdav
+        if (accountCleared) {
+            val upload = LinkedHashMap(sectionOf(out, SECTION_UPLOAD))
+            bumpRecheck(upload)
+            out[SECTION_UPLOAD] = upload
+        }
+        if (!BackupMode.ready(snapshot.baseUrl)) {
+            out[SECTION_SCAN] = sectionOf(out, SECTION_SCAN) + (KEY_ENABLED to false)
+            BackupMode.apply(out)
+        }
+        return out
+    }
+
+    /** Startup migration does not override a deliberately paused installation. */
+    fun initialize(document: Map<String, Any?>?, snapshot: Snapshot): Map<String, Any?>? {
+        if (bool(document, SECTION_RESTORE, KEY_ENABLED)) return document
+        if (BackupMode.restoring(document?.get(KEY_MODE))) {
+            val out = LinkedHashMap(document.orEmpty())
+            val ready = BackupMode.ready(string(out, SECTION_WEBDAV, KEY_URL))
+            out[SECTION_SCAN] = sectionOf(out, SECTION_SCAN) + (KEY_ENABLED to (ready && snapshot.backupEnabled))
+            BackupMode.apply(out)
+            return out
+        }
+        if (document?.get(KEY_MODE) != null || !BackupMode.ready(snapshot.baseUrl)) return document
+        if (string(document, SECTION_WEBDAV, KEY_URL) != null) return document
+        return merge(document, snapshot)
+    }
+
+    private fun bumpRecheck(upload: MutableMap<String, Any?>) {
+        val old = (upload["recheck_id"] as? Number)?.toLong() ?: 0L
+        upload["recheck_id"] = if (old == Long.MAX_VALUE) 1L else old + 1L
+    }
+
+    fun recheck(document: Map<String, Any?>?): Map<String, Any?> {
+        val upload = LinkedHashMap(sectionOf(document.orEmpty(), SECTION_UPLOAD))
+        bumpRecheck(upload)
+        // A recheck must never force overwrite of an existing remote object.
+        upload["overwrite"] = false
+        return document.orEmpty() + (SECTION_UPLOAD to upload)
     }
 
     /**
@@ -240,11 +322,31 @@ object SettingsMirror {
         return node[key] as? String
     }
 
+    /**
+     * 相册勾选落盘：把同一份相对相册列表写进 {@code scan.albums} 与 {@code slim.albums}，
+     * 让上传范围和空间优化范围永远一致（空数组 = 一个相册都不选）。
+     */
+    fun mergeAlbumScope(document: Map<String, Any?>?, albums: List<String>): Map<String, Any?> {
+        val clean = AlbumScope.sanitizeRelative(albums)
+        val out = LinkedHashMap<String, Any?>(document ?: emptyMap())
+        val scan = LinkedHashMap<String, Any?>(sectionOf(out, SECTION_SCAN))
+        scan[KEY_ALBUMS] = clean
+        out[SECTION_SCAN] = scan
+        val slim = LinkedHashMap<String, Any?>(sectionOf(out, SECTION_SLIM))
+        slim[KEY_ALBUMS] = clean
+        out[SECTION_SLIM] = slim
+        return out
+    }
+
     /** 单个开关：给"高级与调试"里那些逐项拨的键用（P2.5 / P2.6 / P3.1 / P3.3） */
     fun mergeBool(document: Map<String, Any?>?, section: String, key: String, value: Boolean): Map<String, Any?> {
         val out = LinkedHashMap<String, Any?>(document ?: emptyMap())
         val node = LinkedHashMap<String, Any?>(sectionOf(out, section))
         node[key] = value
+        // 这些节的历史配置可能带 dry_run=true；普通设置不再提供演练开关，顺手归一为 false。
+        if (section == SECTION_PATCH || section == SECTION_PROBE || section == SECTION_P31) {
+            node[KEY_DRY_RUN] = false
+        }
         out[section] = node
         return out
     }
@@ -259,7 +361,11 @@ object SettingsMirror {
     }
 
     const val MIN_CONCURRENCY = 1
-    const val MAX_CONCURRENCY = 4
+    /** upload.concurrency 上限，与 Config.MAX_UPLOAD_CONCURRENCY / 引擎 guard 一致 */
+    const val MAX_UPLOAD_CONCURRENCY = 8
+    /** download.concurrency 上限，与 Config.MAX_DOWNLOAD_CONCURRENCY / 引擎 guard 一致 */
+    const val MAX_DOWNLOAD_CONCURRENCY = 16
+    const val MAX_CONCURRENCY = MAX_UPLOAD_CONCURRENCY
 
     private fun sectionOf(document: Map<String, Any?>, section: String): Map<String, Any?> {
         val node = document[section] as? Map<*, *> ?: return emptyMap()

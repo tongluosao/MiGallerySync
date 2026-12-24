@@ -1,6 +1,10 @@
 package com.tongluosao.gallerysync.ui
 
-import android.content.res.Configuration
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.remember
+import top.yukonga.miuix.kmp.theme.ColorSchemeMode
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.theme.ThemeController
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -57,20 +61,21 @@ class SettingsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            ApplySystemBarStyle(this, isDarkTheme())
-            val slimState by slim.state.collectAsState()
-            MainScreen(
-                settings = model,
-                progress = progress,
-                slim = slimState,
-                staging = staging.state,
-                onRequestMediaPermission = ::requestMediaPermission,
-                onSlimStart = { concurrency ->
-                    // 压图是阻塞重活：跑完再发开始命令，否则引擎拿不到预置文件只能空跑
-                    staging.start(this) { slim.requestStart(this, concurrency) }
-                },
-                onSlimStop = { slim.requestStop(this) }
-            )
+            GalleryTheme(this, model.themeModeIndex) {
+                val slimState by slim.state.collectAsState()
+                MainScreen(
+                    settings = model,
+                    progress = progress,
+                    slim = slimState,
+                    staging = staging.state,
+                    onRequestMediaPermission = ::requestMediaPermission,
+                    onSlimStart = { concurrency ->
+                        // 压图是阻塞重活：跑完再发开始命令，否则引擎拿不到预置文件只能空跑
+                        staging.start(this) { slim.requestStart(this, concurrency) }
+                    },
+                    onSlimStop = { slim.requestStop(this) }
+                )
+            }
         }
     }
 
@@ -92,6 +97,7 @@ class SettingsActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         model.flushPending()
+        model.requestServerCommit()
     }
 
     override fun onDestroy() {
@@ -110,19 +116,30 @@ class SettingsActivity : ComponentActivity() {
         }
         mediaPermissionLauncher.launch(missing.toTypedArray())
     }
+}
 
-    private fun isDarkTheme(): Boolean = when (model.themeModeIndex) {
+/** Both entry points use the same theme and update system bars when the theme changes. */
+@Composable
+internal fun GalleryTheme(activity: ComponentActivity, mode: Int, content: @Composable () -> Unit) {
+    val scheme = when (mode) {
+        SettingsModel.THEME_LIGHT -> ColorSchemeMode.Light
+        SettingsModel.THEME_DARK -> ColorSchemeMode.Dark
+        else -> ColorSchemeMode.System
+    }
+    val dark = when (mode) {
         SettingsModel.THEME_LIGHT -> false
         SettingsModel.THEME_DARK -> true
-        else -> resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
-                Configuration.UI_MODE_NIGHT_YES
+        else -> isSystemInDarkTheme()
     }
+    ApplySystemBarStyle(activity, dark)
+    val controller = remember(scheme) { ThemeController(colorSchemeMode = scheme) }
+    MiuixTheme(controller = controller) { content() }
 }
 
 /** 状态栏与导航栏透明，交给 MiuixTheme 自己出前景色；深色切换时重挂一次 */
 @Composable
 private fun ApplySystemBarStyle(activity: ComponentActivity, dark: Boolean) {
-    DisposableEffect(dark) {
+    DisposableEffect(activity, dark) {
         activity.enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { dark },
             navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { dark }

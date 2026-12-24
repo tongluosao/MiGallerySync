@@ -45,7 +45,7 @@ class NativeStatusClientTest {
         val result = client.poll()
         assertTrue("应命中 39218，实际 $result", result is NativePollResult.Detected)
         assertEquals(39218, client.cachedPort)
-        assertEquals(listOf("39217/health", "39218/health", "39218/status"), recorder.calls)
+        assertEquals(listOf("39217/health", "39218/health", "39218/status?limit=200"), recorder.calls)
     }
 
     @Test
@@ -69,7 +69,7 @@ class NativeStatusClientTest {
         assertEquals(39218, client.cachedPort)
         // 先试缓存的 39217（失败），再按顺序扫到 39218
         assertEquals("39217/health", recorder.calls.first())
-        assertEquals(listOf("39217/health", "39218/health", "39218/status"), recorder.calls)
+        assertEquals(listOf("39217/health", "39218/health", "39218/status?limit=200"), recorder.calls)
     }
 
     @Test
@@ -81,7 +81,7 @@ class NativeStatusClientTest {
         assertTrue(client.poll() is NativePollResult.Detected)
         recorder.calls.clear()
         assertTrue(client.poll() is NativePollResult.Detected)
-        assertEquals(listOf("39217/health", "39217/status"), recorder.calls)
+        assertEquals(listOf("39217/health", "39217/status?limit=200"), recorder.calls)
     }
 
     @Test

@@ -3,7 +3,9 @@ package com.tongluosao.gallerysync.hook;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
+import com.tongluosao.gallerysync.core.GallerySnapshot;
 import com.tongluosao.gallerysync.core.Logger;
+import com.tongluosao.gallerysync.core.MetaV2;
 import com.tongluosao.gallerysync.hook.gallery.Binding;
 import com.tongluosao.gallerysync.hook.gallery.Profiles;
 
@@ -36,6 +38,7 @@ public final class CloudItemReader {
     private static final int PRIORITY_THUMBNAIL = 6;
 
     private final Field fDbCloud;
+    private final Class<?> mDbClass;
     private final Field fPriority;
     private final Method mGetId;
     private final Method mGetLocalFile;
@@ -56,6 +59,7 @@ public final class CloudItemReader {
         // com.miui.gallery.data.local.DBItem 只是一个带 getId() 的接口，
         // getLocalFile/getSize 这些方法全在 DBImage 上，猜错就整条链路放行
         Class<?> dbCls = fDbCloud.getType();
+        mDbClass = dbCls;
         mGetId = dbCls.getMethod("getId");
         mGetLocalFile = dbCls.getMethod("getLocalFile");
         mGetSize = dbCls.getMethod("getSize");
@@ -168,11 +172,52 @@ public final class CloudItemReader {
             // cloud 表的 _id：相册自己也是拿它当条件写 localFlag=0 的
             Object idObj = mGetId.invoke(dbItem);
             String rowId = idObj == null ? null : String.valueOf(idObj);
-            return new Item(path, size, priority, video, date, sha1, rowId);
+            MetaV2.Gallery gallery = readGallery(mDbClass, dbItem, rowId, date);
+            return new Item(path, size, priority, video, date, sha1, rowId, gallery);
         } catch (Throwable t) {
             Logger.d("event=item_read_failed item=" + requestCloudItem.getClass().getName());
             return null;
         }
+    }
+
+    /**
+     * Best-effort snapshot of the cloud row's gallery fields (spec §4.8). Every getter is
+     * optional: a host version that renamed/removed one simply contributes a null field.
+     */
+    private static MetaV2.Gallery readGallery(Class<?> dbCls, Object dbItem, String rowId,
+            long date) {
+        try {
+            return GallerySnapshot.build(
+                    GallerySnapshot.parseLong(rowId),
+                    optionalString(dbCls, dbItem, "getServerId"),
+                    GallerySnapshot.parseLong(optional(dbCls, dbItem, "getAlbumId")),
+                    optionalString(dbCls, dbItem, "getAlbumName"),
+                    optionalString(dbCls, dbItem, "getDescription"),
+                    GallerySnapshot.asBoolean(optional(dbCls, dbItem, "getIsFavorite")),
+                    GallerySnapshot.parseLong(optional(dbCls, dbItem, "getDateTaken")),
+                    GallerySnapshot.parseLong(optional(dbCls, dbItem, "getMixedDateTime")),
+                    GallerySnapshot.parseInt(optional(dbCls, dbItem, "getWidth")),
+                    GallerySnapshot.parseInt(optional(dbCls, dbItem, "getHeight")),
+                    GallerySnapshot.parseInt(optional(dbCls, dbItem, "getLocalFlag")),
+                    date);
+        } catch (Throwable t) {
+            return GallerySnapshot.build(GallerySnapshot.parseLong(rowId), null, null, null,
+                    null, null, null, null, null, null, null, date);
+        }
+    }
+
+    private static Object optional(Class<?> cls, Object target, String method) {
+        try {
+            Method m = cls.getMethod(method);
+            return m.invoke(target);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String optionalString(Class<?> cls, Object target, String method) {
+        Object v = optional(cls, target, method);
+        return v == null ? null : String.valueOf(v);
     }
 
     public static final class Item {
@@ -184,9 +229,16 @@ public final class CloudItemReader {
         public final String sha1;
         /** cloud 表行号，上传成功后按它写回 localFlag；读不到时为 null，只影响标记不影响上传 */
         public final String rowId;
+        /** cloud 行元数据快照（规格 §4.8）；旧构造点没有时为 null */
+        public final MetaV2.Gallery gallery;
 
         Item(String path, long size, int priority, boolean video, long date, String sha1,
                 String rowId) {
+            this(path, size, priority, video, date, sha1, rowId, null);
+        }
+
+        Item(String path, long size, int priority, boolean video, long date, String sha1,
+                String rowId, MetaV2.Gallery gallery) {
             this.path = path;
             this.size = size;
             this.priority = priority;
@@ -194,6 +246,7 @@ public final class CloudItemReader {
             this.date = date;
             this.sha1 = sha1;
             this.rowId = rowId;
+            this.gallery = gallery;
         }
 
         @Override

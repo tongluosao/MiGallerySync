@@ -8,12 +8,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -50,6 +53,12 @@ internal fun NativeSlimCard(
     val view = NativeSlim.of(state.status)
     var restoreText by rememberSaveable { mutableStateOf("") }
     val target = NativeSlim.restoreTarget(restoreText)
+    // 引擎只消费 <原图>.mgs-preview-src，不会自己编码：点"立即瘦身"前必须先跑一轮
+    // NativePreviewStager，否则全部候选都会以 no_staged_preview 跳过，看起来像没生效。
+    val context = LocalContext.current
+    val stagingModel = remember { SlimStagingModel() }
+    DisposableEffect(Unit) { onDispose { stagingModel.close() } }
+    val staging = stagingModel.state
     Card(
         modifier = Modifier.fillMaxWidth().padding(horizontal = ScreenMargin),
         insideMargin = PaddingValues(16.dp)
@@ -144,12 +153,19 @@ internal fun NativeSlimCard(
             ) {
                 TextButton(
                     text = stringResource(R.string.native_slim_btn_now),
-                    onClick = { onControl(NativeControlAction.SLIM_NOW, null) },
-                    enabled = view.canSlimNow && controlState.busy == null,
+                    onClick = {
+                        stagingModel.start(context) {
+                            onControl(NativeControlAction.SLIM_NOW, null)
+                        }
+                    },
+                    enabled = view.canSlimNow &&
+                        controlState.busy == null &&
+                        staging !is SlimStagingModel.State.Running,
                     minWidth = 0.dp,
                     insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                 )
             }
+            StagingLine(staging, Modifier)
             TextField(
                 value = restoreText,
                 onValueChange = { restoreText = it },

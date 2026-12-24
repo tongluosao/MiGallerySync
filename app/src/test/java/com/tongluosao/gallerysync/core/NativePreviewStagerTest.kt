@@ -107,14 +107,16 @@ class NativePreviewStagerTest {
         assertEquals(NativePreviewStager.DEFAULT_ROOTS, defaults.roots)
 
         val document = mapOf(
+            "scan" to mapOf("albums" to listOf("DCIM/Camera", "Pictures", "DCIM/Screenshots")),
             "slim" to mapOf(
                 "min_age_days" to 3,
                 "min_bytes" to 2_000_000,
                 "max_files" to 12,
                 "preview_max_edge" to 1280,
-                "preview_quality" to 70
-            ),
-            "scan" to mapOf("dirs" to listOf("/sdcard/DCIM/Camera"))
+                "preview_quality" to 70,
+                // 上传选了三册、优化只选两册：优化取交集，不能更宽
+                "albums" to listOf("DCIM/Camera", "/sdcard/Pictures")
+            )
         )
         val request = NativePreviewStager.parseRequest(document)
         assertEquals(3, request.minAgeDays)
@@ -122,7 +124,38 @@ class NativePreviewStagerTest {
         assertEquals(12, request.maxFiles)
         assertEquals(1280, request.maxEdge)
         assertEquals(70, request.quality)
-        assertEquals(listOf("/sdcard/DCIM/Camera"), request.roots)
+        assertEquals(
+            listOf("/storage/emulated/0/DCIM/Camera", "/storage/emulated/0/Pictures"),
+            request.roots
+        )
+
+        // slim 想包含未上传的 Screenshots 时被上传范围裁掉
+        val widerSlim = NativePreviewStager.parseRequest(
+            mapOf(
+                "scan" to mapOf("albums" to listOf("DCIM/Camera")),
+                "slim" to mapOf("albums" to listOf("DCIM/Camera", "DCIM/Screenshots"))
+            )
+        )
+        assertEquals(listOf("/storage/emulated/0/DCIM/Camera"), widerSlim.roots)
+
+        // 显式一个都不选 = 空范围，不再回退整库；max_files=0 必须保持 0（不限）
+        val none = NativePreviewStager.parseRequest(
+            mapOf(
+                "scan" to mapOf("albums" to emptyList<String>()),
+                "slim" to mapOf("albums" to emptyList<String>(), "max_files" to 0)
+            )
+        )
+        assertTrue(none.roots.isEmpty())
+        assertEquals(0, none.maxFiles)
+
+        // 旧配置只有 scan.dirs：优化范围继承它，不能偷偷放大到整库
+        val legacy = NativePreviewStager.parseRequest(
+            mapOf(
+                "scan" to mapOf("dirs" to listOf("/sdcard/Download")),
+                "slim" to mapOf("albums" to emptyList<String>())
+            )
+        )
+        assertEquals(listOf("/storage/emulated/0/Download"), legacy.roots)
 
         // 越界值要夹住：quality=900 会让编码器抛，"用户改坏一个数字"不该变成崩溃
         val clamped = NativePreviewStager.parseRequest(
@@ -130,6 +163,41 @@ class NativePreviewStagerTest {
         )
         assertEquals(100, clamped.quality)
         assertEquals(320, clamped.maxEdge)
+    }
+
+    @Test
+    fun mediaStorePathsAndRootsNormalizeToEngineStorageRoot() {
+        assertEquals("/storage/emulated/0/DCIM/Camera/a.jpg",
+            NativePreviewStager.normalizeStoragePath("/sdcard/DCIM/Camera/a.jpg/"))
+        assertEquals("/storage/emulated/0/DCIM/a.jpg",
+            NativePreviewStager.normalizeStoragePath("/storage/self/primary/DCIM/a.jpg"))
+        assertEquals("/storage/ABCD-1234/DCIM/a.jpg",
+            NativePreviewStager.normalizeStoragePath("/storage/ABCD-1234/DCIM/a.jpg"))
+        val request = NativePreviewStager.parseRequest(
+            mapOf("slim" to mapOf("albums" to listOf("/sdcard/DCIM/Camera", "Pictures/WeChat")))
+        )
+        assertEquals(
+            listOf("/storage/emulated/0/DCIM/Camera", "/storage/emulated/0/Pictures/WeChat"),
+            request.roots
+        )
+    }
+
+    @Test
+    fun candidatePathMatchesEnginePhotoRules() {
+        listOf(
+            "/storage/emulated/0/DCIM/Camera/a.jpg",
+            "/storage/emulated/0/DCIM/Camera/a.JPEG",
+            "/storage/emulated/0/DCIM/Camera/a.heic",
+            "/storage/emulated/0/DCIM/Camera/a.HEIF"
+        ).forEach { assertTrue(it, NativePreviewStager.isCandidatePath(it)) }
+        listOf(
+            "/storage/emulated/0/DCIM/Screenshots/s.png",
+            "/storage/emulated/0/DCIM/Camera/a.webp",
+            "/storage/emulated/0/DCIM/Camera/a.gif",
+            "/storage/emulated/0/DCIM/Camera/.hidden.jpg",
+            "/storage/emulated/0/DCIM/Camera/a.jpg.mgs-preview-src",
+            "/storage/emulated/0/DCIM/Camera/a.part-1.jpg"
+        ).forEach { assertFalse(it, NativePreviewStager.isCandidatePath(it)) }
     }
 
     @Test
@@ -215,6 +283,22 @@ class NativePreviewStagerTest {
         // 缓存里的中间文件在落位后要清掉，否则每次优化都会攒一堆几 MB 的临时图
         val leftovers = cache.listFiles()?.filter { it.name.startsWith("preview-") } ?: emptyList()
         assertTrue("缓存应被清理：$leftovers", leftovers.isEmpty())
+    }
+
+    @Test
+    fun maxFilesZeroStagesEveryCandidateLikeEngineUnlimited() {
+        val shell = FakeShell()
+        val candidates = listOf("a.jpg", "b.jpg", "c.jpg").map { name ->
+            NativePreviewStager.Candidate(
+                "/storage/emulated/0/DCIM/Camera/" + name, 8L shl 20, 1_000_000L, false
+            )
+        }
+        val result = NativePreviewStager(FakeEnv(candidates = candidates, cache = tempDir()), shell)
+            .stage(NativePreviewStager.Request(maxFiles = 0), now = 900_000_000_000L)
+        assertEquals("result=" + result + " scripts=" + shell.scripts.size, 3, result.staged)
+        assertEquals(0, result.skipped)
+        assertEquals(0, result.failed)
+        assertEquals(3, shell.scripts.size)
     }
 
     @Test

@@ -13,7 +13,7 @@ public final class Logger {
     public static final String TAG = "MiGallerySync";
 
     private static volatile XposedInterface sXposed;
-    private static volatile boolean sVerbose = true;
+    private static volatile long sVerboseUntil;
 
     private Logger() {
     }
@@ -22,16 +22,17 @@ public final class Logger {
         sXposed = xposed;
     }
 
-    public static void setVerbose(boolean verbose) {
-        sVerbose = verbose;
+    public static void setVerboseUntil(long until) {
+        sVerboseUntil = until;
     }
 
     public static boolean isVerbose() {
-        return sVerbose;
+        long until = sVerboseUntil;
+        return until > 0 && Config.verboseActive(until, System.currentTimeMillis());
     }
 
     public static void d(String msg) {
-        if (sVerbose) {
+        if (isVerbose()) {
             log(Log.DEBUG, msg, null);
         }
     }

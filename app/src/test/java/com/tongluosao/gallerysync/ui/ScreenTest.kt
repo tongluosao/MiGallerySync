@@ -14,7 +14,7 @@ class ScreenTest {
         assertEquals(Screen.TRANSFERS, Screen.TRANSFER_QUEUE.parent)
         assertEquals(Screen.HOME, Screen.ADVANCED.parent)
         // 首页四块各自的二级页：云端存储 / 备份与恢复 / 空间优化（含原图恢复）
-        listOf(Screen.SERVER, Screen.SYNC, Screen.SPACE, Screen.RESTORE, Screen.NATIVE_SLIM).forEach {
+        listOf(Screen.SERVER, Screen.SYNC, Screen.ALBUMS, Screen.SPACE, Screen.RESTORE, Screen.NATIVE_SLIM).forEach {
             assertEquals(Screen.HOME, it.parent)
         }
         // 只有"高级与调试"这一块再往下挂一层
@@ -29,7 +29,7 @@ class ScreenTest {
             Screen.DIAGNOSTICS, Screen.NATIVE_SLIM, Screen.QUEUE, Screen.TRANSFER_QUEUE).forEach {
             assertTrue(it.name, it.observesEngine)
         }
-        listOf(Screen.SLIM, Screen.SERVER, Screen.SYNC, Screen.SPACE, Screen.ENGINE, Screen.MAINTENANCE)
+        listOf(Screen.SLIM, Screen.SERVER, Screen.SYNC, Screen.ALBUMS, Screen.SPACE, Screen.ENGINE, Screen.MAINTENANCE)
             .forEach { assertFalse(it.name, it.observesEngine) }
     }
 

@@ -22,6 +22,12 @@ import java.util.concurrent.FutureTask;
  */
 public final class ProbeCoalescer {
 
+    /** Only a directory listing can be shared. A direct fallback describes the owner alone. */
+    static RemoteStat resolve(boolean owner, RemoteStat result, Map<String, Long> listing, String name) {
+        if (owner || result == null) return result;
+        return listing == null ? null : RemoteStat.of(listing, name);
+    }
+
     /** 目录 → 正在飞的那次探测 */
     private final Map<String, FutureTask<RemoteStat>> mByDir = new HashMap<>();
 

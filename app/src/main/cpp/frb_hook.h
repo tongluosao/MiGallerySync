@@ -51,7 +51,7 @@ bool frb_target_from_index(int index, FrbTarget* out);
 
 struct FrbPatchConfig {
     bool enabled = false;   // patch.enabled
-    bool dry_run = true;    // patch.dry_run (default true until an offset is proven)
+    bool dry_run = false;   // patch.dry_run (default false)
     bool synced_count = false;  // patch.synced_count
     bool cloud_space = false;   // patch.cloud_space
     int synced_count_offset = -1;  // -1 = not measured yet -> dry-run only

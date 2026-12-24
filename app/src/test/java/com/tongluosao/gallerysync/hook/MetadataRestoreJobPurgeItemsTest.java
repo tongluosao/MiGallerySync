@@ -355,9 +355,8 @@ public class MetadataRestoreJobPurgeItemsTest {
     @Test
     public void multiplePurgeItemsPassParse() throws Exception {
         Assume.assumeTrue("单测 JVM 里的 org.json 不可用（android.jar 打桩）", jsonUsable());
-        String body = "{\"jobId\":\"purge-items-multi\",\"target\":\"" + TARGET + "\",\"items\":["
-                + purgeItem("15563", LENGTH, "") + "," + purgeItem("16001", LENGTH, "") + "]}";
-        assertEquals(null, parseFailure(writeRequest("purge-items-multi", body)));
+        String items = purgeItem("15563", LENGTH, "") + "," + purgeItem("16001", LENGTH, "");
+        assertEquals(null, parseFailure(writeRequest("purge-items-multi", items)));
     }
 
     // ------------------------------------------------------------ 工具

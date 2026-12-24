@@ -210,12 +210,20 @@ public final class HostSyncState {
      * 反而把要补的 push 挡在后面。我们只需要相册枚举脏项，那就只点 push。
      */
     public void requestSync(Context context) {
+        requestSync(context, REQUEST_INTERVAL, "queue_idle");
+    }
+
+    public void requestAfterSave(Context context) {
+        requestSync(context, 4_000L, "media_saved");
+    }
+
+    private void requestSync(Context context, long interval, String reason) {
         if (mRequestSync == null || context == null) {
             return;
         }
         long now = System.currentTimeMillis();
         synchronized (this) {
-            if (now - mLastRequest < REQUEST_INTERVAL) {
+            if (now - mLastRequest < interval) {
                 return;
             }
             mLastRequest = now;
@@ -223,7 +231,7 @@ public final class HostSyncState {
         try {
             Object request = mRequestCtor.newInstance(mPowerForceType, SYNC_REASON_PUSH, false, true);
             mRequestSync.invoke(null, context, request);
-            Logger.i("event=host_sync_requested reason=queue_idle");
+            Logger.i("event=host_sync_requested reason=" + reason);
         } catch (Throwable t) {
             Logger.w("event=host_sync_request_failed", t);
         }

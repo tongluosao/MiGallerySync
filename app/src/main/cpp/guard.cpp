@@ -1,6 +1,8 @@
 #include "guard.h"
 
 #include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -80,13 +82,14 @@ int64_t get_int64(const json::Value* obj, const char* key, int64_t fallback) {
     return static_cast<int64_t>(v->number);
 }
 
-std::vector<std::string> get_string_array(const json::Value* obj, const char* key) {
+std::vector<std::string> get_string_array(const json::Value* obj, const char* key,
+                                           size_t max_count = 32) {
     std::vector<std::string> out;
     if (!obj) return out;
     const json::Value* v = obj->find(key);
     if (!v || !v->is_array()) return out;
     for (const json::Value& item : v->array) {
-        if (item.is_string() && !item.str.empty() && out.size() < 32) out.push_back(item.str);
+        if (item.is_string() && !item.str.empty() && out.size() < max_count) out.push_back(item.str);
     }
     return out;
 }
@@ -217,10 +220,12 @@ GuardState guard_init(const char* data_dir) {
             }
 
             const json::Value* upload = root.find("upload");
+            state.max_file_bytes = get_int64(upload, "max_file_bytes", 0);
+            state.recheck_id = get_int64(upload, "recheck_id", 0);
             state.wifi_only = get_bool(upload, "wifi_only", true);
-            state.concurrency = get_int(upload, "concurrency", 2);
+            state.concurrency = get_int(upload, "concurrency", 3);
             if (state.concurrency < 1) state.concurrency = 1;
-            if (state.concurrency > 4) state.concurrency = 4;
+            if (state.concurrency > 8) state.concurrency = 8;
             state.max_files_per_run = get_int(upload, "max_files_per_run", 50);
             if (state.max_files_per_run < 0) state.max_files_per_run = 0;
             if (state.max_files_per_run > 100000) state.max_files_per_run = 100000;
@@ -238,7 +243,7 @@ GuardState guard_init(const char* data_dir) {
             const json::Value* ui = root.find("ui");
             const json::Value* patch = root.find("patch");
             state.patch_enabled = get_bool(patch, "enabled", false);
-            state.patch_dry_run = get_bool(patch, "dry_run", true);
+            state.patch_dry_run = get_bool(patch, "dry_run", false);
             state.patch_synced_count = get_bool(patch, "synced_count",
                                                 get_bool(ui, "patch_synced_count", false));
             state.patch_cloud_space = get_bool(patch, "cloud_space",
@@ -263,6 +268,10 @@ GuardState guard_init(const char* data_dir) {
             const json::Value* scan = root.find("scan");
             state.scan_enabled = get_bool(scan, "enabled", false);
             state.scan_dirs = get_string_array(scan, "dirs");
+            const json::Value* scan_albums_value = scan ? scan->find("albums") : nullptr;
+            state.scan_albums_configured = scan_albums_value != nullptr && scan_albums_value->is_array();
+            if (state.scan_albums_configured)
+                state.scan_albums = get_string_array(scan, "albums", 512);
             state.scan_max_new_files = get_int(scan, "max_new_files", 0);
             if (state.scan_max_new_files < 0) state.scan_max_new_files = 0;
             if (state.scan_max_new_files > 200000) state.scan_max_new_files = 200000;
@@ -288,7 +297,7 @@ GuardState guard_init(const char* data_dir) {
             if (state.restore_mode_dcim && state.restore_allow_dcim) {
                 state.restore_album_allowed = true;
             }
-            state.restore_dry_run = get_bool(restore, "dry_run", true);
+            state.restore_dry_run = get_bool(restore, "dry_run", false);
             state.restore_max_files = get_int(restore, "max_files", 50);
             if (state.restore_max_files < 0) state.restore_max_files = 0;
             if (state.restore_max_files > 10000) state.restore_max_files = 10000;
@@ -310,7 +319,7 @@ GuardState guard_init(const char* data_dir) {
             // is the hidden <storage>/DCIM/.mgs-mirror.
             const json::Value* download = root.find("download");
             state.download_enabled = get_bool(download, "enabled", false);
-            state.download_dry_run = get_bool(download, "dry_run", true);
+            state.download_dry_run = get_bool(download, "dry_run", false);
             const std::string download_mode = get_string(download, "mode", "album");
             state.download_album_mode = download_mode == "album";
             state.download_album_allowed =
@@ -320,23 +329,31 @@ GuardState guard_init(const char* data_dir) {
             if (state.download_max_files > 10000) state.download_max_files = 10000;
             state.download_max_bytes = get_int64(download, "max_bytes", 0);
             if (state.download_max_bytes < 0) state.download_max_bytes = 0;
-            state.download_concurrency = get_int(download, "concurrency", 1);
+            state.download_concurrency = get_int(download, "concurrency", 8);
             if (state.download_concurrency < 1) state.download_concurrency = 1;
-            if (state.download_concurrency > 2) state.download_concurrency = 2;
+            if (state.download_concurrency > 16) state.download_concurrency = 16;
             state.download_run_on_start = get_bool(download, "run_on_start", false);
+            // OS4 t9: test-only self-drive accelerator (hidden from every UI).
+            // Default 600000 ms (10 min, same as OS1/OS3 NativeDownloadHook);
+            // clamped to 500..600000 so a bad value can never busy-loop.
+            state.download_self_drive_interval_ms =
+                get_int64(download, "self_drive_test_interval_ms", 600000);
+            if (state.download_self_drive_interval_ms < 500)
+                state.download_self_drive_interval_ms = 500;
+            if (state.download_self_drive_interval_ms > 600000)
+                state.download_self_drive_interval_ms = 600000;
 
-            // OS4 P2.8 native slim. Explicit opt-in and a dry run by default:
-            // with slim.enabled=false nothing is even scanned, and with
-            // slim.dry_run=true the pass verifies and counts without writing.
+            // OS4 P2.8 native slim. Explicit opt-in; dry_run defaults to false
+            // (not a UI switch). slim.enabled=false still means nothing is scanned.
             const json::Value* slim = root.find("slim");
             state.slim_enabled = get_bool(slim, "enabled", false);
-            state.slim_dry_run = get_bool(slim, "dry_run", true);
+            state.slim_dry_run = get_bool(slim, "dry_run", false);
             state.slim_min_age_days = get_int(slim, "min_age_days", 7);
             if (state.slim_min_age_days < 0) state.slim_min_age_days = 0;
             if (state.slim_min_age_days > 3650) state.slim_min_age_days = 3650;
             state.slim_min_bytes = get_int64(slim, "min_bytes", 4LL << 20);
             if (state.slim_min_bytes < 0) state.slim_min_bytes = 0;
-            state.slim_albums = get_string_array(slim, "albums");
+            state.slim_albums = get_string_array(slim, "albums", 512);
             state.slim_max_files = get_int(slim, "max_files", 50);
             if (state.slim_max_files < 0) state.slim_max_files = 0;
             if (state.slim_max_files > 10000) state.slim_max_files = 10000;
@@ -350,12 +367,26 @@ GuardState guard_init(const char* data_dir) {
             if (state.slim_preview_quality > 100) state.slim_preview_quality = 100;
             // P2.9 cloud preview mirror. Default ON: it is what lets a restored
             // phone pull the preview instead of the whole original.
-            state.slim_upload_preview = get_bool(slim, "upload_preview", true);
+            state.slim_upload_preview = get_bool(slim, "upload_preview", false);
+
+            // mgs-meta/2 sidecar / metadata backfill (metadata-v2-spec §8, §11).
+            const json::Value* meta = root.find("meta");
+            state.meta_enabled = get_bool(meta, "enabled", true);
+            state.meta_backfill_enabled = get_bool(meta, "backfill_enabled", true);
+            state.meta_backfill_interval_ms = get_int64(meta, "backfill_interval_ms", 3600000);
+            if (state.meta_backfill_interval_ms < 60000) state.meta_backfill_interval_ms = 60000;
+            if (state.meta_backfill_interval_ms > 86400000) state.meta_backfill_interval_ms = 86400000;
+            state.meta_backfill_max_files = get_int(meta, "backfill_max_files", 200);
+            if (state.meta_backfill_max_files < 0) state.meta_backfill_max_files = 0;
+            if (state.meta_backfill_max_files > 100000) state.meta_backfill_max_files = 100000;
+            state.meta_backfill_throttle_ms = get_int(meta, "backfill_throttle_ms", 200);
+            if (state.meta_backfill_throttle_ms < 0) state.meta_backfill_throttle_ms = 0;
+            if (state.meta_backfill_throttle_ms > 10000) state.meta_backfill_throttle_ms = 10000;
+            state.meta_restore_enabled = get_bool(meta, "restore_enabled", true);
 
             // OS4 P2.5 text rewrite, nested in the patch section so the same
-            // master switch gates it. Off by default and dry-run by default:
-            // text is only sampled until text_dry_run is explicitly false, and
-            // then only rules from text_rules[] can change anything. Non-neutral
+            // master switch gates it. Off by default; dry_run defaults to false.
+            // Only rules from text_rules[] can change anything. Non-neutral
             // wording is rejected in text_compile_rules (reported as dropped).
             // patch.text accepts both spellings: a boolean switch
             // ("text": true) and a nested object
@@ -363,7 +394,7 @@ GuardState guard_init(const char* data_dir) {
             // object wins when present so a config written against the documented
             // patch.text.enabled key is not silently ignored.
             state.text_enabled = get_bool(patch, "text", false);
-            state.text_sample_only = get_bool(patch, "text_dry_run", true);
+            state.text_sample_only = get_bool(patch, "text_dry_run", false);
             state.text_sample_limit = get_int(patch, "text_sample_limit", 16);
             state.text_rate_ms = get_int(patch, "text_rate_ms", 250);
             state.text_rules = get_text_rules(patch, "text_rules");
@@ -384,13 +415,13 @@ GuardState guard_init(const char* data_dir) {
             if (state.text_rate_ms > 5000) state.text_rate_ms = 5000;
 
             // OS4 P2.6 read-only probes: every switch defaults to off. dry_run
-            // is reported only; no probe has a write path to gate.
+            // defaults to false and is reported only; no probe has a write path.
             const json::Value* probe = root.find("probe");
             state.probe_enabled = get_bool(probe, "enabled", false);
             state.probe_frb = get_bool(probe, "a_frb_trace", false);
             state.probe_post_cobject = get_bool(probe, "b_dart_post_cobject", false);
             state.probe_got = get_bool(probe, "c_got", false);
-            state.probe_dry_run = get_bool(probe, "dry_run", true);
+            state.probe_dry_run = get_bool(probe, "dry_run", false);
             state.probe_limit = get_int(probe, "limit", 32);
             if (state.probe_limit < 1) state.probe_limit = 1;
             if (state.probe_limit > 64) state.probe_limit = 64;
@@ -402,13 +433,12 @@ GuardState guard_init(const char* data_dir) {
             if (state.probe_frb_max > 8) state.probe_frb_max = 8;
 
             // OS4 P3.1 open/openat interposer and P3.3 video probe. Both default
-            // to off; an enabled p31 section still runs dry_run unless the
-            // operator explicitly turns p31.dry_run=false, and every limit is
+            // to off; dry_run also defaults to false, and every limit is
             // clamped here so a hand-edited config can never widen the ring
             // buffers past what the modules were built and tested for.
             const json::Value* p31 = root.find("p31");
             state.p31_enabled = get_bool(p31, "enabled", false);
-            state.p31_dry_run = get_bool(p31, "dry_run", true);
+            state.p31_dry_run = get_bool(p31, "dry_run", false);
             state.p31_pull_sync = get_bool(p31, "pull_sync", false);
             state.p31_rate_ms = get_int(p31, "rate_ms", 250);
             if (state.p31_rate_ms < 50) state.p31_rate_ms = 50;
@@ -431,7 +461,7 @@ GuardState guard_init(const char* data_dir) {
 
             // P1c remote MOVE: the mover reads the same key through
             // p1c_read_dry_run (fail-closed); parsed here for the init log line.
-            state.trash_dry_run = get_bool(trash, "dry_run", true);
+            state.trash_dry_run = get_bool(trash, "dry_run", false);
 
             const json::Value* mode = root.find("mode");
             if (!mode || !mode->is_string() || !parse_mode(mode->str.c_str(), &state.mode)) {
@@ -466,6 +496,41 @@ bool guard_allow_media_write(const GuardState& state, const char* path,
         if (path_under(path, allowed_roots[i])) return true;
     }
     return false;
+}
+
+void engine_debug_phase(const char* data_dir, const char* operation, const char* phase) {
+    if (!data_dir || !*data_dir) return;
+    using namespace std::chrono;
+    constexpr int64_t window_ms = 30 * 60 * 1000;
+    // Read just the diagnostic permission without reinitializing the active engine.
+    // The app atomically replaces config.json. Bound polling to once per second.
+    static std::mutex mutex;
+    static std::string directory;
+    static steady_clock::time_point refresh;
+    static int64_t until = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto tick = steady_clock::now();
+        const int64_t now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+        if (directory != data_dir || tick >= refresh) {
+            directory = data_dir;
+            refresh = tick + seconds(1);
+            until = 0;
+            json::Value root;
+            char error[128] = {};
+            if (json::parse_file((directory + "/config.json").c_str(), kMaxConfigBytes,
+                                 &root, error, sizeof(error)) && root.is_object()) {
+                const auto* debug = root.find("debug");
+                const auto* expiry = debug && debug->is_object() ? debug->find("verbose_until_ms") : nullptr;
+                if (expiry && expiry->is_number() && expiry->number > now &&
+                    expiry->number <= now + window_ms && std::floor(expiry->number) == expiry->number) {
+                    until = static_cast<int64_t>(expiry->number);
+                }
+            }
+        }
+        if (now >= until || until > now + window_ms) return;
+    }
+    engine_log(data_dir, "event=%s_phase level=DEBUG name=%s", operation, phase);
 }
 
 void engine_log(const char* data_dir, const char* fmt, ...) {

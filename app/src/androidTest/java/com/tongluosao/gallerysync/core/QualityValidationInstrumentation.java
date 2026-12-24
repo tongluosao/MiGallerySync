@@ -21,6 +21,12 @@ public final class QualityValidationInstrumentation extends Instrumentation {
         String exposureRoundTripInput = mArguments.getString("exposure_time_roundtrip_input");
         String probeInput = mArguments.getString("photo_quality_probe_input");
         try {
+            if ("1".equals(mArguments.getString("metadata_loopback"))) {
+                MetadataLoopbackScenario.run(getTargetContext(), "1".equals(mArguments.getString("cross_native")));
+                result.putString("stream", "Metadata loopback passed");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (exposureRoundTripInput != null) {
                 result.putAll(ExposureTimeRoundTripInstrumentation.runProbe(
                         getTargetContext(), exposureRoundTripInput));

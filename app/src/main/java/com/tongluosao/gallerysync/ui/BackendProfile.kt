@@ -192,7 +192,7 @@ object BackendRouter {
     fun needsConfigMirror(backend: DeviceBackend): Boolean = backend.isNative
 
     /**
-     * 只有原生引擎才提供的开关（删除同步、换机仅下预览图、空间优化开关、调试探针…）。
+     * 只有原生引擎才提供的开关（删除同步、下载时自动优化照片、空间优化开关、调试探针…）。
      *
      * <p>LEGACY 下这些行不隐藏、不假装可用，而是显示成禁用 + 一句"本机由相册自带流程处理"，
      * 否则用户在两种手机上看到的设置项数量不一样，会以为功能丢了。

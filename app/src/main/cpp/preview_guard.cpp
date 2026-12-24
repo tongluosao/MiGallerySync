@@ -20,10 +20,8 @@ constexpr const char* kThumbColumn = "thumbnailFile";
 bool under_nine_tenths(int64_t disk_size, int64_t cloud_size) {
     if (disk_size <= 0 || cloud_size <= 0) return false;
     // disk_size < cloud_size * 9 / 10, without overflowing on absurd values.
-    if (cloud_size <= std::numeric_limits<int64_t>::max() / 10) {
-        return disk_size * 10 < cloud_size * 9;
-    }
-    return disk_size < (cloud_size / 10) * 9;
+    if (disk_size >= cloud_size) return false;
+    return disk_size < (cloud_size / 10) * 9 + ((cloud_size % 10) * 9 + 9) / 10;
 }
 
 int64_t mono_ms() {
@@ -31,7 +29,12 @@ int64_t mono_ms() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-// Row callback for the single-row SELECT: it records the row and stops the walk.
+// A thumbnail-only match wins over even an exact original-size match.
+// Otherwise retaining the largest size implements the "any row" threshold.
+void prefer_row(MiCloudRow* best, const MiCloudRow& row) {
+    if (!best->found || (row.local_file.empty() && !row.thumbnail_file.empty()) ||
+        row.cloud_size > best->cloud_size) *best = row;
+}
 struct LookupCtx {
     bool found = false;
     MiCloudRow row;
@@ -41,9 +44,12 @@ struct LookupCtx {
 bool mi_row_cb(void* ctx, const SqliteRow& row) {
     auto* out = static_cast<LookupCtx*>(ctx);
     if (row.size() < 3) return false;
-    out->found = mi_cloud_row_parse(row[0].text, row[1].text, row[2].text,
-                                   out->matched_column, &out->row);
-    return false;  // LIMIT 1: one row is all we ask for
+    MiCloudRow candidate;
+    if (!mi_cloud_row_parse(row[0].text, row[1].text, row[2].text, out->matched_column,
+                            &candidate)) return true;
+    out->found = true;
+    prefer_row(&out->row, candidate);
+    return !out->row.local_file.empty() || out->row.thumbnail_file.empty();
 }
 
 }  // namespace
@@ -81,7 +87,7 @@ bool preview_rel_is_hidden(const std::string& rel) {
 std::string mi_cloud_sql(const std::string& column) {
     const std::string col = column == kThumbColumn ? kThumbColumn : kLocalColumn;
     return std::string("SELECT size,") + kLocalColumn + "," + kThumbColumn + " FROM cloud WHERE " +
-           col + " = ? LIMIT 1";
+           col + " = ?";
 }
 
 bool mi_cloud_row_parse(const std::string& size_text, const std::string& local_file,
@@ -144,14 +150,16 @@ bool SnapshotMiCloudDb::lookup(const std::string& abs_path, const std::string& s
                 return false;
             }
             if (ctx.found) {
-                *out = ctx.row;
-                last_error_.clear();
-                return true;
+                prefer_row(out, ctx.row);
+                if (out->local_file.empty() && !out->thumbnail_file.empty()) {
+                    last_error_.clear();
+                    return true;
+                }
             }
         }
     }
     last_error_.clear();
-    return true;  // no row: not a preview, the upload proceeds
+    return true;
 }
 
 std::string SnapshotMiCloudDb::last_error() const {

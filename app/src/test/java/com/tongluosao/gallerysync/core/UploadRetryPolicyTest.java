@@ -149,11 +149,11 @@ public class UploadRetryPolicyTest {
     }
 
     @Test
-    public void worthZeroByteProbeNeedsFourMegabytesOrAPriorStrike() {
-        assertFalse(UploadRetryPolicy.worthZeroByteProbe(4_194_303L, false));
-        assertFalse(UploadRetryPolicy.worthZeroByteProbe(0L, false));
-        assertTrue(UploadRetryPolicy.worthZeroByteProbe(4_194_304L, false));
-        assertTrue(UploadRetryPolicy.worthZeroByteProbe(1L, true));
+    public void worthLockProbeNeedsFourMegabytesOrAPriorStrike() {
+        assertFalse(UploadRetryPolicy.worthLockProbe(4_194_303L, false));
+        assertFalse(UploadRetryPolicy.worthLockProbe(0L, false));
+        assertTrue(UploadRetryPolicy.worthLockProbe(4_194_304L, false));
+        assertTrue(UploadRetryPolicy.worthLockProbe(1L, true));
     }
 
     @Test

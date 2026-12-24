@@ -54,6 +54,16 @@ public final class ProgressProtocol {
     /** 分项状态：这一项失败/跳过了（原因在 {@link #ITEM_KEY_REASON}） */
     public static final String ITEM_FAILED = "failed";
 
+    /**
+     * 分项状态：字节已经传完，正在后台做后处理（上传：等服务器收尾 + 写后复核；
+     * 下载：落盘校验 + 摘要 + 元数据 + 发布）。
+     *
+     * <p>它不是终态：只有后处理成功之后才算 {@link #ITEM_DONE}，失败会退回重试或
+     * {@link #ITEM_FAILED}。进度页据此把这一项从"进行中"列表里摘掉，但总进度仍把它算在
+     * 未完成里（见 {@code sPostItems}/{@code sPostBytes}）。
+     */
+    public static final String ITEM_POST_PROCESSING = "post_processing";
+
     /** 分项元素的字段名 */
     public static final String ITEM_KEY_ID = "id";
     public static final String ITEM_KEY_NAME = "name";
@@ -106,6 +116,8 @@ public final class ProgressProtocol {
      * 请求文件由接收方自己写，避免两个进程对同一份 JSON 各写一半。
      */
     public static final String CMD_TAKEOVER = "takeover";
+    /** 可选：手动触发一次旧远端 mgs-meta/2 侧车回填（规格 §8.1；独立线程，不阻塞主队列）。 */
+    public static final String CMD_META_BACKFILL = "meta_backfill";
 
     /** 优化并发路数（1..4），随 {@link #CMD_SLIM_START} 一起下发 */
     public static final String EXTRA_CONCURRENCY = "concurrency";
@@ -150,6 +162,20 @@ public final class ProgressProtocol {
     public static final String DOWN_ACTIVE_BYTES = "dActiveBytes";
     /** 本次下载会话是否已经明确结束（队列与注册表都没有待下项）。true 时客户端可以重置 */
     public static final String DOWN_ENDED = "dEnded";
+
+    /**
+     * "字节已到 100%、还在后台后处理"的项数与字节（上传方向）。
+     *
+     * <p>它们既不在 {@code active[]} 里（不进"进行中"列表），也不计入 {@code sDone*}：
+     * 后处理失败会退回重试，先记完成就是把没落地的东西报成完成。所以总量必须单独列出来，
+     * 否则顶部进度条会在 100% 的瞬间倒退一格。
+     */
+    public static final String UPLOAD_POST_ITEMS = "sPostItems";
+    public static final String UPLOAD_POST_BYTES = "sPostBytes";
+
+    /** 下载方向的后处理项数与字节，语义同 {@link #UPLOAD_POST_ITEMS} */
+    public static final String DOWN_POST_ITEMS = "dPostItems";
+    public static final String DOWN_POST_BYTES = "dPostBytes";
 
     private ProgressProtocol() {
     }

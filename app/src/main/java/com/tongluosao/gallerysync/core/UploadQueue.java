@@ -1,6 +1,9 @@
 package com.tongluosao.gallerysync.core;
 
+import android.content.ContentResolver;
 import android.content.Context;
+import android.database.Cursor;
+import android.net.Uri;
 
 import com.tongluosao.gallerysync.hook.CloudItemReader;
 import com.tongluosao.gallerysync.hook.HostSyncState;
@@ -59,6 +62,9 @@ public final class UploadQueue {
 
     private static final String DIR = "webdav_sync";
     private static final String STATE_FILE = "state.json";
+    /** 相册 cloud 表：上传成功后按行号读完整 gallery 快照（规格 §4.8/§7.1）。 */
+    private static final Uri CLOUD_URI =
+            Uri.parse("content://com.miui.gallery.cloud.provider/cloud");
     private static final int MAX_DONE_RECORDS = 20000;
     /**
      * 服务器级冷却：失败一次只让队列停一小会儿，而不是"每一项各自睡一觉"。
@@ -112,7 +118,7 @@ public final class UploadQueue {
     /**
      * 多大的文件值得在发送前先花几百字节探一次锁。
      *
-     * <p>0 字节探针换来的是"不必白烧一整份文件"，所以门槛越低越省流量；但每一项都探
+     * <p>只读 HEAD 探测换来的是"不必白烧一整份文件"，所以门槛越低越省流量；但每一项都探
      * 就多一次往返。取 4MB：这个量级以下最坏损失只有几 MB，而它以上一次白烧就是几十
      * 到几百 MB。已经撞过锁的路径**无视**这个门槛（见上传前的 worthProbing）。
      */
@@ -405,6 +411,7 @@ public final class UploadQueue {
     private final Object mWorkerLock = new Object();
     /** worker 循环在锁外读它，必须 volatile；热重载时由 shutdown() 置假 */
     private volatile boolean mRunning = true;
+    private MediaSaveObserver mMediaObserver;
 
     /**
      * 复用的 WebDAV 客户端：连接 keep-alive 的载体，目标变了才换。**每路一个** ——
@@ -772,6 +779,12 @@ public final class UploadQueue {
             mProbeChannelStreak = 0;
             mLock.notifyAll();
         }
+        synchronized (this) {
+            if (mMediaObserver != null) {
+                mMediaObserver.close();
+                mMediaObserver = null;
+            }
+        }
         // 这些项已经 taskStart 过、也 beginUpload 过，得自己把账还回去。
         // 走 endItemProgress 而不是裸的 taskEnd：它同时把 key 从 mPublished 里摘掉，
         // 否则新一代的队列会以为这一项"还在传"，界面上永远少一条排队
@@ -961,8 +974,18 @@ public final class UploadQueue {
     }
 
     /** 驱动相册原生进度界面的桥；为 null 时界面不显示进度，上传照常 */
-    public void setProgress(HostSyncState progress) {
+    public synchronized void setProgress(HostSyncState progress) {
         mProgress = progress;
+        if (progress != null && mRunning && mMediaObserver == null) {
+            mMediaObserver = MediaSaveObserver.start(mContext, () -> {
+                Config config = mConfig;
+                HostSyncState bridge = mProgress;
+                if (mRunning && bridge != null && config != null && config.isReady()
+                        && config.isBackupEnabled() && NetGuard.canUpload(mContext, config.isWifiOnly())) {
+                    bridge.requestAfterSave(mContext);
+                }
+            });
+        }
     }
 
     public void setConfig(Config config) {
@@ -1619,6 +1642,17 @@ public final class UploadQueue {
         return extra == null || extra.isEmpty() ? "" : " " + extra;
     }
 
+    private boolean deferCameraWrite(Task task, File file) {
+        long delay = CameraSaveGuard.remaining(mContext.getContentResolver(), file);
+        if (delay == 0) return false;
+        synchronized (mLock) {
+            task.nextAttemptAt = System.currentTimeMillis() + delay;
+            saveThrottledLocked();
+        }
+        Logger.i("event=upload_deferred reason=media_processing interval_ms=" + delay);
+        return true;
+    }
+
     private void upload(Task task, Config config, int index) {
         final String taskKey = task.key();
         OriginalStore.PathLease uploadLease = null;
@@ -1639,6 +1673,7 @@ public final class UploadQueue {
                 }
                 return;
             }
+            if (deferCameraWrite(task, file)) return;
             try {
                 // This read lease shares a per-path lock with quality optimization. It remains
                 // held until putSendResolved has finished reading the source file.
@@ -1779,9 +1814,11 @@ public final class UploadQueue {
                                 + " same_bytes=" + sameBytes
                                 + " probe=" + ProbeDecision.describe(probeOutcome)
                                 + " probe_ms=" + probeWaitedMs);
-                // 判定收在纯函数里（见 ProbeDecision）：只有"远端确认有 + 字节一致"才跳过，
-                // 超时/异常/不存在/大小对不上全部照传。与老代码的 `if (sameBytes)` 等价 ——
-                // sameBytes 只可能在 remoteHit 为真时被置真 —— 抽出来是为了把这条规则钉进单测
+                // Never turn an unknown length into permission to replace an existing file.
+                if (probe != null && probe.stat != null && probe.stat.present
+                        && probe.stat.size == 0L && !client.confirmedEmptyFile(remotePath)) {
+                    probeOutcome = ProbeDecision.Outcome.ERROR;
+                }
                 ProbeDecision.Action probeAction = ProbeDecision.decide(probeOutcome, sameBytes,
                         probeWaitedMs);
                 if (probeAction == ProbeDecision.Action.SKIP) {
@@ -1800,6 +1837,7 @@ public final class UploadQueue {
                     return;
                 }
                 if (probeAction == ProbeDecision.Action.RETRY_FAIL_CLOSED) {
+                    if (remoteHit) Logger.w("event=remote_content_unverified action=retry_no_overwrite");
                     // 探测没答上来：远端"有没有同名原图"这个问题还没有答案，而 PUT 一旦发生，
                     // 覆盖就是不可逆的。所以这里**零字节**收场，把这一项按退避放回队列
                     // （不涨 attempts：一个字节都没发，不是"这一项传不动"）
@@ -1818,38 +1856,17 @@ public final class UploadQueue {
                     }
                     return;
                 }
-                if (remoteHit) {
-                    Logger.i("event=remote_exists_mismatch remote=" + remotePath
-                            + " action=upload");
-                }
-                // 发字节之前先花几百字节问一句"这条路径被锁着吗"。
-                //
-                // 为什么必须先问（2026-10-06 真机实测，代价 1.2GB 上行）：OpenList 判写锁是
-                // **读完整个请求体之后**才做的，所以被锁的 PUT 一定先把整份文件推完才收到 423。
-                // 那个 605,134,181 字节的视频：16:45:45 起、16:47:21 收到 423（sent=605134181），
-                // 而这是距上次尝试 31 分钟、无任何并发的一次干净尝试 —— 锁在**服务端那条路径**上
-                // 握着不放，与我们的重试间隔毫无关系；16:52 又白烧一份。累计 1.2GB 换两个 423。
-                //
-                // 423 是按路径判的，判锁只需要一个请求体 —— 那就用 **0 字节**的 PUT 去踩：
-                // 锁着就立刻回 423（几乎不耗流量与时间），没锁就成功、顺手删掉那个空对象。
-                // 于是"探一次"的成本从"一整个文件"降到"一个空请求"。
-                //
-                // 只对**大文件**或**已经撞过锁的路径**做：小文件最坏也只是白烧几百 KB，
-                // 不值得为每一项都加一次往返。探测自身失败按普通失败处理（抛出去走重试），
-                // 绝不把"问不出来"当成"被锁"，否则一次网络抖动就会让这一项无故等上几分钟。
-                // **走到这里就确定要发字节了**：探测已答上来（或没开跳过）、覆盖闸门在前面的
-                // 探测里已经拿到观测。现在才在界面上把这一项放到"在传"里，并从此刻起算它
-                // 不排队（见 UploadPendingAccounting）
+                // A read-only lock check may save a large upload. The actual PUT also handles 423.
                 announceItemProgress(progress, task, taskKey, file);
                 announced = true;
-                boolean worthProbing = UploadRetryPolicy.worthZeroByteProbe(task.size,
+                boolean worthProbing = UploadRetryPolicy.worthLockProbe(task.size,
                         mPathLockStrikes.containsKey(task.path));
                 if (worthProbing && client.probeLocked(remotePath)) {
                     Logger.w("event=upload_path_locked_probe path=" + task.path
                             + " remote=" + remotePath + " size=" + task.size
                             + " note=body_not_sent");
                     throw new UploadRetryPolicy.PathLockedException("PUT " + remotePath
-                            + " failed code=423 server=Locked (zero-byte probe)");
+                            + " failed code=423 server=Locked (HEAD probe)");
                 }
                 // Recheck after directory and lock probes. A quality hook persists its derived-path
                 // marker before publishing the replacement, so this catches work already queued.
@@ -1864,6 +1881,9 @@ public final class UploadQueue {
                     }
                     return;
                 }
+                if (deferCameraWrite(task, file)) return;
+                if (file.length() != uploadedLength || file.lastModified() != uploadedMtime)
+                    throw new IOException("local_changed");
                 // 每 64KB 一块回调，下游按 500ms 节流后才发广播 —— lambda 每任务只建一次，
                 // 不在那个循环里分配对象。
                 // 顺带在这里当"急停闸"：热重载换代时 shutdown() 已经把 mRunning 置假并关连接，
@@ -1917,22 +1937,45 @@ public final class UploadQueue {
                 // 大文件这一段能等到十几分钟，而这段时间原来是完全静默的
                 phaseAt = phase("put_start", index, task, "remote=" + remotePath
                         + " size=" + uploadedLength);
-                remotePath = client.putSendResolved(remotePath, file, uploadedMtime);
-                logUploadMtimeAdoption(client, remotePath, uploadedMtime, taskKey);
-                int remoteSlash = remotePath.lastIndexOf('/');
-                if (remoteSlash >= 0) {
-                    remoteDir = remotePath.substring(0, remoteSlash);
-                }
-                rememberRemoteName(remoteDir, file.getName(), uploadedLength);
-                phaseAt = phaseDone("put_done", index, task, phaseAt,
-                        "remote=" + remotePath + " mode=direct");
-                if (config.isVerifyAsync()
-                        && enqueueVerify(taskKey, task, config, remotePath, uploadedLength,
-                                uploadedSha256, uploadedMtime)) {
-                    handedOff = true;
-                    // 异步复核的 verify_start/verify_done 都由复核线程在 verifyLoop 里打
-                    // （带 mode=async）：这一项此时已经不归 worker 了
+                boolean responseHandedOff = false;
+                if (config.isVerifyAsync()) {
+                    // 请求体发完就把连接交给复核线程去收响应：挂载型后端要收完整份才回 201，
+                    // 大文件这一段能等十几分钟 —— 那段时间原来一直占着上传槽位
+                    WebDavClient.PendingPut pending =
+                            client.putSendAsync(remotePath, file, uploadedMtime);
+                    if (enqueueVerify(taskKey, task, config, remotePath, pending,
+                            uploadedLength, uploadedSha256, uploadedMtime)) {
+                        handedOff = true;
+                        responseHandedOff = true;
+                        // 100% 之后、响应与复核完成之前：从"进行中"挪到"后处理中"，
+                        // 队列立刻去领下一项；完成数等复核给出结论再记
+                        mPublisher.taskPostProcessing(taskKey);
+                        phaseAt = phaseDone("put_sent", index, task, phaseAt,
+                                "remote=" + remotePath + " mode=async");
+                    } else {
+                        // 复核池积压或在停机：自己收响应再走同步复核。
+                        // 无论如何都不能把这条刚发完 body 的连接丢掉
+                        remotePath = pending.await();
+                        pending.close();
+                        logUploadMtimeAdoption(client, remotePath, uploadedMtime, taskKey);
+                        int fallbackSlash = remotePath.lastIndexOf('/');
+                        if (fallbackSlash >= 0) {
+                            remoteDir = remotePath.substring(0, fallbackSlash);
+                        }
+                        rememberRemoteName(remoteDir, file.getName(), uploadedLength);
+                    }
                 } else {
+                    remotePath = client.putSendResolved(remotePath, file, uploadedMtime);
+                    logUploadMtimeAdoption(client, remotePath, uploadedMtime, taskKey);
+                    int remoteSlash = remotePath.lastIndexOf('/');
+                    if (remoteSlash >= 0) {
+                        remoteDir = remotePath.substring(0, remoteSlash);
+                    }
+                    rememberRemoteName(remoteDir, file.getName(), uploadedLength);
+                }
+                if (!responseHandedOff) {
+                    phaseAt = phaseDone("put_done", index, task, phaseAt,
+                            "remote=" + remotePath + " mode=direct");
                     // 同步路径：复核没过会抛 IOException（与"服务器直接回错误码"同一句话），
                     // 于是走同一套重试逻辑
                     phaseAt = phase("verify_start", index, task, "remote=" + remotePath
@@ -2074,7 +2117,8 @@ public final class UploadQueue {
      *
      * @return false 表示没交出去（队列在停、或复核积压到上限），调用方必须自己同步复核
      */
-    private boolean enqueueVerify(String key, Task task, Config config, String remotePath, long size,
+    private boolean enqueueVerify(String key, Task task, Config config, String remotePath,
+                                  WebDavClient.PendingPut pendingPut, long size,
                                   String uploadedSha256, long uploadedMtime) {
         synchronized (mLock) {
             if (!mRunning) {
@@ -2085,7 +2129,7 @@ public final class UploadQueue {
                 Logger.w("event=verify_async_fallback reason=backlog path=" + task.path);
                 return false;
             }
-            mVerifyQueue.addLast(new Verify(key, task, config, remotePath, size,
+            mVerifyQueue.addLast(new Verify(key, task, config, remotePath, pendingPut, size,
                     uploadedSha256, uploadedMtime));
             // 就在这把锁内登记 mVerifying：等到 worker 的 finally 才登记的话，
             // 复核线程可能已经抢先做完并把 mVerifying 里的它删掉（删了个不存在的），
@@ -2131,33 +2175,53 @@ public final class UploadQueue {
             boolean ok = false;
             try {
                 WebDavClient client = verifyClientFor(job.config, index);
+                long phaseAt;
+                if (job.pendingPut != null) {
+                    // 响应在后处理线程收：body 发完之后服务器可能几十秒才回 201，
+                    // 而上传槽位早就去服务下一项了。这里收不到响应才判这一项失败
+                    phaseAt = phase("put_response_wait", index, job.task,
+                            "remote=" + job.remotePath + " mode=async");
+                    try {
+                        job.remotePath = job.pendingPut.await();
+                        logUploadMtimeAdoption(client, job.remotePath, job.uploadedMtime, job.key);
+                        int slash = job.remotePath.lastIndexOf('/');
+                        rememberRemoteName(slash >= 0 ? job.remotePath.substring(0, slash) : "",
+                                new File(job.task.path).getName(), job.size);
+                        phaseAt = phaseDone("put_done", index, job.task, phaseAt,
+                                "remote=" + job.remotePath + " mode=async");
+                    } catch (IOException e) {
+                        // 与 worker 里的 catch 同一套判据：body 已经整份发出去，
+                        // 服务器迟到的错误码/超时不能直接判成"没传" —— 先问远端是否已完整
+                        if (lateLanding(job.config, job.remotePath, job.task,
+                                new File(job.task.path), true)) {
+                            ok = finalizeOk(job.task, job.config, job.remotePath, "late_landing",
+                                    job.uploadedSha256, job.size, job.uploadedMtime, true, true);
+                        } else {
+                            finalizeFail(job.task, job.config, e);
+                        }
+                        continue;
+                    } finally {
+                        if (job.pendingPut != null) {
+                            job.pendingPut.close();
+                            job.pendingPut = null;
+                        }
+                    }
+                } else {
+                    phaseAt = phase("verify_start", index, job.task,
+                            "remote=" + job.remotePath + " mode=async");
+                }
                 // 复核是**唯一**的成功判据，同步路径与这里共用 WebDavClient.requireStoredAs：
                 // 那句话只有一处定义，日志里同一个故障不会出现两种写法。
                 // 复核不过绝不能记成功 —— 一写标记这项就再也不会重传了
                 // verify 段（异步）：HEAD/PROPFIND 复核 + 字节回读比对。worker 那边早就去传
                 // 下一项了，这一段只能在这里记；mode=async 与同步路径的 mode=sync 配对区分
-                long phaseAt = phase("verify_start", index, job.task,
-                        "remote=" + job.remotePath + " mode=async");
                 client.requireStoredAs(job.remotePath, job.size);
-                // 计时必须与 phaseAt 同源：phaseAt 是 nowMs()，也就是 System.nanoTime()（单调钟，
-                // 不含深睡）。这里原来用 SystemClock.elapsedRealtime()（含深睡）去减，两者差值
-                // 就是累计深睡时长 —— 设备只要深睡过 30 秒，这个判断就永远为真，异步复核会
-                // 绕开字节回读、直接记 bytesVerified=false 成功。见 upload_verify_deadline 日志。
+                // 慢响应只记耗时。不能因超时跳过回读或提前登记成功。
                 long verifyElapsed = nowMs() - phaseAt;
                 if (UploadVerifyPolicy.deadlineExceeded(verifyElapsed)) {
-                    // 服务器慢（冷对象 PROPFIND 可达数十秒）时不能无限占住复核线程：长度已确认就把
-                    // 该项记成功、但不写旁车（摘要必须由字节回读证明，超时不算证明）。
-                    Logger.w("event=upload_verify_deadline key=" + job.key
-                            + " remote=" + job.remotePath
-                            + " ms=" + verifyElapsed + " reason=deadline");
-                    ok = finalizeOk(job.task, job.config, job.remotePath, "verify-timeout-" + index,
-                            job.uploadedSha256, job.size, job.uploadedMtime, false, false);
-                    Logger.i("event=verify_async_done ok=" + ok + " path=" + job.task.path
-                            + " remote=" + job.remotePath + " bytesVerified=false");
-                    continue;
+                    Logger.w("event=upload_verify_deadline ms=" + verifyElapsed
+                            + " action=continue_verification");
                 }
-                // 长度只是"候选"：字节回读核对过才算合格，不合格按普通失败重传 ——
-                // 它同时也是写远端旁车的前提（旁车摘要来自本地，不能自己证明自己）
                 requireMatchingRemoteBytes(client, job.key, job.remotePath,
                         new File(job.task.path), job.size, job.uploadedSha256);
                 phaseAt = phaseDone("verify_done", index, job.task, phaseAt,
@@ -2346,6 +2410,14 @@ public final class UploadQueue {
             String uploadedSha256, long uploadedLength, long uploadedMtime,
             boolean alreadyRegistered, boolean bytesVerified) {
         final String taskKey = task.key();
+        if (CameraSaveGuard.capture(task.path)) {
+            File source = new File(task.path);
+            if (deferCameraWrite(task, source)) return false;
+            if (source.length() != uploadedLength || source.lastModified() != uploadedMtime) {
+                finalizeFail(task, config, new IOException("local_changed"));
+                return false;
+            }
+        }
         if (!alreadyRegistered) {
             try {
                 mOriginalStore.registerUploadedOriginal(config, remotePath,
@@ -2357,19 +2429,14 @@ public final class UploadQueue {
                 return false;
             }
         }
-        // 原图确实传上去、也登记好了，才把**同一份**摘要写成远端旁车：下次空间优化前的
-        // 校验只需要读这几十字节，而不是把整份原图 GET 回来重算 SHA-256。
-        // 写失败只是让那一次校验多做一次整份回读，绝不能影响“这一项传成功了没有”，
-        // 所以这里只记日志。只给原图写：预览是派生副本，它的摘要不是远端原图的证据。
-        //
-        // **只在这份字节被回读核对过之后才写**（bytesVerified）：旁车的摘要是发送前对
-        // 本地文件算的，它只证明“我们发了什么”。没核对就写，等于让一次损坏的上传
-        // 拿到"合格"证明 —— 而空间优化随后会删掉本地原图，那时就没有第二份可比对了。
+        // 侧车是后续校验的索引，释放本地原件前还要独立核验远端内容。
         if (UploadVerifyPolicy.mayWriteRemoteHash(bytesVerified)) {
             writeRemoteHash(config, remotePath, new File(task.path), uploadedSha256,
-                    uploadedLength, uploadedMtime, task.date);
+                    uploadedLength, uploadedMtime, task.date, task.rowId, task.video);
         } else {
             Logger.d("event=remote_hash_skipped reason=bytes_not_verified remote=" + remotePath);
+            // 字节未回读核对：不写侧车（不能用未证明的字节盖绑定），记 pending 由回填补写
+            notePendingMeta(config, remotePath, task.path, uploadedSha256, uploadedLength);
         }
         synchronized (mLock) {
             mPending.remove(taskKey);
@@ -2420,14 +2487,12 @@ public final class UploadQueue {
      * 改坏的载荷（长度不变），或者截断后补零。而空间优化之后本地原图就删了，远端那份是
      * 唯一副本 —— 所以长度只是"候选合格"，内容才决定能不能证明。
      *
-     * <p>成本按 {@link RemoteByteCheck} 的策略：{@code ≤256 KiB} 整份回读算 SHA-256，
-     * 更大的文件只读头尾各 {@code 100 KiB} 抽样（截断/补零/只写了开头这些最现实的损坏
-     * 都能抓住，代价固定 200 KiB）。<b>不是</b>整份回读，也不是 5 段抽样。
+     * <p>以发送前的 SHA-256 为基准，流式校验整份远端文件。
      */
     private void requireMatchingRemoteBytes(WebDavClient client, String taskKey, String remotePath,
             File file, long size, String expectedSha256) throws IOException {
         long startedAt = nowMs();
-        if (!RemoteByteCheck.verify(client, remotePath, file, size, expectedSha256)) {
+        if (file.length() != size || !RemoteByteCheck.verifyComplete(client, remotePath, size, expectedSha256)) {
             Logger.w("event=upload_bytes_mismatch key=" + taskKey + " remote=" + remotePath
                     + " size=" + size + " ms=" + (nowMs() - startedAt)
                     + " reason=bytes_mismatch");
@@ -2435,7 +2500,7 @@ public final class UploadQueue {
                     + " remote=" + remotePath);
         }
         Logger.d("event=upload_bytes_verified key=" + taskKey + " remote=" + remotePath
-                + " size=" + size + " ms=" + (nowMs() - startedAt) + " reason=sampled_match");
+                + " size=" + size + " ms=" + (nowMs() - startedAt) + " reason=sha256_match");
     }
 
     /**
@@ -2449,7 +2514,7 @@ public final class UploadQueue {
      * 上传结果（已经登记、已经 markSynced）不受任何影响。
      */
     private void writeRemoteHash(Config config, String remotePath, File file, String sha256,
-            long length, long uploadedMtime, long galleryDate) {
+            long length, long uploadedMtime, long galleryDate, String rowId, boolean video) {
         if (config == null || remotePath == null || remotePath.isEmpty()
                 || sha256 == null || sha256.length() != 64 || length <= 0L) {
             return;
@@ -2460,8 +2525,7 @@ public final class UploadQueue {
                     config.getPassword());
             RemoteHashes hashes = new RemoteHashes(config.getRemoteRoot(),
                     RemoteHashes.forClient(client, hashTempDir()));
-            // 写成 v2：这次上传回读核对过的正是头尾两段，旁车里就把这两段的摘要一起记上。
-            // 只记整份摘要（v1）证明不了远端那两段真的对过，命中时也就只能比长度。
+            // 继续写入 v2 头尾摘要以兼容旧版读取端。
             RemoteHashes.Entry evidence = RemoteByteCheck.chunkedEntry(file, sha256);
             if (evidence != null) {
                 hashes.tryWriteChunked(remotePath, evidence.sha256, evidence.length,
@@ -2470,8 +2534,9 @@ public final class UploadQueue {
             } else {
                 hashes.tryWrite(remotePath, sha256, length);
             }
+            MetaV2.Gallery gallery = readGalleryForUpload(config, rowId, galleryDate);
             writeRemoteMeta(client, config, remotePath, file, sha256, length, uploadedMtime,
-                    galleryDate);
+                    gallery, true);
         } catch (Throwable t) {
             // 走到这里只剩“客户端根本没建起来/关闭前就抛了”这一种情况：
             // tryWrite 自己吞掉了写失败并记过日志，所以这里不重复展开原因
@@ -2495,32 +2560,95 @@ public final class UploadQueue {
      */
     private void writeRemoteMeta(WebDavClient client, Config config, String remotePath, File file,
             String sha256, long length, long uploadedMtime, long galleryDate) {
+        writeRemoteMeta(client, config, remotePath, file, sha256, length, uploadedMtime,
+                readGalleryForUpload(config, null, galleryDate), true);
+    }
+
+    /**
+     * Read the full cloud-row gallery snapshot for upload (spec §4.8): description, favorite,
+     * album, server/media ids, localFlag, dimensions and both dates. Falls back to the date-only
+     * snapshot when the row cannot be read; never throws and never logs the path.
+     */
+    private MetaV2.Gallery readGalleryForUpload(Config config, String rowId, long galleryDate) {
         try {
-            long takenMs = 0L;
-            String takenSource = null;
-            if (CaptureTimePriority.plausible(galleryDate)) {
-                takenMs = galleryDate;
-                takenSource = CaptureTime.Source.CLOUD_ROW.wire;
+            if (mContext != null && rowId != null && !rowId.trim().isEmpty()) {
+                ContentResolver resolver = mContext.getContentResolver();
+                if (resolver != null) {
+                    String[] cols = {"_id", "serverId", "albumId", "albumName", "description",
+                            "isFavorite", "dateTaken", "mixedDateTime", "width", "height",
+                            "localFlag"};
+                    try (Cursor cursor = resolver.query(CLOUD_URI, cols, "_id = ?",
+                            new String[]{rowId.trim()}, null)) {
+                        if (cursor != null && cursor.moveToFirst()) {
+                            Map<String, Object> row = new HashMap<>();
+                            for (String col : cols) {
+                                int idx = cursor.getColumnIndex(col);
+                                if (idx < 0 || cursor.isNull(idx)) continue;
+                                int type = cursor.getType(idx);
+                                if (type == Cursor.FIELD_TYPE_INTEGER) {
+                                    row.put(col, cursor.getLong(idx));
+                                } else if (type == Cursor.FIELD_TYPE_FLOAT) {
+                                    row.put(col, cursor.getDouble(idx));
+                                } else {
+                                    row.put(col, cursor.getString(idx));
+                                }
+                            }
+                            MetaV2.Gallery g = GallerySnapshot.fromRow(row, galleryDate, rowId);
+                            if (g != null) return g;
+                        }
+                    }
+                }
             }
-            CaptureTime local = CaptureTimePriority.resolveLocal(file, file.getName(),
-                    java.util.TimeZone.getDefault());
-            if (takenMs <= 0L && local.takenMs > 0L) {
-                takenMs = local.takenMs;
-                takenSource = local.takenSource.wire;
-            }
-            String mtimeSource = local.mtimeMs > 0L && local.mtimeMs == uploadedMtime
-                    ? local.mtimeSource.wire : "fs";
-            RemoteMeta.Entry entry = new RemoteMeta.Entry(length, sha256, uploadedMtime,
-                    mtimeSource, takenMs, takenSource, java.util.TimeZone.getDefault()
-                    .getOffset(uploadedMtime) / 60000, isVideoName(file.getName()));
-            if (RemoteMeta.tryWrite(client, config.getRemoteRoot(), remotePath, entry)) {
-                Logger.d("event=remote_meta_written remote=" + remotePath + " mtime="
-                        + uploadedMtime + "/" + mtimeSource + " taken=" + takenMs + "/"
-                        + takenSource);
-            }
+        } catch (Throwable ignored) {
+            // 行读不到就退回仅日期的快照；上传结论不受影响
+        }
+        return GallerySnapshot.build(GallerySnapshot.parseLong(rowId), null, null, null, null,
+                null, null, null, null, null, null, galleryDate);
+    }
+
+    /**
+     * mgs-meta/2 侧车（规格 §7.1/§7.2）：字节已回读核对（bytesVerified=true）才 PUT；
+     * 未核对（异步复核超时）不写、记 pendingMetaWrites 由回填补写；写失败同样记 pending，
+     * 绝不静默丢元数据，也不影响上传结论。日志只含 path_hash。
+     */
+    private void writeRemoteMeta(WebDavClient client, Config config, String remotePath, File file,
+            String sha256, long length, long uploadedMtime, long galleryDate,
+            boolean bytesVerified) {
+        writeRemoteMeta(client, config, remotePath, file, sha256, length, uploadedMtime,
+                readGalleryForUpload(config, null, galleryDate), bytesVerified);
+    }
+
+    private void writeRemoteMeta(WebDavClient client, Config config, String remotePath, File file,
+            String sha256, long length, long uploadedMtime, MetaV2.Gallery gallery,
+            boolean bytesVerified) {
+        if (config == null || !config.isMetaEnabled()) {
+            return;
+        }
+        try {
+            MetaV2Support support = new MetaV2Support(client, config.getRemoteRoot(),
+                    metaStateFile(), hashTempDir(), OriginalStore.targetKey(config));
+            support.ensureUploadSidecar(config, remotePath, file, sha256, length, uploadedMtime,
+                    gallery, bytesVerified);
         } catch (Throwable t) {
-            // tryWrite 自己吞掉写失败；这里兜住构造 Entry 时的意外，绝不影响上传结论
-            Logger.d("event=remote_meta_skipped reason=" + t);
+            Logger.d("event=meta_write_failed path_hash=" + MetaRestore.pathHash(
+                    String.valueOf(remotePath)) + " reason=" + t.getClass().getSimpleName());
+        }
+    }
+
+    /** metadata_v2_state.json（规格 §7.3）：放在 <data_dir>/webdav_sync 下。 */
+    private File metaStateFile() {
+        try {
+            File dataDir = mContext.getFilesDir();
+            if (dataDir != null) {
+                return MetaV2Support.stateFile(dataDir);
+            }
+        } catch (Throwable ignored) {
+            // 测试/异常情况下退回缓存目录
+        }
+        try {
+            return MetaV2Support.stateFile(mContext.getCacheDir());
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -2553,6 +2681,27 @@ public final class UploadQueue {
         } catch (Throwable t) {
             Logger.d("event=upload_mtime_probe_failed remote=" + remotePath
                     + " reason=" + t.getMessage());
+        }
+    }
+
+    /**
+     * 把"已成功上传但侧车尚未写"的项记进 metadata_v2_state.json（规格 §9）。
+     * 仅记录请求，不产生网络请求；失败不影响上传结论。
+     */
+    private void notePendingMeta(Config config, String remotePath, String path, String sha256,
+            long length) {
+        if (config == null || !config.isMetaEnabled() || remotePath == null || sha256 == null
+                || sha256.length() != 64) {
+            return;
+        }
+        try {
+            String rel = MetaSidecar.relOf(config.getRemoteRoot(), remotePath);
+            if (rel == null || MetaSidecar.isHiddenRel(rel)) return;
+            MetaV2Support support = new MetaV2Support(null, config.getRemoteRoot(),
+                    metaStateFile(), hashTempDir(), OriginalStore.targetKey(config));
+            support.recordPending(rel, sha256, length);
+        } catch (Throwable t) {
+            Logger.d("event=pending_meta_write_failed reason=" + t.getClass().getSimpleName());
         }
     }
 
@@ -3149,11 +3298,12 @@ public final class UploadQueue {
             long at = nowMs();
             try {
                 RemoteStat stat = remoteStat(probeClientFor(config), remoteDir, name, size);
+                if (stat == null) return null;
                 Logger.d("event=upload_probe_task_result remote=" + remotePath + " present="
                         + stat.present + " size=" + stat.size + " probe_ms=" + (nowMs() - at));
                 return stat;
             } catch (Throwable t) {
-                // 结果只用于日志：主链路这一刻早就按"问不出来"继续上传了
+                // 查询失败按退避策略重试，保留远端文件
                 Logger.d("event=upload_probe_task_result remote=" + remotePath
                         + " present=unknown reason=" + t + " probe_ms=" + (nowMs() - at));
                 return null;
@@ -3196,6 +3346,12 @@ public final class UploadQueue {
         }
         try {
             RemoteStat stat = job.get(PROBE_DEADLINE_MS, TimeUnit.MILLISECONDS);
+            if (!owner) {
+                synchronized (mLock) {
+                    RemoteNames cache = mRemoteNames.get(remoteDir);
+                    stat = ProbeCoalescer.resolve(false, stat, cache == null ? null : cache.sizes, name);
+                }
+            }
             long waited = nowMs() - start;
             if (stat == null) {
                 noteProbeChannelFailure("task_error");
@@ -3457,10 +3613,8 @@ public final class UploadQueue {
             }
             remote = sizes;
         } catch (Throwable t) {
-            // 连接层失败（TransportFailure）与协议层失败一视同仁：这一项照传，
-            // 真传不上去会由下面的 putSend 报出来，不该在这里改判定
             Logger.d("event=remote_list_failed dir=" + remoteDir + " reason=" + t);
-            return RemoteStat.absent();
+            return null;
         }
         return RemoteStat.of(remote, name);
     }
@@ -3795,17 +3949,25 @@ public final class UploadQueue {
         final String key;
         final Task task;
         final Config config;
-        final String remotePath;
+        /**
+         * 服务器最终接受的路径。异步 PUT 时 worker 只知道"发出去时解析出来的路径"，
+         * 响应回来（必要时还补建过父目录）之后才定稿，所以这里不是 final。
+         */
+        String remotePath;
+        /** 已发完 body、等响应的 PUT；null 表示响应已经在 worker 里收完了 */
+        WebDavClient.PendingPut pendingPut;
         final long size;
         final String uploadedSha256;
         final long uploadedMtime;
 
-        Verify(String key, Task task, Config config, String remotePath, long size,
+        Verify(String key, Task task, Config config, String remotePath,
+                WebDavClient.PendingPut pendingPut, long size,
                 String uploadedSha256, long uploadedMtime) {
             this.key = key;
             this.task = task;
             this.config = config;
             this.remotePath = remotePath;
+            this.pendingPut = pendingPut;
             this.size = size;
             this.uploadedSha256 = uploadedSha256;
             this.uploadedMtime = uploadedMtime;

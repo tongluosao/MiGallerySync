@@ -261,7 +261,7 @@ private fun SlimSummaryCard(state: SlimState, now: Long, stale: Boolean) {
             }
             // total 还没数出来时进度条走不确定态，比画一条 0% 的实心条诚实
             LinearProgressIndicator(
-                progress = if (state.total > 0) state.fraction else null,
+                progress = progressMotion(if (state.total > 0) state.fraction else null),
                 modifier = Modifier.fillMaxWidth(),
                 height = SlimProgressHeight
             )
@@ -340,7 +340,10 @@ private fun SlimSummaryCard(state: SlimState, now: Long, stale: Boolean) {
  * 用户点了"开始优化"只会看到按钮没反应，容易连点。
  */
 @Composable
-private fun StagingLine(staging: SlimStagingModel.State) {
+internal fun StagingLine(
+    staging: SlimStagingModel.State,
+    modifier: Modifier = Modifier.padding(horizontal = HintMargin)
+) {
     val text = when (staging) {
         SlimStagingModel.State.Idle -> stringResource(R.string.slim_staging_idle)
         SlimStagingModel.State.Running -> stringResource(R.string.slim_staging_running)
@@ -361,7 +364,7 @@ private fun StagingLine(staging: SlimStagingModel.State) {
     }
     Text(
         text = text,
-        modifier = Modifier.padding(horizontal = HintMargin),
+        modifier = modifier,
         style = MiuixTheme.textStyles.footnote1,
         color = MiuixTheme.colorScheme.onSurfaceVariantSummary
     )
@@ -531,7 +534,7 @@ private fun statusTitle(state: SlimState): String = when (state.state) {
  * 中间省略。
  *
  * Compose 的 `overflow = TextOverflow.Ellipsis` 只会砍尾巴，而相册文件名是
- * `IMG_20260101_120000.heic` 这种"前面是时间、后面是扩展名"的形状，砍掉尾巴等于把
+ * `IMG_20010101_010101.heic` 这种"前面是时间、后面是扩展名"的形状，砍掉尾巴等于把
  * 唯一的线索砍掉，所以自己按字符数从中间截。
  */
 private fun middleEllipsis(text: String, max: Int = MAX_NAME_CHARS): String {

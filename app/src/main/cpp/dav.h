@@ -242,9 +242,36 @@ std::string format_trust_stats(const TrustAnchorStats& stats);
 
 struct Options {
     int64_t connect_timeout_ms = 10000;
+    // Fallback read/write deadline for requests that do not fall into one of
+    // the specialized buckets below (also keeps old host tests working).
     int64_t io_timeout_ms = 30000;
+    // Idle read deadline for short metadata requests (HEAD/PROPFIND/MKCOL/
+    // DELETE/OPTIONS and small in-memory bodies). 0 = io_timeout_ms.
+    int64_t metadata_timeout_ms = 0;
+    // Idle read deadline for response bodies streamed to disk (GET). 0 =
+    // io_timeout_ms.
+    int64_t transfer_timeout_ms = 0;
+    // Socket write deadline for the request head (and small request bodies).
+    // 0 = io_timeout_ms.
+    int64_t head_write_timeout_ms = 0;
+    // Deadline for waiting for the server's response after a PUT body was
+    // fully handed to the socket. A server may merge/commit a large file after
+    // receiving the last byte (nginx dav, sync uploads, video transcodes); the
+    // fixed 30 s io timeout used to abort perfectly healthy uploads while the
+    // server was still committing them. 0 = automatic dynamic budget:
+    //   floor + body_size / response_min_bps, capped at cap.
+    int64_t response_timeout_ms = 0;
+    int64_t response_timeout_floor_ms = 120000;
+    int64_t response_timeout_min_bps = 65536;  // bytes per second
+    int64_t response_timeout_cap_ms = 6LL * 3600 * 1000;
     int64_t upload_idle_timeout_ms = 120000;
     int64_t upload_timeout_ms = 0;  // whole-body deadline; 0 = no total limit
+    // HTTP/1.1 connection reuse for the real socket/TLS transport. Disabled
+    // automatically when transport_factory is set (scripted test transports
+    // are single-use by contract).
+    bool keepalive = true;
+    int64_t keepalive_idle_ms = 45000;
+    int keepalive_max_idle = 8;
     size_t max_header_bytes = 64 * 1024;
     size_t max_body_bytes = 8 * 1024 * 1024;
     int max_redirects = 3;
@@ -289,11 +316,14 @@ struct Request {
     bool expect_continue = false;
     std::string auth;          // pre-built Authorization value
     std::string user_agent;    // defaults to "mgs-engine/1"
+    // Bounded GETs of sidecars may resolve to signed HTTPS storage URLs.
+    bool sidecar_get = false;
 };
 
 struct ResponseHead {
     int status = 0;
     std::string reason;
+    bool http10 = false;  // status line was HTTP/1.0
     std::vector<std::pair<std::string, std::string>> headers;
 
     // Case-insensitive; first value wins.
@@ -332,6 +362,13 @@ struct Result {
     bool auth_stripped = false;
     bool back_to_origin = false;
 };
+
+// Deadline for waiting for a PUT response after the body was sent. Explicit
+// response_timeout_ms wins; otherwise floor + size/rate (rate is bytes/s from
+// response_timeout_min_bps) capped at response_timeout_cap_ms.
+int64_t put_response_timeout_ms(const Options& options, int64_t body_size);
+// Metadata read deadline (metadata_timeout_ms > 0 ? it : io_timeout_ms).
+int64_t metadata_timeout_for(const Options& options);
 
 std::string build_request_head(const Request& request);
 
@@ -473,6 +510,41 @@ Result propfind_list(const Url& url, int depth, const Options& options);
 Result head_request(const Url& url, const Options& options);
 // Streams fd (size bytes) after computing SHA-256; Result::sha256_hex is set.
 Result put_file(const Url& url, int fd, int64_t size, const Options& options);
+
+// Two-phase PUT (t2): put_file_begin connects, sends the request head and the
+// whole body (hashing it) and then returns WITHOUT waiting for the server's
+// final response when the body was fully sent. In that case result.error is
+// Ok, result.status is 0 and *session is non-null; the caller may hand the
+// session to a background thread and call put_file_complete() later. The
+// session borrows fd until put_file_complete() returns (it must stay open in
+// case a redirect requires re-sending the body). If the server answered before
+// the body was complete (expect-100 rejection) or any error occurred, status
+// is final and *session is null. put_file() is exactly begin + complete.
+struct PutSession {
+    Url url;
+    Request request;
+    std::unique_ptr<Transport> transport;
+    std::string pending;
+    std::string pool_key;
+    std::string digest;
+    int64_t bytes_read = 0;
+    int64_t bytes_sent = 0;
+    int64_t t_start = 0;
+    int64_t t_connected = 0;
+    int64_t t_sent = 0;
+    int hop = 0;
+    ~PutSession();  // closes the transport when the session is dropped
+};
+struct PutBegin {
+    Result result;
+    std::unique_ptr<PutSession> session;
+};
+PutBegin put_file_begin(const Url& url, int fd, int64_t size, const Options& options);
+// Waits for the final response of a session returned by put_file_begin (with
+// the dynamic post-body response budget), follows same-host redirects and
+// returns the final Result. The session is consumed. Result::bytes_sent is the
+// bytes already reported by put_file_begin; callers must not add it twice.
+Result put_file_complete(std::unique_ptr<PutSession> session, const Options& options);
 // GET that streams the body into fd (64 KiB chunks) instead of buffering it, so
 // a multi-gigabyte restore never sits in memory. Redirects (301/302/303/307/308,
 // at most kGetMaxRedirects=5 hops) are followed: same-host hops keep Basic,
@@ -526,6 +598,10 @@ Result ensure_collection(const Url& url, const Options& options);
 // Creates every missing ancestor of url.path in order (/a, /a/b, ...) and never
 // the final segment. Bounded to 16 segments; used before a MOVE.
 Result ensure_collection_path(const Url& url, const Options& options);
+
+// Ensure the parent of a metadata or preview file, without MKCOL on the DAV
+// mount or the user's backup root. Paths retain their existing URL encoding.
+Result ensure_sidecar_parent(const Url& file, const Options& options);
 
 // Moves src to dst. Before the MOVE every missing destination collection is
 // created with MKCOL, so callers do not have to know <root>_trash exists.

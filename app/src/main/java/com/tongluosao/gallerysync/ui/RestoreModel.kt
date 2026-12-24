@@ -3,6 +3,7 @@ package com.tongluosao.gallerysync.ui
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.tongluosao.gallerysync.core.BackupMode
 import com.tongluosao.gallerysync.core.NativeConfigStore
 import com.tongluosao.gallerysync.core.RestoreConfig
 import com.tongluosao.gallerysync.core.RestoreMode
@@ -74,8 +75,15 @@ class RestoreModel(
     val dirty: Boolean
         get() = phase is Phase.Ready && draft != baseline
 
+    val needsServer: Boolean
+        get() = draft.enabled && !BackupMode.ready(SettingsMirror.string(loaded, "webdav", "url"))
+
+    val modeAfterSave: String
+        get() = draft.applyTo(loaded)["mode"] as? String ?: "read_only"
+
     val canSave: Boolean
-        get() = phase is Phase.Ready && saveState != SaveState.Saving && dirty
+        get() = phase is Phase.Ready && saveState != SaveState.Saving && dirty &&
+            !draft.albumBlocked && !needsServer
 
     /** 进入页面时读一次；重复调用不会叠加 */
     fun load() {
@@ -109,10 +117,12 @@ class RestoreModel(
         clearResult()
     }
 
-    /** [index] 是 [RestoreMode.UI_ORDER] 的下标，与下拉框一致 */
+    // Legacy "test" and "mirror" both download to the same hidden directory.
+    val destinations = listOf(RestoreMode.MIRROR, RestoreMode.ALBUM)
+
     fun onModeChange(index: Int) {
-        val mode = RestoreMode.UI_ORDER.getOrNull(index) ?: return
-        draft = draft.copy(mode = mode)
+        val mode = destinations.getOrNull(index) ?: return
+        draft = draft.copy(mode = mode, allowAlbum = mode == RestoreMode.ALBUM && draft.allowAlbum)
         clearResult()
     }
 
@@ -121,47 +131,22 @@ class RestoreModel(
         clearResult()
     }
 
-    fun onDryRunChange(dryRun: Boolean) {
-        draft = draft.copy(dryRun = dryRun)
-        clearResult()
-    }
-
-    /**
-     * "自动下载原图"开关。
-     *
-     * <p>打开时顺手把模式推到 {@link RestoreMode#ALBUM}（仅当还停在 test 时）：
-     * 这个开关的语义就是"把原图填回相册"，留在 test 等于点了没反应。
-     * 但**不会**顺手替用户打开"允许写原路径" —— 那一步必须由用户自己确认，
-     * 由界面代勾等于绕过确认，真出问题时也说不清是谁同意的。
-     */
-    fun onAutoDownloadChange(auto: Boolean) {
-        val next = if (auto && draft.mode == RestoreMode.TEST) {
-            draft.copy(autoDownload = true, mode = RestoreMode.ALBUM)
-        } else {
-            draft.copy(autoDownload = auto)
-        }
-        draft = next
-        clearResult()
-    }
-
     /** 用户点"保存"：合并到已读到的文档后整份写回 */
     fun save() {
-        val ready = phase as? Phase.Ready ?: return
-        if (saveState == SaveState.Saving) return
+        if (!canSave) return
         val config = draft
         saveState = SaveState.Saving
         scope.launch {
-            val result = withContext(io) { store.save(config, ready.document) }
-            when (result) {
-                NativeConfigStore.Write.Ok -> {
-                    // 用"即将生效"的文档当新的基座：再点保存时其它节仍是刚读到的那份
-                    loaded = config.applyTo(ready.document)
+            when (val result = withContext(io) { store.update(config::applyTo) }) {
+                is NativeConfigStore.Read.Present -> {
+                    loaded = result.document
                     baseline = config
                     phase = Phase.Ready(loaded)
                     saveState = SaveState.Saved
                 }
 
-                is NativeConfigStore.Write.Failed -> saveState = SaveState.Failed(result.reason)
+                is NativeConfigStore.Read.Unavailable -> saveState = SaveState.Failed(result.reason)
+                NativeConfigStore.Read.Missing -> saveState = SaveState.Failed("config_missing")
             }
         }
     }

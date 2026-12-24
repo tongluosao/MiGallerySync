@@ -114,7 +114,7 @@ TrashAction trash_classify(const TrashSignals& signals);
 
 struct TrashStatus {
     bool enabled = false;
-    bool dry_run = true;
+    bool dry_run = false;
     bool watch_ok = false;
     bool schema_ok = false;
     int64_t observed = 0;            // new DeleteRecord rows
@@ -236,7 +236,7 @@ std::string trash_move_line(const TrashRecord& record, int64_t now_s, TrashMoveS
 
 struct TrashMoverConfig {
     bool enabled = false;      // trash.watch && !trash.dry_run && !SAFE_LOCK
-    bool dry_run = true;
+    bool dry_run = false;
     std::string remote_root;   // webdav.root (default "/MiGallerySync")
     int max_moves_per_round = kTrashMaxPlansPerRound;
     int64_t ttl_seconds = kTrashTtlSeconds;
@@ -264,10 +264,8 @@ class TrashMover {
     int64_t skipped_ = 0;
 };
 
-// trash.dry_run from <data_dir>/config.json. Fail-closed: a missing config, an
-// unreadable file or an absent/typed-wrong key keeps dry_run=true. guard.{h,cpp}
-// (t5's integration file) does not carry trash.dry_run yet, so P1c reads its own
-// switch; TrashConfig keeps the same default.
+// trash.dry_run from <data_dir>/config.json. Default off: an absent or
+// mistyped key reads as dry_run=false, matching guard.cpp's parser.
 bool p1c_read_dry_run(const char* data_dir);
 
 // --- configuration and device glue -----------------------------------------
@@ -277,9 +275,9 @@ struct TrashConfig {
     // fresh install never starts a background reader by itself.
     bool enabled = false;
     bool watch_enabled = true;
-    // Default dry-run. trash.dry_run=false (read by p1c_read_dry_run) enables
-    // the real mover, which stays gated by trash.watch and SAFE_LOCK.
-    bool dry_run = true;
+    // dry_run defaults off; the real mover still requires trash.watch and
+    // no SAFE_LOCK.
+    bool dry_run = false;
     int debounce_ms = 300;
     int poll_ms = 60000;
     int max_rows = 200;

@@ -28,7 +28,6 @@ class EngineConfigTest {
         val config = EngineConfig()
         assertFalse(config.autoDownload)
         assertFalse(config.downloadEnabled)
-        assertTrue(config.downloadDryRun)
         assertFalse(config.trashWatch)
         assertFalse(config.scanEnabled)
         assertTrue(config.scanDirs.isEmpty())
@@ -48,7 +47,6 @@ class EngineConfigTest {
         assertTrue(config.autoDownload)
         assertTrue(config.trashWatch)
         assertTrue(config.downloadEnabled)
-        assertFalse(config.downloadDryRun)
         assertTrue(config.scanEnabled)
         assertEquals(listOf("/sdcard/DCIM", "/sdcard/Pictures"), config.scanDirs)
     }
@@ -76,7 +74,6 @@ class EngineConfigTest {
         val merged = EngineConfig(
             autoDownload = true,
             downloadEnabled = true,
-            downloadDryRun = false,
             trashWatch = true,
             scanEnabled = true,
             scanDirs = listOf("/sdcard/DCIM")
@@ -84,7 +81,7 @@ class EngineConfigTest {
 
         // 其它顶层键原样保留（顺序也不动：version/mode 仍在最前）
         assertEquals(1L, merged["version"])
-        assertEquals("upload", merged["mode"])
+        assertEquals("restore_test", merged["mode"])
         assertEquals(2, section(merged, "webdav").size)
         assertEquals(3L, section(merged, "upload")["concurrency"])
         // 同一节里的其它键也保留
@@ -108,7 +105,7 @@ class EngineConfigTest {
         assertEquals(true, section(merged, "events")[EngineConfig.LEGACY_ENABLED])
         assertEquals(true, section(merged, "trash")[EngineConfig.KEY_WATCH])
         assertEquals(false, section(merged, "download")[EngineConfig.LEGACY_ENABLED])
-        assertEquals(true, section(merged, "download")[EngineConfig.KEY_DRY_RUN])
+        assertEquals(false, section(merged, "download")[EngineConfig.KEY_DRY_RUN])
     }
 
     @Test
@@ -124,7 +121,6 @@ class EngineConfigTest {
         val config = EngineConfig(
             autoDownload = true,
             downloadEnabled = true,
-            downloadDryRun = false,
             trashWatch = true,
             scanEnabled = true,
             scanDirs = listOf("/sdcard/DCIM/Camera")
@@ -139,16 +135,14 @@ class EngineConfigTest {
     fun slimDefaultsAreOffAndDryRun() {
         val config = EngineConfig()
         assertFalse(config.slimEnabled)
-        assertTrue(config.slimDryRun)
     }
 
     @Test
     fun readsSlimSection() {
         val config = EngineConfig.fromDocument(
-            document("""{"slim":{"enabled":true,"dry_run":false}}""")
+            document("""{"slim":{"enabled":true}}""")
         )
         assertTrue(config.slimEnabled)
-        assertFalse(config.slimDryRun)
     }
 
     @Test
@@ -161,7 +155,7 @@ class EngineConfigTest {
                      "albums":["/sdcard/DCIM/Camera"],"preview_max_edge":2560}}
             """.trimIndent()
         )
-        val merged = EngineConfig(slimEnabled = true, slimDryRun = false).mergeInto(base)
+        val merged = EngineConfig(slimEnabled = true).mergeInto(base)
         val slim = section(merged, EngineConfig.SECTION_SLIM)
         assertEquals(true, slim["enabled"])
         assertEquals(false, slim["dry_run"])
@@ -182,7 +176,7 @@ class EngineConfigTest {
                      "albums":["DCIM/P28Real","DCIM/Camera","/sdcard/DCIM/P28Test","DCIM/F4Test","DCIM/Camera"]}}
             """.trimIndent()
         )
-        val slim = section(EngineConfig(slimEnabled = true, slimDryRun = false).mergeInto(base), EngineConfig.SECTION_SLIM)
+        val slim = section(EngineConfig(slimEnabled = true).mergeInto(base), EngineConfig.SECTION_SLIM)
         assertEquals(listOf("DCIM/Camera"), slim["albums"])
         // 人配的开关不受清理影响
         assertEquals(true, slim["enabled"])
@@ -202,7 +196,7 @@ class EngineConfigTest {
 
     @Test
     fun slimSectionRoundTripsThroughWriter() {
-        val config = EngineConfig(slimEnabled = true, slimDryRun = false)
+        val config = EngineConfig(slimEnabled = true)
         val text = NativeJsonWriter.encode(config.mergeInto(emptyMap()))
         @Suppress("UNCHECKED_CAST")
         val back = NativeJson.read(text) as Map<String, Any?>

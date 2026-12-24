@@ -1,0 +1,1 @@
+{"id":"TV5","deviceTimeZone":"Asia/Shanghai","input":{"kind":"video","fileName":"clip.mp4","mp4":{"creationTime":"2021-11-02T14:01:42Z"}},"expected":{"takenMs":"1635861702000","takenSource":"mp4","takenLocal":"2021-11-02 14:01:42","tzOffsetMinutes":0}}

@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -58,11 +60,18 @@ internal val SectionGap = 8.dp
 /** 列表底部留白，避免最后一项贴着导航栏 */
 internal val BottomSpace = 24.dp
 
+private val InsideGroup = staticCompositionLocalOf { false }
+
+internal val ContentInset: Dp
+    @Composable get() = if (InsideGroup.current) HintMargin - ScreenMargin else HintMargin
+
 @Composable
 internal fun SettingsGroup(title: Int, content: @Composable () -> Unit) {
     Column {
         SmallTitle(text = stringResource(title))
-        Card(modifier = Modifier.padding(horizontal = ScreenMargin)) { content() }
+        Card(modifier = Modifier.padding(horizontal = ScreenMargin)) {
+            CompositionLocalProvider(InsideGroup provides true) { content() }
+        }
     }
 }
 

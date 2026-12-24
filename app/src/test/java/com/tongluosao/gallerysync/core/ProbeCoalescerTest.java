@@ -22,6 +22,22 @@ import static org.junit.Assert.assertSame;
  * 这一项零字节 fail-closed 白等一档"。
  */
 public class ProbeCoalescerTest {
+    @Test public void followersUseTheirOwnFilenameAndNeverInheritADirectProbe() throws Exception {
+        ProbeCoalescer probes = new ProbeCoalescer();
+        FutureTask<RemoteStat> job = new FutureTask<>(RemoteStat::absent);
+        probes.register("dcim", job);
+        FutureTask<RemoteStat> follower = probes.existing("dcim");
+        assertSame(job, follower);
+        job.run();
+        java.util.Map<String, Long> sizes = new java.util.HashMap<>();
+        sizes.put("full.jpg", 4200L);
+        sizes.put("empty.jpg", 0L);
+        assertEquals(4200L, ProbeCoalescer.resolve(false, follower.get(), sizes, "full.jpg").size);
+        assertEquals(0L, ProbeCoalescer.resolve(false, follower.get(), sizes, "empty.jpg").size);
+        assertNull(ProbeCoalescer.resolve(false, follower.get(), null, "full.jpg"));
+        assertEquals(false, ProbeCoalescer.resolve(false, RemoteStat.present(7), sizes, "new.jpg").present);
+    }
+
 
     private static FutureTask<RemoteStat> probe(long size) {
         return new FutureTask<>(() -> RemoteStat.present(size));

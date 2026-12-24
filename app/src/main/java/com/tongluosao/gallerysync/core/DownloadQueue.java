@@ -10,6 +10,7 @@ import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.net.Uri;
 import androidx.exifinterface.media.ExifInterface;
+import com.tongluosao.gallerysync.hook.ScannerIngest;
 import android.os.StatFs;
 import android.os.SystemClock;
 
@@ -38,6 +39,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.TimeZone;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
@@ -247,6 +249,792 @@ public final class DownloadQueue {
     private final Set<String> mFinalizeQueued = new HashSet<>();
     /** 收尾池的创建/关闭互斥 */
     private final Object mFinalizeGate = new Object();
+
+    // ---- mgs-meta/2 下载恢复（规格 §10）----
+    /** 恢复结果：由 finishDownload 一次读出并解析，FinalizeTask 直接使用（不再发网络）。 */
+    static final class MetaOutput {
+        static final MetaOutput NONE = new MetaOutput("missing", null, null, 0L, CaptureTime.UNKNOWN,
+                "", null, null);
+        final String status;
+        final String reason;
+        final MetaV2 meta;
+        final CaptureTime time;
+        final long takenMs;
+        final String relHash;
+        final Config config;
+        final byte[] sidecarBytes;
+
+        MetaOutput(String status, String reason, MetaV2 meta, long takenMs, CaptureTime time) {
+            this(status, reason, meta, takenMs, time, "", null, null);
+        }
+
+        MetaOutput(String status, String reason, MetaV2 meta, long takenMs, CaptureTime time,
+                String relHash, Config config) {
+            this(status, reason, meta, takenMs, time, relHash, config, null);
+        }
+
+        MetaOutput(String status, String reason, MetaV2 meta, long takenMs, CaptureTime time,
+                String relHash, Config config, byte[] sidecarBytes) {
+            this.status = status;
+            this.reason = reason;
+            this.meta = meta;
+            this.takenMs = takenMs;
+            this.time = time == null ? CaptureTime.UNKNOWN : time;
+            this.relHash = relHash == null ? "" : relHash;
+            this.config = config;
+            this.sidecarBytes = sidecarBytes;
+        }
+
+        MetaOutput withBytes(byte[] bytes) {
+            return new MetaOutput(status, reason, meta, takenMs, time, relHash, config, bytes);
+        }
+    }
+
+    /** mMetaRetry：侧车已绑定但恢复失败（EXIF/mtime/DB）的轻量重试，不重下原图（退避 60s*2^n，上限 24h）。 */
+    static final class MetaRetry {
+        final String remotePath;
+        final String target;
+        final String localPath;
+        final String displayName;
+        final long actualLength;
+        final String actualSha256;
+        byte[] sidecar;
+        final String rowId;
+        final String sha1;
+        String localSha256;
+        long localLength;
+        int attempts;
+        long nextAtMs;
+        /** Terminal failure: kept for visibility/pending, never retried or marked Done (F15). */
+        boolean exhausted;
+
+        MetaRetry(String remotePath, String target, File localPath, File normalDest,
+                String actualSha256, String rowId, String sha1, byte[] sidecar) {
+            this(remotePath, target, localPath == null ? null : localPath.getAbsolutePath(),
+                    normalDest != null ? normalDest.getName()
+                            : (localPath == null ? "" : localPath.getName()),
+                    localPath == null ? 0L : localPath.length(), actualSha256, sidecar, rowId, sha1);
+        }
+
+        // Only called for a sidecar already verified against the downloaded raw bytes.
+        // The destination and FinalizeTask digest may already include newly written EXIF.
+        MetaRetry(Pending pending, File local, File normalDest, MetaOutput verified) {
+            this(pending.remotePath, pending.target, local.getAbsolutePath(),
+                    normalDest == null ? local.getName() : normalDest.getName(),
+                    verified.meta.length, verified.meta.sha256, verified.sidecarBytes,
+                    pending.rowId, pending.sha1);
+        }
+
+        MetaRetry(String remotePath, String target, String localPath, String displayName,
+                long actualLength, String actualSha256, byte[] sidecar, String rowId, String sha1) {
+            this.remotePath = remotePath;
+            this.target = target;
+            this.localPath = localPath;
+            this.displayName = displayName;
+            this.actualLength = actualLength;
+            this.actualSha256 = actualSha256;
+            this.sidecar = sidecar;
+            this.rowId = rowId;
+            this.sha1 = sha1;
+        }
+    }
+
+    private final LinkedHashMap<String, MetaRetry> mMetaRetries = new LinkedHashMap<>();
+    /** Targets whose persisted retry list changed and must be written even when now empty (F19). */
+    private final Set<String> mMetaRetryDirtyTargets = new HashSet<>();
+    /** Test-only data dir override so the meta retry chain runs on the JVM (F21). */
+    private File mDataDirOverride;
+    /** Remote paths whose verified original is held for metadata retry (never re-downloaded). */
+    private final Set<String> mMetaHeld = new HashSet<>();
+    /** Remote paths whose metadata restore exhausted its retries (guarded by mLock, F15). */
+    private final Set<String> mMetaExhausted = new HashSet<>();
+    /** Per (target|remotePath) lock serializing restore writes and publish guards (J8). */
+    private final java.util.concurrent.ConcurrentHashMap<String, Object> mMetaRestoreLocks =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private boolean mMetaRetryLoaded;
+    private long mMetaRetryNextAt = Long.MAX_VALUE;
+    private static final int META_RETRY_MAX_ATTEMPTS = 8;
+    private static final long META_RETRY_BASE_MS = 60_000L;
+    private static final long META_RETRY_MAX_MS = 24L * 3600_000L;
+    private final Thread mMetaRetryThread = new Thread(this::metaRetryLoop,
+            "MiGallerySync-meta-retry");
+    private final Object mMetaRetryLock = new Object();
+    private final MetaRestore.ExifWriter mMetaExifWriter = new JpegExifWriter();
+
+    void startMetaRetryThread() {
+        mMetaRetryThread.setDaemon(true);
+        mMetaRetryThread.start();
+    }
+
+    private Object metaRestoreLock(String target, String remotePath) {
+        String key = (target == null ? "" : target) + "|" + (remotePath == null ? "" : remotePath);
+        return mMetaRestoreLocks.computeIfAbsent(key, k -> new Object());
+    }
+
+    /** Load persisted retries for the current target (called once by the retry thread). */
+    void loadMetaRetries() {
+        synchronized (mMetaRetryLock) {
+            if (mMetaRetryLoaded) return;
+            mMetaRetryLoaded = true;
+            String target = mDownloadTarget;
+            if (target == null) return;
+            for (MetaRetryStore.Entry e : MetaRetryStore.load(metaDataDir(), target)) {
+                MetaRetry r = new MetaRetry(e.remotePath, target, e.localPath, e.displayName,
+                        e.actualLength, e.actualSha256, e.sidecar, e.rowId, e.sha1);
+                r.attempts = e.attempts;
+                r.localSha256 = e.localSha256;
+                r.localLength = e.localLength;
+                r.exhausted = e.exhausted;
+                r.nextAtMs = e.nextAtMs > 0L ? e.nextAtMs : System.currentTimeMillis();
+                mMetaRetries.put(r.remotePath, r);
+                synchronized (mLock) {
+                    mMetaHeld.add(r.remotePath);
+                    if (r.exhausted) mMetaExhausted.add(r.remotePath);
+                }
+                if (r.nextAtMs < mMetaRetryNextAt) mMetaRetryNextAt = r.nextAtMs;
+            }
+            if (!mMetaRetries.isEmpty()) {
+                Logger.i("event=meta_retry_loaded count=" + mMetaRetries.size());
+            }
+        }
+    }
+
+    void persistMetaRetries() {
+        try {
+            // Snapshot + write under the same lock: enqueue/finish cannot interleave and let a
+            // stale snapshot overwrite a newer persisted state (F16).
+            synchronized (mMetaRetryLock) {
+                java.util.Map<String, List<MetaRetryStore.Entry>> byTarget = new LinkedHashMap<>();
+                for (MetaRetry r : mMetaRetries.values()) {
+                    String t = r.target == null ? "" : r.target;
+                    List<MetaRetryStore.Entry> list = byTarget.get(t);
+                    if (list == null) {
+                        list = new ArrayList<>();
+                        byTarget.put(t, list);
+                    }
+                    MetaRetryStore.Entry e = new MetaRetryStore.Entry();
+                    e.remotePath = r.remotePath;
+                    e.target = r.target;
+                    e.localPath = r.localPath;
+                    e.displayName = r.displayName;
+                    e.actualLength = r.actualLength;
+                    e.actualSha256 = r.actualSha256;
+                    e.localSha256 = r.localSha256;
+                    e.localLength = r.localLength;
+                    e.sidecar = r.sidecar;
+                    e.rowId = r.rowId;
+                    e.sha1 = r.sha1;
+                    e.attempts = r.attempts;
+                    e.nextAtMs = r.nextAtMs;
+                    e.exhausted = r.exhausted;
+                    list.add(e);
+                }
+                File dataDir = metaDataDir();
+                if (dataDir != null) {
+                    // F19: always write every target that changed, including targets whose last
+                    // entry was removed (empty list), so meta_retries.json never resurrects a
+                    // completed/finished retry on the next load.
+                    Set<String> targets = new LinkedHashSet<>(byTarget.keySet());
+                    targets.addAll(mMetaRetryDirtyTargets);
+                    for (String t : targets) {
+                        if (t == null || t.isEmpty()) continue;
+                        List<MetaRetryStore.Entry> list = byTarget.get(t);
+                        MetaRetryStore.save(dataDir, t,
+                                list == null ? new ArrayList<>() : list);
+                    }
+                    mMetaRetryDirtyTargets.clear();
+                }
+            }
+        } catch (Throwable t) {
+            Logger.w("event=meta_retry_persist_failed");
+        }
+    }
+
+    /** 退避：60s * 2^attempts，上限 24h。 */
+    static long metaRetryDelayMs(int attempts) {
+        int n = Math.max(0, Math.min(attempts, 20));
+        long delay = META_RETRY_BASE_MS << Math.min(n, 10);
+        return Math.min(delay, META_RETRY_MAX_MS);
+    }
+
+    void enqueueMetaRetry(MetaRetry retry) {
+        if (retry == null || retry.remotePath == null || retry.localPath == null) return;
+        synchronized (mMetaRetryLock) {
+            retry.nextAtMs = System.currentTimeMillis()
+                    + metaRetryDelayMs(retry.attempts);
+            mMetaRetries.put(retry.remotePath, retry);
+            mMetaRetryDirtyTargets.add(retry.target == null ? "" : retry.target);
+            if (retry.nextAtMs < mMetaRetryNextAt) mMetaRetryNextAt = retry.nextAtMs;
+            mMetaRetryLock.notifyAll();
+        }
+        synchronized (mLock) {
+            mMetaHeld.add(retry.remotePath);
+        }
+        persistMetaRetries();
+    }
+
+    /** Drop a finished meta retry: clear hold, mark done, remove from pending queue. */
+    void finishMetaRetry(MetaRetry retry) {
+        synchronized (mMetaRetryLock) {
+            mMetaRetries.remove(retry.remotePath);
+            mMetaRetryDirtyTargets.add(retry.target == null ? "" : retry.target);
+        }
+        synchronized (mLock) {
+            mMetaHeld.remove(retry.remotePath);
+            mMetaExhausted.remove(retry.remotePath);
+            removePendingLocked(retry.remotePath);
+            markDone(retry.remotePath, retry.target);
+            mPendingVersion++;
+            mLock.notifyAll();
+        }
+        persistMetaRetries();
+    }
+
+    /**
+     * Terminal metadata failure (F15): keep the verified original and the pending item, mark the
+     * persisted retry record exhausted so it stays visible across restarts, and never mark the
+     * item Done while metadata is incomplete.
+     */
+    private void exhaustMetaRetry(MetaRetry retry, Config config, String reason) {
+        retry.exhausted = true;
+        retry.nextAtMs = 0L;
+        synchronized (mMetaRetryLock) {
+            mMetaRetries.put(retry.remotePath, retry);
+            mMetaRetryDirtyTargets.add(retry.target == null ? "" : retry.target);
+            mMetaRetryLock.notifyAll();
+        }
+        synchronized (mLock) {
+            mMetaExhausted.add(retry.remotePath);
+            mPendingVersion++;
+            mLock.notifyAll();
+        }
+        Logger.w("event=meta_restore_failed rel_hash="
+                + MetaRestore.pathHash(relOfRemote(config, retry.remotePath))
+                + " reason=" + reason + " attempts=" + retry.attempts + " terminal=1");
+        persistMetaRetries();
+    }
+
+    /** Testable: attempts at or above the cap are terminal metadata failures (F15). */
+    static boolean metaRetryExhausted(int attempts) {
+        return attempts >= META_RETRY_MAX_ATTEMPTS;
+    }
+
+    /** 轻量重试：只重做侧车恢复（EXIF/mtime/相册字段），不重下原图（规格 §10.6）。 */
+    private void metaRetryLoop() {
+        loadMetaRetries();
+        while (mRunning) {
+            MetaRetry retry = null;
+            synchronized (mMetaRetryLock) {
+                long now = System.currentTimeMillis();
+                long next = Long.MAX_VALUE;
+                for (MetaRetry r : mMetaRetries.values()) {
+                    if (r.exhausted) continue;
+                    boolean busy;
+                    synchronized (mLock) {
+                        busy = mInflight.contains(r.remotePath);
+                    }
+                    if (busy) {
+                        // A download for the same path is in flight: skip until it settles (J8).
+                        if (now + 5_000L < next) next = now + 5_000L;
+                        continue;
+                    }
+                    if (r.nextAtMs <= now) {
+                        retry = r;
+                        break;
+                    }
+                    if (r.nextAtMs < next) next = r.nextAtMs;
+                }
+                mMetaRetryNextAt = next;
+                if (retry == null) {
+                    long waitMs = next == Long.MAX_VALUE ? 60_000L : Math.max(1L, next - now);
+                    try {
+                        mMetaRetryLock.wait(Math.min(waitMs, 60_000L));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    continue;
+                }
+                mMetaRetries.remove(retry.remotePath);
+            }
+            Config config = mConfig;
+            try {
+                MetaRetryOutcome outcome;
+                synchronized (metaRestoreLock(retry.target, retry.remotePath)) {
+                    outcome = applyMetaRetry(retry, config);
+                }
+                if (outcome == MetaRetryOutcome.DONE) {
+                    finishMetaRetry(retry);
+                } else {
+                    retry.attempts++;
+                    if (retry.attempts >= META_RETRY_MAX_ATTEMPTS) {
+                        // Terminal failure (F15): never mark Done / remove pending; keep the
+                        // verified original, keep the record visible, and stop retrying.
+                        exhaustMetaRetry(retry, config, "retry_exhausted");
+                    } else {
+                        enqueueMetaRetry(retry);
+                    }
+                }
+            } catch (Throwable t) {
+                retry.attempts++;
+                if (retry.attempts >= META_RETRY_MAX_ATTEMPTS) {
+                    exhaustMetaRetry(retry, config, "meta_retry_error");
+                } else {
+                    enqueueMetaRetry(retry);
+                }
+                Logger.w("event=meta_restore_failed rel_hash="
+                        + MetaRestore.pathHash(retry.remotePath) + " reason=meta_retry_error");
+            }
+        }
+    }
+
+    private enum MetaRetryOutcome { DONE, RETRY }
+
+    /** 写相册行字段（只填空）到既有云行，返回 true 表示已应用或无需应用/无行可写。 */
+    private boolean applyMetaGalleryToRow(String remotePath, String localPath, String rowId,
+            String sha1, MetaV2 meta, String actualSha256, long actualLength) {
+        if (meta == null) {
+            return true;
+        }
+        Ingest ingest = mIngest;
+        MetaV2.Gallery gallery = meta == null ? null : meta.gallery;
+        long taken = meta != null && meta.hasTaken() ? meta.takenMs : 0L;
+        if (gallery == null && taken <= 0L) return true;
+        if (ingest == null) return true;
+        String id = rowId;
+        if ((id == null || id.isEmpty()) && ingest instanceof ScannerIngest) {
+            try {
+                id = ((ScannerIngest) ingest).findRowIdForFile(new File(localPath));
+            } catch (Throwable ignored) {
+                id = "";
+            }
+        }
+        if (id == null || id.isEmpty()) {
+            // 行尚未建立/未接管：交给宿主扫描器建行，不算失败
+            return true;
+        }
+        try {
+            return ingest.applySidecarGallery(new File(localPath), id, sha1, gallery, taken);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** Result of the in-line file-level restore (spec 10.3): never throws. */
+    private static final class MetaApply {
+        final boolean retryable;
+        final String reason;
+        final String relHash;
+        final boolean recovered;
+        final String finalSha;
+        final boolean applied;
+        final String appliedFields;
+
+        MetaApply(boolean retryable, String reason, String relHash, boolean recovered,
+                String finalSha, boolean applied, String appliedFields) {
+            this.retryable = retryable;
+            this.reason = reason;
+            this.relHash = relHash;
+            this.recovered = recovered;
+            this.finalSha = finalSha;
+            this.applied = applied;
+            this.appliedFields = appliedFields;
+        }
+    }
+
+    /**
+     * Read the sidecar once and compute the time evidence before landing (spec 10.1 steps 5-6).
+     * Never throws and never blocks the transfer: read errors are carried in {@link MetaOutput}.
+     */
+    MetaOutput planMetaRestore(Pending pending, Config config, File normalDest, File raw,
+            String rawDigest) {
+        String rel = relOfRemote(config, pending.remotePath);
+        String relHash = MetaRestore.pathHash(rel);
+        if (config == null || !MetaRestore.shouldPlanSidecar(config)) {
+            // restore disabled / not ready: pure legacy path, never read the sidecar or touch mtime.
+            return new MetaOutput("missing", "not_found", null, 0L,
+                    safeLegacyCaptureTime(pending, config, normalDest, raw), relHash, config);
+        }
+        WebDavClient client = null;
+        try {
+            client = new WebDavClient(config.getBaseUrl(), config.getUsername(),
+                    config.getPassword());
+            MetaV2Support support = new MetaV2Support(client, config.getRemoteRoot(),
+                    metaStateFile(config), metaTmpDir(), OriginalStore.targetKey(config));
+            MetaV2Support.ReadResult read = support.read(pending.remotePath);
+            byte[] sidecarBytes = read == null ? null : read.bytes;
+            if (read == null || "missing".equals(read.status)) {
+                Logger.i("event=meta_missing rel_hash=" + relHash);
+                return new MetaOutput("missing", "not_found", null, 0L,
+                        safeLegacyCaptureTime(pending, config, normalDest, raw), relHash, config);
+            }
+            if ("failed".equals(read.status)) {
+                Logger.w("event=meta_read_failed rel_hash=" + relHash + " reason=" + read.reason);
+                return new MetaOutput("failed", read.reason, null, 0L, CaptureTime.UNKNOWN,
+                        relHash, config);
+            }
+            if ("unknown".equals(read.status)) {
+                Logger.w("event=meta_unknown_schema rel_hash=" + relHash + " reason=" + read.reason);
+                return new MetaOutput("stale", read.reason, null, 0L,
+                        safeLegacyCaptureTime(pending, config, normalDest, raw), relHash, config);
+            }
+            if ("invalid".equals(read.status)) {
+                Logger.w("event=meta_invalid rel_hash=" + relHash + " reason=" + read.reason);
+                return new MetaOutput("stale", read.reason, null, 0L,
+                        safeLegacyCaptureTime(pending, config, normalDest, raw), relHash, config);
+            }
+            MetaV2 meta = read.envelope.meta;
+            if (!MetaV2.SCHEMA.equals(meta.schema)) {
+                // v1：弱恢复——sha 存在且不等 -> stale；否则只取时间
+                if (meta.sha256 != null && !meta.sha256.equalsIgnoreCase(rawDigest)) {
+                    Logger.w("event=meta_stale rel_hash=" + relHash + " reason=mismatch_sha256");
+                    return new MetaOutput("stale", "mismatch_sha256", meta, 0L,
+                            safeLegacyCaptureTime(pending, config, normalDest, raw), relHash,
+                            config).withBytes(sidecarBytes);
+                }
+                CaptureTime t = CaptureTimePriority.resolve(raw,
+                        normalDest == null ? pending.remotePath : normalDest.getName(),
+                        meta.hasMtime() ? meta.mtimeMs : 0L, meta.hasTaken() ? meta.takenMs : 0L,
+                        registryMtimeFor(config, pending, normalDest), TimeZone.getDefault());
+                if (!t.known()) {
+                    t = safeLegacyCaptureTime(pending, config, normalDest, raw);
+                } else {
+                    applyMtimeBestEffort(raw, t.mtimeMs);
+                }
+                return new MetaOutput("legacy", null, meta, t.takenMs, t, relHash, config)
+                        .withBytes(sidecarBytes);
+            }
+            if (!meta.bindsTo(raw.length(), rawDigest)) {
+                Logger.w("event=meta_stale rel_hash=" + relHash + " reason=mismatch");
+                return new MetaOutput("stale", "mismatch", meta, 0L,
+                        safeLegacyCaptureTime(pending, config, normalDest, raw), relHash, config)
+                        .withBytes(sidecarBytes);
+            }
+            MetaRestore.TimeMerge tm = MetaRestore.mergeTimes(raw,
+                    normalDest == null ? pending.remotePath : normalDest.getName(), meta,
+                    registryMtimeFor(config, pending, normalDest), TimeZone.getDefault());
+            if (tm.conflict) {
+                Logger.w("event=meta_conflict rel_hash=" + relHash + " reason=embedded_mismatch");
+            }
+            CaptureTime known = new CaptureTime(tm.mtimeMs, tm.mtimeSource, tm.takenMs,
+                    tm.takenSource);
+            applyMtimeBestEffort(raw, tm.mtimeMs);
+            if (!known.known()) {
+                return new MetaOutput("ok", null, meta, tm.takenMs,
+                        safeLegacyCaptureTime(pending, config, normalDest, raw), relHash,
+                        config).withBytes(sidecarBytes);
+            }
+            return new MetaOutput("ok", null, meta, tm.takenMs, known, relHash, config)
+                    .withBytes(sidecarBytes);
+        } catch (Throwable t) {
+            Logger.w("event=meta_read_failed rel_hash=" + relHash + " reason=io");
+            return new MetaOutput("failed", "io", null, 0L, CaptureTime.UNKNOWN, relHash, config);
+        } finally {
+            if (client != null) {
+                try {
+                    client.close();
+                } catch (Throwable ignored) {
+                    // close failure is not actionable
+                }
+            }
+        }
+    }
+
+    private CaptureTime safeLegacyCaptureTime(Pending pending, Config config, File normalDest,
+            File raw) {
+        try {
+            CaptureTime t = resolveCaptureTimeLegacy(pending, config, normalDest, raw);
+            return t == null ? CaptureTime.UNKNOWN : t;
+        } catch (Throwable e) {
+            return CaptureTime.UNKNOWN;
+        }
+    }
+
+    private long registryMtimeFor(Config config, Pending pending, File normalDest) {
+        try {
+            OriginalStore.Record record = findRecordForOriginal(config, pending.target,
+                    pending.remotePath, normalDest);
+            return record != null && record.originalLocalMtime > 0L ? record.originalLocalMtime
+                    : 0L;
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
+    private static void applyMtimeBestEffort(File file, long mtimeMs) {
+        if (file == null || mtimeMs <= 0L) return;
+        try {
+            if (file.lastModified() != mtimeMs) file.setLastModified(mtimeMs);
+        } catch (Throwable ignored) {
+            // the strict restore pass records set_mtime failures; this is only pre-landing evidence
+        }
+    }
+
+    /**
+     * Step 7 of spec 10.1 on the landed original: EXIF whitelist merge + mtime, then register
+     * the post-write local digest. Never deletes or rewrites the original on failure.
+     */
+    private MetaApply applyMetaRestore(Pending pending, Config config, File dest, File normalDest,
+            String rawDigest, MetaOutput metaOut) {
+        String rel = relOfRemote(config, pending.remotePath);
+        String relHash = metaOut == null ? MetaRestore.pathHash(rel) : metaOut.relHash;
+        if (metaOut == null || metaOut.meta == null && !"failed".equals(metaOut.status)) {
+            return new MetaApply(false, null, relHash, false, rawDigest, false, "");
+        }
+        if (!MetaRestore.shouldEnqueueMetaRetry(config)) {
+            return new MetaApply(false, null, relHash, false, rawDigest, false, "");
+        }
+        if ("failed".equals(metaOut.status)) {
+            // Sidecar read failed (network/IO): keep the verified original, retry without re-download.
+            enqueueMetaRetry(new MetaRetry(pending.remotePath, pending.target, dest, normalDest,
+                    rawDigest, pending.rowId, pending.sha1, null));
+            return new MetaApply(true, metaOut.reason == null ? "io" : metaOut.reason, relHash,
+                    false, rawDigest, false, "");
+        }
+        if (metaOut.meta == null || "stale".equals(metaOut.status)
+                || "legacy".equals(metaOut.status)) {
+            return new MetaApply(false, null, relHash, false, rawDigest, false, "");
+        }
+        MetaV2 meta = metaOut.meta;
+        boolean restoreEnabled = MetaRestore.restoreEnabled(config);
+        long actualLength = dest != null ? dest.length() : 0L;
+        String displayName = normalDest != null ? normalDest.getName()
+                : (dest != null ? dest.getName() : fileNameOf(pending.remotePath));
+        MetaRestore.FileOutcome outcome;
+        try {
+            synchronized (metaRestoreLock(pending.target, pending.remotePath)) {
+                outcome = MetaRestore.applyBytes(dest, displayName, actualLength, rawDigest,
+                        metaOut.sidecarBytes, mMetaExifWriter, 0L, TimeZone.getDefault(), true,
+                        restoreEnabled);
+            }
+        } catch (Throwable t) {
+            outcome = null;
+        }
+        boolean fileWritten = outcome != null && outcome.fileWritten;
+        String postSha = rawDigest;
+        long postLength = actualLength;
+        if (fileWritten && dest != null && dest.isFile()) {
+            // EXIF bytes were rewritten: record the post-write digest immediately, even when a
+            // later step (mtime/row) fails, so retries can prove the restored local state (F12).
+            String computed = MetaRestore.persistPostWriteDigest(dest, rawDigest, pending.target,
+                    pending.remotePath, metaDataDir());
+            if (computed != null) {
+                postSha = computed;
+                postLength = dest.length();
+            }
+        }
+        if (outcome == null || "failed".equals(outcome.status)) {
+            String reason = outcome == null ? "io" : outcome.reason;
+            MetaRetry retry = new MetaRetry(pending, dest, normalDest, metaOut);
+            if (fileWritten) {
+                retry.localSha256 = postSha;
+                retry.localLength = postLength;
+            }
+            enqueueMetaRetry(retry);
+            return new MetaApply(true, reason, relHash, fileWritten, postSha, false, "");
+        }
+        if ("skipped".equals(outcome.status)) {
+            Logger.i("event=meta_skipped rel_hash=" + relHash + " reason=" + outcome.reason);
+            return new MetaApply(false, null, relHash, false, rawDigest, false, "");
+        }
+        if ("ok".equals(outcome.status)) {
+            String finalSha = fileWritten ? postSha : rawDigest;
+            Logger.i("event=meta_applied rel_hash=" + relHash + " kind=" + meta.kind
+                    + " fields=" + (outcome.applied == null || outcome.applied.isEmpty()
+                            ? "none" : outcome.applied));
+            if (!restoreEnabled) {
+                return new MetaApply(false, null, relHash, false, rawDigest, false, "");
+            }
+            return new MetaApply(false, null, relHash, outcome.fileWritten, finalSha, true,
+                    outcome.applied);
+        }
+        return new MetaApply(false, null, relHash, false, rawDigest, false, "");
+    }
+
+    private File metaStateFile(Config config) {
+        try {
+            File dataDir = mContext.getFilesDir();
+            if (dataDir != null) return MetaV2Support.stateFile(dataDir);
+        } catch (Throwable ignored) {
+            // fall through
+        }
+        try {
+            return MetaV2Support.stateFile(mContext.getCacheDir());
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private File metaTmpDir() {
+        try {
+            return new File(mContext.getCacheDir(), "remote_meta");
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private MetaRetryOutcome applyMetaRetry(MetaRetry retry, Config config) {
+        if (!MetaRestore.restoreEnabled(config)) return MetaRetryOutcome.DONE;
+        File landed = new File(retry.localPath);
+        if (!landed.isFile()) return MetaRetryOutcome.DONE; // 原图不在了：不再重试
+        String actualSha = retry.actualSha256;
+        if (actualSha == null || !MetaV2.isSha256(actualSha)) {
+            return MetaRetryOutcome.DONE;
+        }
+        String currentSha = null;
+        try {
+            currentSha = MetaV2.sha256Of(landed);
+        } catch (Throwable ignored) {
+            currentSha = null;
+        }
+        if (!MetaV2.isSha256(currentSha)) return MetaRetryOutcome.RETRY;
+        String[] persistedDigest = null;
+        try {
+            persistedDigest = MetaV2Support.readLocalDigest(metaDataDir(), retry.target,
+                    retry.remotePath, actualSha);
+        } catch (Throwable ignored) {
+            persistedDigest = null;
+        }
+        boolean alreadyRestored = MetaRestore.isRestoredLocal(landed, retry.localSha256,
+                retry.localLength, persistedDigest);
+        if (alreadyRestored && currentSha != null) {
+            retry.localSha256 = currentSha;
+            retry.localLength = landed.length();
+        }
+        if (!alreadyRestored && (!actualSha.equalsIgnoreCase(currentSha)
+                || retry.actualLength != landed.length())) {
+            Logger.w("event=meta_restore_failed reason=local_changed rel_hash="
+                    + MetaRestore.pathHash(relOfRemote(config, retry.remotePath)));
+            return MetaRetryOutcome.RETRY;
+        }
+        if (retry.sidecar == null) {
+            // Sidecar read failed earlier: re-read it now (no original re-download).
+            try {
+                WebDavClient client = new WebDavClient(config.getBaseUrl(), config.getUsername(),
+                        config.getPassword());
+                try {
+                    MetaV2Support support = new MetaV2Support(client, config.getRemoteRoot(),
+                            metaStateFile(config), metaTmpDir(), OriginalStore.targetKey(config));
+                    MetaV2Support.ReadResult read = support.read(retry.remotePath);
+                    if (read == null || "failed".equals(read.status)) {
+                        Logger.w("event=meta_restore_failed rel_hash="
+                                + MetaRestore.pathHash(relOfRemote(config, retry.remotePath))
+                                + " reason=sidecar_read_failed attempt=" + (retry.attempts + 1));
+                        return MetaRetryOutcome.RETRY;
+                    }
+                    if ("missing".equals(read.status) || read.envelope == null
+                            || !read.envelope.ok() || "invalid".equals(read.status)
+                            || "unknown".equals(read.status)) {
+                        // Missing/invalid sidecar: legacy completion semantics, nothing to restore.
+                        Logger.i("event=meta_retry_skipped rel_hash="
+                                + MetaRestore.pathHash(relOfRemote(config, retry.remotePath))
+                                + " reason=" + read.status);
+                        return MetaRetryOutcome.DONE;
+                    }
+                    retry.sidecar = read.bytes;
+                } finally {
+                    try {
+                        client.close();
+                    } catch (Throwable ignored) {
+                        // ignore
+                    }
+                }
+            } catch (Throwable t) {
+                Logger.w("event=meta_restore_failed rel_hash="
+                        + MetaRestore.pathHash(relOfRemote(config, retry.remotePath))
+                        + " reason=io attempt=" + (retry.attempts + 1));
+                return MetaRetryOutcome.RETRY;
+            }
+        }
+        MetaRestore.FileOutcome outcome;
+        if (alreadyRestored) {
+            outcome = MetaRestore.applyToRestored(landed, retry.displayName, retry.actualLength,
+                    actualSha, retry.sidecar, 0L, java.util.TimeZone.getDefault(), true,
+                    MetaRestore.restoreEnabled(config));
+        } else {
+            outcome = MetaRestore.applyBytes(landed, retry.displayName, landed.length(),
+                    currentSha, retry.sidecar, mMetaExifWriter, 0L,
+                    java.util.TimeZone.getDefault(), true, MetaRestore.restoreEnabled(config));
+        }
+        String relHash = MetaRestore.pathHash(relOfRemote(config, retry.remotePath));
+        if (outcome != null && outcome.fileWritten) {
+            // Persist the post-EXIF digest before anything else so a later failure is retryable
+            // through applyToRestored instead of being treated as an unknown local file (F12).
+            String computed = MetaRestore.persistPostWriteDigest(landed, retry.actualSha256,
+                    retry.target, retry.remotePath, metaDataDir());
+            if (computed != null) {
+                retry.localSha256 = computed;
+                retry.localLength = landed.length();
+            }
+        }
+        if ("failed".equals(outcome.status)) {
+            Logger.w("event=meta_restore_failed rel_hash=" + relHash
+                    + " reason=" + outcome.reason + " attempt=" + (retry.attempts + 1));
+            return MetaRetryOutcome.RETRY;
+        }
+        if ("stale".equals(outcome.status)) {
+            // The local bytes no longer match the sidecar binding: never silently complete.
+            Logger.w("event=meta_restore_failed rel_hash=" + relHash
+                    + " reason=stale attempt=" + (retry.attempts + 1));
+            return MetaRetryOutcome.RETRY;
+        }
+        if ("ok".equals(outcome.status)) {
+            String rawSha = retry.actualSha256;
+            String finalSha = alreadyRestored ? currentSha : rawSha;
+            if (outcome.fileWritten) {
+                try {
+                    finalSha = MetaV2.sha256Of(landed);
+                } catch (Throwable ignored) {
+                    finalSha = rawSha;
+                }
+            }
+            if (outcome.fileWritten || alreadyRestored) {
+                retry.localSha256 = finalSha;
+                retry.localLength = landed.length();
+                // Record the post-restore local digest so publish guards accept the rewritten
+                // original and later retries can prove the restored state (J4).
+                MetaV2Support.recordLocalDigest(metaDataDir(), retry.target, retry.remotePath,
+                        rawSha, finalSha, landed.length());
+            }
+            MetaV2.Envelope env = MetaV2.parse(retry.sidecar);
+            MetaV2 meta = env.ok() ? env.meta : null;
+            if (MetaRestore.shouldApplyGalleryToRow(config, true)) {
+                boolean dbOk = applyMetaGalleryToRow(retry.remotePath, retry.localPath,
+                        retry.rowId, retry.sha1, meta, finalSha, landed.length());
+                if (!dbOk) {
+                    Logger.w("event=meta_restore_failed rel_hash=" + relHash
+                            + " reason=row_update");
+                    return MetaRetryOutcome.RETRY;
+                }
+            }
+            Logger.i("event=meta_restore_applied rel_hash=" + relHash
+                    + " kind=" + (meta == null ? "unknown" : meta.kind)
+                    + " fields=" + (outcome.applied == null || outcome.applied.isEmpty()
+                            ? "none" : outcome.applied));
+        }
+        return MetaRetryOutcome.DONE;
+    }
+
+    /** <data_dir> for meta state/digest files (host app files dir, falls back to cache dir). */
+    File metaDataDir() {
+        if (mDataDirOverride != null) return mDataDirOverride;
+        try {
+            if (mContext != null) {
+                File files = mContext.getFilesDir();
+                if (files != null) return files;
+                return mContext.getCacheDir();
+            }
+        } catch (Throwable ignored) {
+            // fall through
+        }
+        return null;
+    }
+
+    private static String relOfRemote(Config config, String remotePath) {
+        String root = config == null ? null : config.getRemoteRoot();
+        String rel = root == null ? null : MetaSidecar.relOf(root, remotePath);
+        return rel == null ? String.valueOf(remotePath) : rel;
+    }
     /**
      * 目录级清扫节流表：目录绝对路径 → 上次 list() 的时刻。
      *
@@ -393,6 +1181,20 @@ public final class DownloadQueue {
                 long mtimeMs) {
             return false;
         }
+
+        /**
+         * 把 mgs-meta/2 侧车的 gallery 字段（+ takenMs）填进既有云行（只填空，规格 §10.5）。
+         * 返回 true 表示已应用/无需应用/无行；false 表示写失败（可重试）。
+         */
+        default boolean applySidecarGallery(File dest, String rowId, String sha1,
+                MetaV2.Gallery g, long takenMs) {
+            return true;
+        }
+
+        /** 按落地文件找既有云行 id；找不到返回空串。 */
+        default String findRowIdForFile(File dest) {
+            return "";
+        }
     }
 
     /**
@@ -457,7 +1259,7 @@ public final class DownloadQueue {
     }
 
     /** 待下载的一项 */
-    private static final class Pending {
+    static final class Pending {
         final String remotePath;
         final String relativePath;
         final long size;
@@ -534,6 +1336,79 @@ public final class DownloadQueue {
         }
         applyAutoConcurrency(config == null
                 ? Config.DEFAULT_DOWNLOAD_CONCURRENCY : config.getDownloadConcurrency());
+        startMetaRetryThread();
+    }
+
+    /**
+     * JVM-test constructor: no Android context, no threads started; data files (retry store,
+     * local digests) use {@code dataDir}. Production always uses {@link #get(Context, Config)}.
+     */
+    DownloadQueue(Config config, Ingest ingest, File dataDir) {
+        mContext = null;
+        mOriginalStore = new OriginalStore(dataDir);
+        mRemoteSuppress = null;
+        mDamagedRemotes = null;
+        mConfig = config;
+        mIngest = ingest;
+        mDataDirOverride = dataDir;
+        mDownloadTarget = OriginalStore.targetKey(config);
+        mRunning = false;
+    }
+
+    /** JVM-test hook: allow the real meta retry thread loop to run. */
+    void setRunningForTest(boolean running) {
+        mRunning = running;
+    }
+
+    /** Monotonic milliseconds for logs/cooldowns; Android SystemClock is unavailable on the JVM. */
+    private static volatile java.util.function.LongSupplier sElapsedOverride;
+
+    static void setElapsedForTest(java.util.function.LongSupplier supplier) {
+        sElapsedOverride = supplier;
+    }
+
+    private static long elapsedRealtime() {
+        java.util.function.LongSupplier s = sElapsedOverride;
+        return s != null ? s.getAsLong() : SystemClock.elapsedRealtime();
+    }
+
+    /** JVM-test hook: snapshot the same pending items the progress publisher reports. */
+    List<UploadProgressPublisher.PendingItem> pendingItemsForTest(int limit) {
+        synchronized (mLock) {
+            return pendingItemsLocked(limit);
+        }
+    }
+
+    /** JVM-test hook: put an item into the real pending queue. */
+    void addPendingForTest(Pending pending) {
+        synchronized (mLock) {
+            mPending.add(pending);
+            mPendingVersion++;
+        }
+    }
+
+    /** JVM-test hook: true when the path was recorded Done for the current target. */
+    boolean isDoneForTest(String remotePath) {
+        synchronized (mLock) {
+            return mDone.containsKey(remotePath);
+        }
+    }
+
+    /** JVM-test hook: true when the path is still queued (pending). */
+    boolean isPendingForTest(String remotePath) {
+        synchronized (mLock) {
+            for (Pending p : mPending) {
+                if (remotePath.equals(p.remotePath)) return true;
+            }
+            return false;
+        }
+    }
+
+    /** JVM-test hook: true when metadata retry holds the path. */
+    boolean isMetaHeldForTest(String remotePath) {
+        synchronized (mLock) {
+            return mMetaHeld.contains(remotePath);
+        }
     }
 
     public static DownloadQueue get(Context context, Config config) {
@@ -817,7 +1692,7 @@ public final class DownloadQueue {
         DownloadFailurePolicy.Kind kind = mFailureKinds.get(remotePath);
         Long failedAt = mFailureTimes.get(remotePath);
         return DownloadFailurePolicy.blocked(kind, failures,
-                failedAt == null ? 0L : failedAt, SystemClock.elapsedRealtime(),
+                failedAt == null ? 0L : failedAt, elapsedRealtime(),
                 MAX_FAIL_PER_PATH);
     }
 
@@ -928,17 +1803,7 @@ public final class DownloadQueue {
             @Override
             public List<UploadProgressPublisher.PendingItem> pendingItems(int limit) {
                 synchronized (mLock) {
-                    List<UploadProgressPublisher.PendingItem> out = new ArrayList<>();
-                    for (Pending pending : mPending) {
-                        if (out.size() >= limit) {
-                            break;
-                        }
-                        out.add(new UploadProgressPublisher.PendingItem(
-                                key(pending), baseName(pending.relativePath),
-                                fullPathOf(pending), Math.max(pending.size, 0L), false,
-                                ProgressProtocol.DIR_DOWN));
-                    }
-                    return out;
+                    return pendingItemsLocked(limit);
                 }
             }
 
@@ -954,6 +1819,29 @@ public final class DownloadQueue {
                 return true;
             }
         });
+    }
+
+    /**
+     * Pending items as reported to the progress page (F21): a path whose metadata restore
+     * failed and is waiting on MetaRetry (or exhausted it) stays visible as failed, never as a
+     * silent success. Exhausted retries keep reason meta_restore_failed.
+     */
+    private List<UploadProgressPublisher.PendingItem> pendingItemsLocked(int limit) {
+        List<UploadProgressPublisher.PendingItem> out = new ArrayList<>();
+        for (Pending pending : mPending) {
+            if (out.size() >= limit) {
+                break;
+            }
+            boolean metaFailed = mMetaExhausted.contains(pending.remotePath)
+                    || mMetaHeld.contains(pending.remotePath);
+            out.add(new UploadProgressPublisher.PendingItem(
+                    key(pending), baseName(pending.relativePath),
+                    fullPathOf(pending), Math.max(pending.size, 0L), false,
+                    ProgressProtocol.DIR_DOWN,
+                    metaFailed ? "failed" : null,
+                    metaFailed ? "meta_restore_failed" : null));
+        }
+        return out;
     }
 
     /** Compatibility hook for older host wiring; upload activity never schedules a scan. */
@@ -1829,10 +2717,10 @@ public final class DownloadQueue {
      * 就返回 0，之后的 {@link #setModificationTime} 对 0 什么都不做，于是文件 mtime 停在写入
      * 那一刻 —— 相册据此把整批下载归到下载当天（真机审计：2872/2872 的 mtime 都是下载时刻）。
      *
-     * <p>现在的顺序（设计 §7）：内嵌 EXIF/MP4 → 文件名白名单 → 远端 {@code .mgs-meta} 旁车
+     * <p>现在的顺序（设计 §7）：内嵌 EXIF/MP4 → 文件名白名单
      * → 注册表；全都查不到就明说"不知道"（记 {@code time_unresolved}），<b>绝不回退到传输时刻</b>。
      */
-    private CaptureTime resolveCaptureTime(Pending pending, Config config, File normalLocal,
+    private CaptureTime resolveCaptureTimeLegacy(Pending pending, Config config, File normalLocal,
             File downloadedOriginal) throws IOException {
         String displayName = normalLocal != null ? normalLocal.getName()
                 : (pending.relativePath == null ? fileNameOf(pending.remotePath)
@@ -1843,15 +2731,10 @@ public final class DownloadQueue {
                 ? record.originalLocalMtime : 0L;
         java.util.TimeZone zone = java.util.TimeZone.getDefault();
         CaptureTime time = CaptureTimePriority.resolveLocal(downloadedOriginal, displayName, zone);
-        if (!time.known()) {
-            RemoteMeta.Entry sidecar = readRemoteMeta(pending, config);
-            if (sidecar != null && (sidecar.hasMtime() || sidecar.hasTaken())) {
-                time = CaptureTimePriority.resolve(downloadedOriginal, displayName,
-                        sidecar.hasMtime() ? sidecar.mtimeMs : 0L,
-                        sidecar.hasTaken() ? sidecar.takenMs : 0L, registryMtime, zone);
-            } else if (registryMtime > 0L) {
-                time = CaptureTimePriority.resolve(null, displayName, 0L, 0L, registryMtime, zone);
-            }
+        // Only planMetaRestore may use remote time, after checking the raw binding.
+        // This path is also used for rejected sidecars, previews and restore-disabled downloads.
+        if (!time.known() && registryMtime > 0L) {
+            time = CaptureTimePriority.resolve(null, displayName, 0L, 0L, registryMtime, zone);
         }
         if (time.mtimeMs > 0L) {
             if (downloadedOriginal != null && downloadedOriginal.lastModified() != time.mtimeMs
@@ -1864,31 +2747,9 @@ public final class DownloadQueue {
         } else {
             Logger.w("event=time_unresolved remote=" + pending.remotePath
                     + " path=" + (normalLocal == null ? "unknown" : normalLocal.getAbsolutePath())
-                    + " reason=no_embedded_name_sidecar_or_registry");
+                    + " reason=no_embedded_name_or_registry");
         }
         return time;
-    }
-
-    /** 远端时间旁车；只在"内容与文件名都给不出时间"时才去问，避免每次下载多一轮往返。 */
-    private RemoteMeta.Entry readRemoteMeta(Pending pending, Config config) {
-        if (config == null || !config.isReady()) {
-            return null;
-        }
-        WebDavClient client = null;
-        try {
-            client = new WebDavClient(config.getBaseUrl(), config.getUsername(),
-                    config.getPassword());
-            return RemoteMeta.readOrNull(client, config.getRemoteRoot(), pending.remotePath,
-                    new File(mContext.getCacheDir(), "remote_meta"));
-        } catch (Throwable t) {
-            Logger.d("event=remote_meta_unavailable remote=" + pending.remotePath
-                    + " reason=" + t.getMessage());
-            return null;
-        } finally {
-            if (client != null) {
-                client.close();
-            }
-        }
     }
 
     private static String fileNameOf(String path) {
@@ -1987,6 +2848,14 @@ public final class DownloadQueue {
         if (mInflight.contains(pending.remotePath)) {
             return null;
         }
+        if (mMetaHeld.contains(pending.remotePath)) {
+            // Verified original is waiting on metadata restore: only MetaRetry may touch it (J8).
+            return null;
+        }
+        if (mFinalizeQueued.contains(pending.remotePath)) {
+            // Completion is deferred until FinalizeTask finishes the gallery row restore (F21).
+            return null;
+        }
         if (pending.autoDownload && mDamagedRemotes.isDamaged(pending.target,
                 pending.remotePath)) {
             // 台账已经判过这份内容是坏的：计划侧通常早就拦下了，这里兜住"计划之后、领取之前"
@@ -2069,6 +2938,8 @@ public final class DownloadQueue {
         String failureReason = null;
         /** 这一项是否已经按原地模式提交（预览就在原路径上，DB 行也已经精确改过） */
         boolean inplaceCommitted = false;
+        /** 传输已完成、校验/发布/通知已经交给后处理池：finally 不再重复收尾 */
+        boolean handedOff = false;
         if (publisher != null) {
             publisher.taskStart(key, baseName(pending.relativePath), normalDest.getAbsolutePath(),
                     size, false, ProgressProtocol.DIR_DOWN);
@@ -2085,7 +2956,7 @@ public final class DownloadQueue {
         long registeredOriginalMtime = 0L;
         CaptureTime captureTime = CaptureTime.UNKNOWN;
         /** 进度日志的节流状态：[0]=上次记录的字节数，[1]=上次记录的时刻 */
-        final long[] lastReport = new long[] {0L, SystemClock.elapsedRealtime()};
+        final long[] lastReport = new long[] {0L, elapsedRealtime()};
         try {
             ensureWorkCurrent(config, generation);
             if (pending.autoDownload && !NetGuard.canUpload(mContext, true)) {
@@ -2177,7 +3048,7 @@ public final class DownloadQueue {
                     mDamagedRemotes.forget(pending.target, pending.remotePath, "preview_only_ok");
                     mProbeCache.forget(pending.remotePath, pending.size);
                     submitFinalize(pending, config, dest, normalDest, previewOnly.digest,
-                            false, captureTime);
+                            false, captureTime, MetaOutput.NONE, false, null, null);
                     Logger.i("event=download_preview_only remote=" + pending.remotePath
                             + " local=" + dest.getAbsolutePath() + " bytes=" + dest.length()
                             + " remote_preview=" + previewOnly.remotePath);
@@ -2221,7 +3092,7 @@ public final class DownloadQueue {
                 // 每 64KB 一次。发布器自己按 2Hz 发帧，这里只负责两件事：
                 // 1) 把数字塞给进度页；2) 按 256KB / 500ms 记一行可对账的字节进度，
                 //    并刷新停滞看门狗的心跳。日志节流做成纯函数，边界可单测。
-                long now = SystemClock.elapsedRealtime();
+                long now = elapsedRealtime();
                 markTransferByte(pending.remotePath, now, done);
                 if (!isWorkCurrent(config, generation)) {
                     client.close();
@@ -2248,23 +3119,175 @@ public final class DownloadQueue {
                     lastReport[1] = now;
                 }
             });
+            File rawDir = new File(mContext.getFilesDir(), STATE_DIR + "/original_staging");
+            if (!rawDir.isDirectory() && !rawDir.mkdirs() && !rawDir.isDirectory()) {
+                throw new IOException("cannot create original staging directory");
+            }
+            raw = File.createTempFile("original-", ".tmp", rawDir);
+            try {
+                transferWithStallRetry(client, pending, raw);
+            } finally {
+                client.setProgressListener(null);
+            }
+            ensureWorkCurrent(config, generation);
+            // 字节已经完整落在私有临时文件里：传输槽位到此为止。后面的校验、EXIF、
+            // 压缩、注册表、rename、扫描器通知都很慢（真机 provider 等待 13–15 秒），
+            // 而且都不需要网络 —— 交给后处理池，车道立刻去领下一个对象。
+            markTransferEnded(pending.remotePath);
+            if (publisher != null) {
+                publisher.taskPostProcessing(key);
+            }
+            submitPostProcess(new PostProcessTask(pending, config, generation, raw, normalDest,
+                    qualityRequested, publisher, key));
+            handedOff = true;
+            return;
+        } catch (DownloadCancelledException e) {
+            cleanupUnpublished(raw, staged, compressed);
+            Logger.d("event=download_cancelled remote=" + pending.remotePath);
+        } catch (WebDavClient.TransportFailure e) {
+            cleanupUnpublished(raw, staged, compressed);
+            if (isWorkCurrent(config, generation)) {
+                failureReason = String.valueOf(e.getMessage());
+                fail(pending, causeOfTransferFailure(pending, e), failureReason);
+            } else {
+                Logger.d("event=download_cancelled remote=" + pending.remotePath);
+            }
+        } catch (IOException e) {
+            cleanupUnpublished(raw, staged, compressed);
+            noteProbeFailure(pending, e);
+            if (isWorkCurrent(config, generation)) {
+                failureReason = String.valueOf(e.getMessage());
+                fail(pending, causeOfTransferFailure(pending, e), failureReason);
+            } else {
+                Logger.d("event=download_cancelled remote=" + pending.remotePath);
+            }
+        } catch (Throwable t) {
+            cleanupUnpublished(raw, staged, compressed);
+            if (isWorkCurrent(config, generation)) {
+                failureReason = String.valueOf(t);
+                // 未预期异常（历史上就是这里吞掉了登记闸门抛的 IllegalStateException）：
+                // 归 UNKNOWN/可重试，但把原始堆栈留下，归类不靠猜。
+                fail(pending, DownloadFailurePolicy.Cause.UNKNOWN, failureReason);
+                Logger.w("event=download_error remote=" + pending.remotePath
+                        + " reason=" + t, t);
+            } else {
+                Logger.d("event=download_cancelled remote=" + pending.remotePath);
+            }
+        } finally {
+            if (!handedOff) {
+                // 这条传输结束了：从停滞看门狗的表里摘掉，别让已经收尾的项被误判成停滞
+                markTransferEnded(pending.remotePath);
+                if (publisher != null) {
+                    if (pending.autoDownload) {
+                        // 终态收敛：项从在传集合里摘掉（进度页不再显示"进行中"），并记一行终态日志
+                        publisher.autoDownloadEnd(key, rowLabel(pending), ok, failureReason);
+                    } else {
+                        publisher.taskEnd(key, ok);
+                    }
+                }
+                synchronized (mLock) {
+                    mInflight.remove(pending.remotePath);
+                    if (ok) {
+                        removePendingLocked(pending.remotePath);
+                        mFailures.remove(pending.remotePath);
+                        mFailureTimes.remove(pending.remotePath);
+                        mFailureKinds.remove(pending.remotePath);
+                        mPendingVersion++;
+                    }
+                    mLock.notifyAll();
+                }
+            }
+        }
+    }
+
+    /**
+     * 一次"按注册表自动下载"落地之后的收尾：注册表升级成 ORIGINAL + 既有云行指回原路径。
+     *
+     * <p>顺序要紧：先改注册表（状态与摘要），再改相册行。两步都是幂等的，任一步失败都不会
+     * 让已经落地的文件被删；注册表改失败时只留一条 warning，`mDone` 与本地文件仍然保证
+     * 下一轮不会重复下载（下一轮会走 {@code PROMOTE_EXISTING} 把状态补上）。
+     *
+     * @return 是否真的改到了相册 cloud 行；false 时调用方回落到宿主扫描器
+     */
+    private boolean adoptAutoDownloadedRow(Pending pending, Config config, File dest,
+            String digest) {
+        OriginalStore.Record record = mOriginalStore.findByRemotePath(config, pending.remotePath,
+                dest);
+        if (record == null) {
+            record = mOriginalStore.find(config, pending.rowId, pending.sha1);
+        }
+        OriginalStore.Record promoted = record == null ? null
+                : mOriginalStore.markAutoDownloaded(config, record, dest, digest);
+        Long parsedRow = parseRowId(pending.rowId);
+        Ingest ingest = mIngest;
+        boolean rowUpdated = false;
+        if (ingest != null && parsedRow != null && parsedRow > 0L) {
+            rowUpdated = ingest.updateExistingRow(dest, parsedRow, pending.sha1, "");
+        }
+        Logger.i("event=auto_download_done row=" + (pending.rowId == null ? "unknown"
+                : pending.rowId) + " path=" + dest.getAbsolutePath()
+                + " bytes=" + dest.length()
+                + " state=" + (promoted == null ? "unknown"
+                        : promoted.getLocalState().wire())
+                + " row_updated=" + rowUpdated);
+        if (promoted == null) {
+            Logger.w("event=auto_download_registry_pending row=" + pending.rowId
+                    + " path=" + dest.getAbsolutePath());
+        }
+        return rowUpdated;
+    }
+
+    /**
+     * 把一次"传输后收尾"投进有界池；池不可用或队列已满时就地同步做完。
+     *
+     * <p>调用点在 {@code markDone} 之后、{@code finally} 摘 {@link #mInflight} 之前，
+     * 所以此刻同一 {@code remotePath} 必然仍在在传集合里 —— 见下面的守卫。
+     * 幂等由 {@link #mFinalizeQueued} 保证：同一路径的收尾最多提交一次。
+     *
+     * <p>参数在这里一次性拷进 {@link FinalizeTask} 的 final 字段：车道线程接下来还会跑
+     * {@code finally}（摘在传集合、发终态），收尾任务绝不能再去读那些会被改写的局部变量。
+     */
+    /**
+     * 传输完成之后的那一半：校验、EXIF、压缩、注册表、rename、发布。
+     *
+     * <p>这些步骤全都不需要网络，却可能各等十几秒（真机 provider/扫描器 13–15 s）。
+     * 原来它们挤在下载车道里，2 条车道就会被"下完了但还在收尾"的项占住 —— 大文件视频
+     * 尤其明显。现在车道在 raw 落盘时就交棒，这里在后处理池里跑；只有这里判成功，
+     * 进度页才把这一项记成完成。
+     *
+     * <p>失败语义与老路径完全一致：取消 → 清临时件、退回队列；传输/IO → 记失败同一套 cause；
+     * 未预期异常归 UNKNOWN。
+     */
+    private boolean finishDownload(Pending pending, Config config, int generation, File raw,
+            File normalDest, boolean qualityRequested,
+            UploadProgressPublisher publisher, String key) {
+        File dest = normalDest;
+        File staged = null;
+        File compressed = null;
+        String publishedDigest = null;
+        long registeredOriginalMtime = 0L;
+        CaptureTime captureTime = CaptureTime.UNKNOWN;
+        boolean inplaceCommitted = false;
+        boolean ok = false;
+        boolean completionDeferred = false;
+        String failureReason = null;
+        MetaOutput metaOut = MetaOutput.NONE;
+        String publishedFinalSha = null;
+        try {
+            ensureWorkCurrent(config, generation);
+            verifyDownloadedOriginal(pending, raw);
+            String digest = sha256(raw);
+            if (!qualityRequested) {
+                // 顺序（规格 §10.1）：长度校验 -> SHA -> 读侧车/绑定 -> 落地 -> EXIF -> 相册行 -> 完成
+                metaOut = planMetaRestore(pending, config, normalDest, raw, digest);
+                if (metaOut.time.known()) captureTime = metaOut.time;
+            } else {
+                // 预览/瘦身分支不读侧车（规格 §10.2）：仍按现有时间来源走登记 mtime
+                captureTime = resolveCaptureTimeLegacy(pending, config, normalDest, raw);
+            }
+            registeredOriginalMtime = captureTime.mtimeMs;
+            verifyDownloadedContent(config, pending, raw, digest);
             if (qualityRequested) {
-                File rawDir = new File(mContext.getFilesDir(), STATE_DIR + "/original_staging");
-                if (!rawDir.isDirectory() && !rawDir.mkdirs() && !rawDir.isDirectory()) {
-                    throw new IOException("cannot create original staging directory");
-                }
-                raw = File.createTempFile("original-", ".tmp", rawDir);
-                try {
-                    transferWithStallRetry(client, pending, raw);
-                } finally {
-                    client.setProgressListener(null);
-                }
-                ensureWorkCurrent(config, generation);
-                verifyDownloadedOriginal(pending, raw);
-                captureTime = resolveCaptureTime(pending, config, normalDest, raw);
-                registeredOriginalMtime = captureTime.mtimeMs;
-                String digest = sha256(raw);
-                verifyDownloadedContent(config, pending, raw, digest);
                 File previewDest = previewPathFor(normalDest, config.isPreserveHeicFormat());
                 OriginalStore.Record previewRecord = mOriginalStore.findByRemotePath(config,
                         pending.remotePath, normalDest);
@@ -2348,25 +3371,6 @@ public final class DownloadQueue {
                     }
                 }
             } else {
-                // Keep raw bytes private until durable mirror protection is in place.
-                File rawDir = new File(mContext.getFilesDir(), STATE_DIR + "/original_staging");
-                if (!rawDir.isDirectory() && !rawDir.mkdirs() && !rawDir.isDirectory()) {
-                    throw new IOException("cannot create original staging directory");
-                }
-                raw = File.createTempFile("original-", ".tmp", rawDir);
-                try {
-                    transferWithStallRetry(client, pending, raw);
-                } finally {
-                    client.setProgressListener(null);
-                }
-                ensureWorkCurrent(config, generation);
-                verifyDownloadedOriginal(pending, raw);
-                captureTime = resolveCaptureTime(pending, config, normalDest, raw);
-                registeredOriginalMtime = captureTime.mtimeMs;
-                String digest = sha256(raw);
-                // 长度对、摘要不对 = 中间层改了内容（真机那批"下完 355235 字节但登记被拒"
-                // 里最可疑的就是全 0 内容）。注册表里已知的 sha256 是唯一的可信对照。
-                verifyDownloadedContent(config, pending, raw, digest);
                 publishedDigest = digest;
                 // 原路径上可能还留着第 3 波瘦身写下的原地预览：整份原图正是要把它顶掉。
                 // 只认“这条记录自己登记过的副本”，用户文件与计划之后出现的文件仍按失败处理。
@@ -2416,17 +3420,69 @@ public final class DownloadQueue {
             }
             raw.delete();
             raw = null;
+            // 非 quality 分支：落地后做侧车文件级恢复（EXIF/mtime/相册行）。失败保留原图、可重试，
+            // 元数据未完成不得标 Done（规格 §10.1/§10.6）：按 MetaRetry 排队后本项按失败收尾。
+            boolean deferCompletion = false;
+            if (!qualityRequested) {
+                MetaApply applied = applyMetaRestore(pending, config, dest, normalDest, digest,
+                        metaOut);
+                if (applied.retryable) {
+                    failureReason = applied.reason;
+                    // Keep the verified original and the pending item held for MetaRetry only:
+                    // no fail() cooldown, no full re-download, never marked Done before metadata
+                    // is complete (spec 10.6 / J8).
+                    Logger.w("event=meta_restore_failed rel_hash=" + applied.relHash
+                            + " reason=" + applied.reason + " retry=1");
+                    Logger.i("event=meta_restore_pending remote=" + pending.remotePath
+                            + " rel_hash=" + applied.relHash);
+                    return false;
+                }
+                if (applied.recovered) {
+                    publishedDigest = applied.finalSha;
+                }
+                // 规格 §10.4：恢复写后本地摘要落 meta_local_digests.json（远端 rawDigest 语义不变）
+                if (applied.applied && applied.finalSha != null && dest != null) {
+                    MetaV2Support.recordLocalDigest(metaDataDir(), pending.target,
+                            pending.remotePath, digest, applied.finalSha, dest.length());
+                }
+                // F21: when the sidecar carries gallery fields (or takenMs) that must be
+                // restored into the album row, completion is bound to FinalizeTask's row
+                // update. Until that succeeds the item stays pending (never Done).
+                deferCompletion = metaOut != null && metaOut.meta != null
+                        && "ok".equals(metaOut.status)
+                        && MetaRestore.shouldApplyGalleryToRow(config, true)
+                        && (metaOut.meta.gallery != null || metaOut.takenMs > 0L);
+            }
+            if (deferCompletion) {
+                completionDeferred = true;
+                mDamagedRemotes.forget(pending.target, pending.remotePath, "download_ok");
+                mProbeCache.forget(pending.remotePath, pending.size);
+                boolean submitted = submitFinalize(pending, config, dest, normalDest,
+                        publishedDigest, inplaceCommitted, captureTime, metaOut, true,
+                        publisher, key);
+                if (!submitted) {
+                    enqueueMetaRetry(new MetaRetry(pending, dest, normalDest, metaOut));
+                    completionDeferred = false;
+                    failureReason = "row_update";
+                    Logger.w("event=meta_restore_failed rel_hash=" + metaOut.relHash
+                            + " reason=row_update");
+                    return false;
+                }
+                Logger.i("event=download_meta_finalize_pending remote=" + pending.remotePath
+                        + " rel_hash=" + metaOut.relHash);
+                return true;
+            }
             markDone(pending.remotePath, pending.target);
             // 真下成了就说明远端这份对象已经不坏：把台账里那条撤掉，恢复自动调度
-            // （手动"下载原图"是唯一能走到这里的路子，用户修好服务端后不必手动清账）
+            // （手动“下载原图”是唯一能走到这里的路子，用户修好服务端后不必手动清账）
             mDamagedRemotes.forget(pending.target, pending.remotePath, "download_ok");
-            // 已经下成了：这一条不需要"在不在"的结论了，别让它留在缓存里占位
+            // 已经下成了：这一条不需要“在不在”的结论了，别让它留在缓存里占位
             mProbeCache.forget(pending.remotePath, pending.size);
             // 接管相册行 + 通知宿主扫描器都很慢（真机 13–15 s，全是 provider/扫描器的等待）：
-            // 交给有界收尾池，车道线程立刻去领下一个对象。原地发布的特殊之处（不交给扫描器）
+            // 再交给下级收尾池，后处理线程也立刻空出来。原地发布的特殊之处（不交给扫描器）
             // 作为参数传进去，判据仍在收尾任务里执行，逻辑与同步时完全一致。
             submitFinalize(pending, config, dest, normalDest, publishedDigest, inplaceCommitted,
-                    captureTime);
+                    captureTime, metaOut, false, null, null);
             Logger.i("event=download_ok remote=" + pending.remotePath
                     + " local=" + dest.getAbsolutePath() + " size=" + dest.length()
                     + " dest_kind=" + pending.destKind.wire
@@ -2465,14 +3521,12 @@ public final class DownloadQueue {
                 Logger.d("event=download_cancelled remote=" + pending.remotePath);
             }
         } finally {
-            // 这条传输结束了：从停滞看门狗的表里摘掉，别让已经收尾的项被误判成停滞
-            markTransferEnded(pending.remotePath);
-            if (publisher != null) {
+            if (publisher != null && !completionDeferred) {
                 if (pending.autoDownload) {
-                    // 终态收敛：项从在传集合里摘掉（进度页不再显示"进行中"），并记一行终态日志
+                    // 终态收敛：项从在传集合里摘掉，并记一行终态日志
                     publisher.autoDownloadEnd(key, rowLabel(pending), ok, failureReason);
                 } else {
-                    publisher.taskEnd(key, ok);
+                    publisher.taskFinish(key, ok);
                 }
             }
             synchronized (mLock) {
@@ -2487,57 +3541,69 @@ public final class DownloadQueue {
                 mLock.notifyAll();
             }
         }
+        return ok;
     }
 
-    /**
-     * 一次"按注册表自动下载"落地之后的收尾：注册表升级成 ORIGINAL + 既有云行指回原路径。
-     *
-     * <p>顺序要紧：先改注册表（状态与摘要），再改相册行。两步都是幂等的，任一步失败都不会
-     * 让已经落地的文件被删；注册表改失败时只留一条 warning，`mDone` 与本地文件仍然保证
-     * 下一轮不会重复下载（下一轮会走 {@code PROMOTE_EXISTING} 把状态补上）。
-     *
-     * @return 是否真的改到了相册 cloud 行；false 时调用方回落到宿主扫描器
-     */
-    private boolean adoptAutoDownloadedRow(Pending pending, Config config, File dest,
-            String digest) {
-        OriginalStore.Record record = mOriginalStore.findByRemotePath(config, pending.remotePath,
-                dest);
-        if (record == null) {
-            record = mOriginalStore.find(config, pending.rowId, pending.sha1);
+    /** 把字节已落盘的项交给后处理池；池不可用/队列满时就地做完，绝不丢项。 */
+    private void submitPostProcess(Runnable task) {
+        ThreadPoolExecutor pool = finalizePool();
+        int queued = pool == null ? -1 : pool.getQueue().size();
+        if (pool == null || FinalizePipeline.shouldRunInline(queued, FINALIZE_QUEUE_CAPACITY)) {
+            task.run();
+            return;
         }
-        OriginalStore.Record promoted = record == null ? null
-                : mOriginalStore.markAutoDownloaded(config, record, dest, digest);
-        Long parsedRow = parseRowId(pending.rowId);
-        Ingest ingest = mIngest;
-        boolean rowUpdated = false;
-        if (ingest != null && parsedRow != null && parsedRow > 0L) {
-            rowUpdated = ingest.updateExistingRow(dest, parsedRow, pending.sha1, "");
+        try {
+            pool.execute(task);
+        } catch (RejectedExecutionException e) {
+            Logger.w("event=download_post_rejected queue=" + queued + " fallback=inline");
+            task.run();
         }
-        Logger.i("event=auto_download_done row=" + (pending.rowId == null ? "unknown"
-                : pending.rowId) + " path=" + dest.getAbsolutePath()
-                + " bytes=" + dest.length()
-                + " state=" + (promoted == null ? "unknown"
-                        : promoted.getLocalState().wire())
-                + " row_updated=" + rowUpdated);
-        if (promoted == null) {
-            Logger.w("event=auto_download_registry_pending row=" + pending.rowId
-                    + " path=" + dest.getAbsolutePath());
-        }
-        return rowUpdated;
     }
 
-    /**
-     * 把一次"传输后收尾"投进有界池；池不可用或队列已满时就地同步做完。
-     *
-     * <p>调用点在 {@code markDone} 之后、{@code finally} 摘 {@link #mInflight} 之前，
-     * 所以此刻同一 {@code remotePath} 必然仍在在传集合里 —— 见下面的守卫。
-     * 幂等由 {@link #mFinalizeQueued} 保证：同一路径的收尾最多提交一次。
-     *
-     * <p>参数在这里一次性拷进 {@link FinalizeTask} 的 final 字段：车道线程接下来还会跑
-     * {@code finally}（摘在传集合、发终态），收尾任务绝不能再去读那些会被改写的局部变量。
-     */
-    private void submitFinalize(Pending pending, Config config, File dest, File normalDest,
-            String publishedDigest, boolean inplaceCommitted, CaptureTime captureTime) {
+    /** 一项"字节已落盘、等后处理"的工作；字段在车道线程里一次性拷好，绝不再读车道局部变量。 */
+    private final class PostProcessTask implements Runnable {
+        private final Pending pending;
+        private final Config config;
+        private final int generation;
+        private final File raw;
+        private final File normalDest;
+        private final boolean qualityRequested;
+        private final UploadProgressPublisher publisher;
+        private final String key;
+
+        PostProcessTask(Pending pending, Config config, int generation, File raw, File normalDest,
+                boolean qualityRequested, UploadProgressPublisher publisher, String key) {
+            this.pending = pending;
+            this.config = config;
+            this.generation = generation;
+            this.raw = raw;
+            this.normalDest = normalDest;
+            this.qualityRequested = qualityRequested;
+            this.publisher = publisher;
+            this.key = key;
+        }
+
+        @Override
+        public void run() {
+            long started = elapsedRealtime();
+            boolean ok = false;
+            try {
+                ok = finishDownload(pending, config, generation, raw, normalDest, qualityRequested,
+                        publisher, key);
+            } catch (Throwable t) {
+                Logger.w("event=download_post_failed remote=" + pending.remotePath
+                        + " reason=" + t, t);
+            } finally {
+                Logger.i("event=download_post_done remote=" + pending.remotePath + " ok=" + ok
+                        + " ms=" + (elapsedRealtime() - started));
+            }
+        }
+    }
+
+    boolean submitFinalize(Pending pending, Config config, File dest, File normalDest,
+            String publishedDigest, boolean inplaceCommitted, CaptureTime captureTime,
+            MetaOutput metaOut, boolean deferCompletion, UploadProgressPublisher publisher,
+            String key) {
         File published = dest;
         File albumOriginal = normalDest == null ? dest : normalDest;
         long bytes = published == null ? 0L : published.length();
@@ -2550,11 +3616,12 @@ public final class DownloadQueue {
             if (!mFinalizeQueued.add(pending.remotePath)) {
                 Logger.w("event=download_finalize_skipped remote=" + pending.remotePath
                         + " reason=duplicate");
-                return;
+                return false;
             }
         }
         FinalizeTask task = new FinalizeTask(pending, config, published, albumOriginal,
-                publishedDigest, inplaceCommitted, bytes, captureTime);
+                publishedDigest, inplaceCommitted, bytes, captureTime, metaOut, deferCompletion,
+                publisher, key);
         ThreadPoolExecutor pool = finalizePool();
         int queued = pool == null ? -1 : pool.getQueue().size();
         if (pool == null
@@ -2563,7 +3630,7 @@ public final class DownloadQueue {
             Logger.i("event=download_finalize_submitted remote=" + pending.remotePath
                     + " queue=" + Math.max(queued, 0) + " inline=1");
             task.run();
-            return;
+            return true;
         }
         try {
             pool.execute(task);
@@ -2575,6 +3642,7 @@ public final class DownloadQueue {
                     + " queue=" + queued + " fallback=inline");
             task.run();
         }
+        return true;
     }
 
     /** 懒创建收尾池：路数由"当前配置并发数"决定，见 {@link FinalizePipeline#workerCount(int)}。 */
@@ -2625,9 +3693,15 @@ public final class DownloadQueue {
         private final boolean inplaceCommitted;
         private final long bytes;
         private final CaptureTime captureTime;
+        private final MetaOutput metaOut;
+        private final boolean deferCompletion;
+        private final UploadProgressPublisher publisher;
+        private final String key;
 
         FinalizeTask(Pending pending, Config config, File dest, File normalDest, String digest,
-                boolean inplaceCommitted, long bytes, CaptureTime captureTime) {
+                boolean inplaceCommitted, long bytes, CaptureTime captureTime, MetaOutput metaOut,
+                boolean deferCompletion, UploadProgressPublisher publisher, String key) {
+            this.metaOut = metaOut == null ? MetaOutput.NONE : metaOut;
             this.pending = pending;
             this.config = config;
             this.dest = dest;
@@ -2636,11 +3710,15 @@ public final class DownloadQueue {
             this.inplaceCommitted = inplaceCommitted;
             this.bytes = bytes;
             this.captureTime = captureTime == null ? CaptureTime.UNKNOWN : captureTime;
+            this.deferCompletion = deferCompletion;
+            this.publisher = publisher;
+            this.key = key;
         }
 
         @Override
         public void run() {
-            long started = SystemClock.elapsedRealtime();
+            long started = elapsedRealtime();
+            boolean deferredDone = false;
             try {
                 boolean rowAdopted = false;
                 if (pending.autoDownload) {
@@ -2650,7 +3728,10 @@ public final class DownloadQueue {
                 // 时间回填与"要不要交给扫描器"是两件事：镜像保底的那一份也有既有云行
                 // （自动下载），那一行的日期同样要补 —— 只填空、不覆盖（CloudRowDates）。
                 Ingest ingest = mIngest;
-                if (ingest != null && captureTime.takenMs > 0L) {
+                boolean restoreAllowed = MetaRestore.restoreEnabled(config);
+                boolean sidecarDerivedTime = captureTime.takenSource == CaptureTime.Source.SIDECAR;
+                if (ingest != null && captureTime.takenMs > 0L
+                        && (restoreAllowed || !sidecarDerivedTime)) {
                     boolean applied = ingest.applyCaptureTime(dest == null ? null
                             : dest.getAbsolutePath(), pending.rowId, captureTime.takenMs,
                             captureTime.mtimeMs);
@@ -2673,7 +3754,44 @@ public final class DownloadQueue {
                         notifyHostAfterPublish(dest, normalDest);
                     }
                 }
-                long ms = SystemClock.elapsedRealtime() - started;
+                // 相册行字段（规格 §10.5）：侧车已绑定并完成文件级恢复后，在既有行上只填空。
+                boolean sidecarOk = metaOut != null && metaOut.meta != null
+                        && "ok".equals(metaOut.status);
+                boolean applyGallery = MetaRestore.shouldApplyGalleryToRow(config, sidecarOk);
+                boolean galleryFailed = false;
+                if (applyGallery && (metaOut.meta.gallery != null || metaOut.takenMs > 0L)) {
+                    long rowId = 0L;
+                    try {
+                        rowId = Long.parseLong((pending.rowId == null ? "" : pending.rowId).trim());
+                    } catch (NumberFormatException ignored) {
+                        rowId = 0L;
+                    }
+                    boolean dbOk;
+                    if (rowId > 0L) {
+                        dbOk = applyMetaGalleryToRow(pending.remotePath,
+                                dest == null ? null : dest.getAbsolutePath(),
+                                String.valueOf(rowId), pending.sha1, metaOut.meta, digest,
+                                bytes);
+                    } else {
+                        dbOk = applyMetaGalleryToRow(pending.remotePath,
+                                dest == null ? null : dest.getAbsolutePath(), "", pending.sha1,
+                                metaOut.meta, digest, bytes);
+                    }
+                    if (!dbOk) {
+                        galleryFailed = true;
+                        Logger.w("event=meta_restore_failed rel_hash=" + metaOut.relHash
+                                + " reason=row_update");
+                        enqueueMetaRetry(new MetaRetry(pending, dest, normalDest, metaOut));
+                    }
+                }
+                if (deferCompletion) {
+                    // F21: markDone/pending removal happen only after the album row update
+                    // succeeded (or was not needed). A failed row update keeps the verified
+                    // original and the pending item visible as failed until MetaRetry succeeds.
+                    completeDeferred(galleryFailed ? "row_update" : null);
+                    deferredDone = true;
+                }
+                long ms = elapsedRealtime() - started;
                 Logger.i("event=download_finalized remote=" + pending.remotePath
                         + " ms=" + ms + " row_adopted=" + rowAdopted);
                 long budget = FinalizePipeline.timeoutMs(bytes);
@@ -2686,12 +3804,53 @@ public final class DownloadQueue {
                 try {
                     Logger.w("event=download_finalize_failed remote=" + pending.remotePath
                             + " reason=" + t, t);
+                    if (deferCompletion && !deferredDone) {
+                        enqueueMetaRetry(new MetaRetry(pending, dest, normalDest, metaOut));
+                        completeDeferred("finalize_error");
+                    }
                 } catch (Throwable ignored) {
                     // 连日志都失败也不能让异常逃到池线程
                 }
             } finally {
                 synchronized (mLock) {
                     mFinalizeQueued.remove(pending.remotePath);
+                }
+            }
+        }
+
+        /**
+         * Deferred completion (F21): success marks the item Done and removes it from pending;
+         * failure keeps the verified original and the pending item, which stays visible as
+         * failed through pendingItems until MetaRetry succeeds or exhausts.
+         */
+        private void completeDeferred(String failureReason) {
+            boolean success = failureReason == null;
+            if (success) {
+                synchronized (mLock) {
+                    markDone(pending.remotePath, pending.target);
+                    removePendingLocked(pending.remotePath);
+                    mFailures.remove(pending.remotePath);
+                    mFailureTimes.remove(pending.remotePath);
+                    mFailureKinds.remove(pending.remotePath);
+                    mMetaHeld.remove(pending.remotePath);
+                    mMetaExhausted.remove(pending.remotePath);
+                    mPendingVersion++;
+                    mLock.notifyAll();
+                }
+                Logger.i("event=download_ok remote=" + pending.remotePath
+                        + " local=" + (dest == null ? "?" : dest.getAbsolutePath())
+                        + " size=" + (dest == null ? 0L : dest.length())
+                        + " dest_kind=" + pending.destKind.wire
+                        + (pending.replacesAlbumStandIn ? " replaced=album_standin" : ""));
+            } else {
+                Logger.w("event=meta_restore_failed rel_hash=" + metaOut.relHash
+                        + " reason=" + failureReason);
+            }
+            if (publisher != null) {
+                if (pending.autoDownload) {
+                    publisher.autoDownloadEnd(key, rowLabel(pending), success, failureReason);
+                } else {
+                    publisher.taskFinish(key, success);
                 }
             }
         }
@@ -2859,7 +4018,7 @@ public final class DownloadQueue {
                         + " reason=payload_" + verdict.wire());
                 return null;
             }
-            CaptureTime previewCaptureTime = resolveCaptureTime(pending, config, normalDest, staged);
+            CaptureTime previewCaptureTime = resolveCaptureTimeLegacy(pending, config, normalDest, staged);
             String digest = sha256(staged);
             long previewLength = staged.length();
             OriginalStore.Record record = mOriginalStore.registerPreviewOnlyRestore(config,
@@ -4145,7 +5304,7 @@ public final class DownloadQueue {
     private void fail(Pending pending, DownloadFailurePolicy.Cause cause, String reason) {
         DownloadFailurePolicy.Kind kind = DownloadFailurePolicy.kindOf(cause);
         int count;
-        long now = SystemClock.elapsedRealtime();
+        long now = elapsedRealtime();
         synchronized (mLock) {
             Integer previous = mFailures.get(pending.remotePath);
             count = (previous == null ? 0 : previous)
@@ -4279,7 +5438,7 @@ public final class DownloadQueue {
     /** 这条项开始一轮传输：登记连接、起算时刻与总长，供停滞看门狗判定阶段与处置。 */
     private void markTransferStarted(String remotePath, WebDavClient client, long totalBytes) {
         synchronized (mLock) {
-            long now = SystemClock.elapsedRealtime();
+            long now = elapsedRealtime();
             mLastByteAt.put(remotePath, now);
             mTransferStartedAt.put(remotePath, now);
             mTransferredBytes.put(remotePath, 0L);
@@ -4371,7 +5530,7 @@ public final class DownloadQueue {
                     }
                 }
             }
-            long now = SystemClock.elapsedRealtime();
+            long now = elapsedRealtime();
             List<StallHit> hits = new ArrayList<>();
             synchronized (mLock) {
                 // 遍历的是快照：下面命中停滞时会对这些 map 调 remove()，而 HashMap 在
@@ -4685,7 +5844,8 @@ public final class DownloadQueue {
     }
 
     private File stateFile() {
-        File dir = new File(mContext.getFilesDir(), STATE_DIR);
+        File base = mDataDirOverride != null ? mDataDirOverride : mContext.getFilesDir();
+        File dir = new File(base, STATE_DIR);
         if (!dir.exists() && !dir.mkdirs()) {
             Logger.w("event=state_dir_failed dir=" + dir.getAbsolutePath());
         }

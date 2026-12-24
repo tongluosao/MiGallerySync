@@ -50,7 +50,7 @@ public final class ProbeDecision {
         /** 远端确认没有：正常上传 */
         PROCEED,
         /**
-         * 探测没答上来（超时 / 异常）：<b>零字节 PUT，退避重试</b>。
+         * 探测失败或同名候选未通过内容校验：<b>不发送 PUT，退避重试</b>。
          *
          * <p>这条存在的唯一理由就是防覆盖：不知道远端有没有同名原图时，PUT 出去的东西
          * 可能正把那份原图盖掉，而覆盖不可逆。
@@ -79,7 +79,7 @@ public final class ProbeDecision {
         if (outcome != Outcome.PRESENT) {
             return Action.PROCEED;
         }
-        return sameBytes ? Action.SKIP : Action.PROCEED;
+        return sameBytes ? Action.SKIP : Action.RETRY_FAIL_CLOSED;
     }
 
     /** 这一支要不要"零字节 PUT、退避重试"（fail-closed） */

@@ -6,6 +6,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import com.tongluosao.gallerysync.core.Config;
+import com.tongluosao.gallerysync.core.TrashQueue;
 import com.tongluosao.gallerysync.testing.FakeSharedPreferences;
 
 import org.junit.Test;
@@ -19,7 +20,7 @@ import org.junit.Test;
  *       {@code GalleryPreferences$Sync.isAutoDownload()}、{@code DownloadType}、
  *       {@code BatchDownloadManager.checkCondition()}；现在只看模块自己的开关，
  *       加上"前台或充电"这条省电启发式。</li>
- *   <li>{@link DeleteHook#shouldQueueRemoteTrash} —— 相册的"仅删本地"（{@code deleteOptions==1}）
+ *   <li>{@link TrashQueue#allowsSync} —— 相册的"仅删本地"（{@code deleteOptions==1}）
  *       不再能一票否决模块回收站。</li>
  *   <li>{@link BackupSelfDrive} —— 系统同步关掉之后，"哪些行该传"改由模块自己判。</li>
  * </ul>
@@ -61,17 +62,23 @@ public class SystemSwitchDecouplingTest {
     // 删除：模块回收站开关优先于相册的"仅删本地"
     // ------------------------------------------------------------------
 
-    @Test public void trashSwitchOnOverridesHostDeleteLocalOnly() {
-        // deleteOptions==1 是相册自己的"别同步给云端"；模块回收站打开时它不该再一票否决
-        assertTrue(DeleteHook.shouldQueueRemoteTrash(true, 1));
-        assertTrue(DeleteHook.shouldQueueRemoteTrash(true, 0));
-        assertTrue(DeleteHook.shouldQueueRemoteTrash(true, 2));
+    @Test public void backupAloneCannotAuthorizeRemoteTrash() {
+        assertFalse(TrashQueue.allowsSync(null));
+        assertFalse(TrashQueue.allowsSync(Config.from(new FakeSharedPreferences()
+                .put("base_url", "https://dav.example").put("replace_mode", "replace")
+                .put("trash_sync_enabled", false))));
     }
 
-    @Test public void trashSwitchOffFallsBackToHostSemantics() {
-        assertFalse(DeleteHook.shouldQueueRemoteTrash(false, 1));
-        assertTrue(DeleteHook.shouldQueueRemoteTrash(false, 0));
-        assertTrue(DeleteHook.shouldQueueRemoteTrash(false, 2));
+    @Test public void remoteTrashRequiresEnabledBackupAndConfiguredReplaceMode() {
+        FakeSharedPreferences prefs = new FakeSharedPreferences().put("trash_sync_enabled", true)
+                .put("replace_mode", "replace").put("backup_enabled", true);
+        assertFalse(TrashQueue.allowsSync(Config.from(prefs)));
+        prefs.put("base_url", "https://dav.example");
+        assertTrue(TrashQueue.allowsSync(Config.from(prefs)));
+        assertFalse(TrashQueue.allowsSync(Config.from(prefs.put("backup_enabled", false))));
+        prefs.put("backup_enabled", true).put("replace_mode", "mirror");
+        assertFalse(TrashQueue.allowsSync(Config.from(prefs)));
+        assertFalse(TrashQueue.allowsSync(Config.from(prefs.put("replace_mode", "off"))));
     }
 
     // ------------------------------------------------------------------

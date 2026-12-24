@@ -64,13 +64,22 @@ class NativeControlModel(
         if (_state.value.busy != null) return
         _state.value = _state.value.copy(busy = action)
         scope.launch {
-            val detected = repository.state.value.phase == NativeStatusPhase.ACTIVE
-            val result = if (!detected) {
-                NativeControlResult.Failed(NativeControlReasons.NOT_DETECTED)
-            } else {
-                withContext(io) { client.send(action, pathHash, path) }
+            var result: NativeControlResult =
+                NativeControlResult.Failed(NativeControlReasons.BAD_RESPONSE)
+            try {
+                val detected = repository.state.value.phase == NativeStatusPhase.ACTIVE
+                result = if (!detected) {
+                    NativeControlResult.Failed(NativeControlReasons.NOT_DETECTED)
+                } else {
+                    withContext(io) { client.send(action, pathHash, path) }
+                }
+            } catch (t: Throwable) {
+                // 控制请求抛异常时也必须复位 busy：否则协程静默结束，按钮永久禁用，
+                // 用户只能杀进程才能再点（就是“完成态按钮不复位”的现场）
+                result = NativeControlResult.Failed(NativeControlReasons.BAD_RESPONSE)
+            } finally {
+                _state.value = UiState(busy = null, lastAction = action, lastResult = result)
             }
-            _state.value = UiState(busy = null, lastAction = action, lastResult = result)
             if (result is NativeControlResult.Ok) repository.refresh()
         }
     }

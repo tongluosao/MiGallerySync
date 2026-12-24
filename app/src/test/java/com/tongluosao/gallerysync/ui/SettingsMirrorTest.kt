@@ -36,8 +36,7 @@ class SettingsMirrorTest {
         previewOnly: Boolean = false,
         slimEnabled: Boolean = false,
         uploadPreview: Boolean? = null,
-        remoteRoot: String = "",
-        downloadDryRun: Boolean? = null
+        remoteRoot: String = ""
     ) = SettingsMirror.Snapshot(
         baseUrl = baseUrl,
         username = "",
@@ -51,8 +50,7 @@ class SettingsMirrorTest {
         previewOnly = previewOnly,
         slimEnabled = slimEnabled,
         uploadPreview = uploadPreview,
-        backupEnabled = backupEnabled,
-        downloadDryRun = downloadDryRun
+        backupEnabled = backupEnabled
     )
 
     @Test
@@ -89,6 +87,7 @@ class SettingsMirrorTest {
                 remoteRoot = "backup/photos/",
                 wifiOnly = false,
                 uploadConcurrency = 9,
+                downloadConcurrency = 99,
                 maxUploadBytes = 2L shl 30,
                 autoDownload = true,
                 trashSync = true,
@@ -105,8 +104,10 @@ class SettingsMirrorTest {
         assertEquals("/backup/photos", webdav["root"])
         val upload = merged["upload"] as Map<*, *>
         assertEquals(false, upload["wifi_only"])
-        assertEquals(4, upload["concurrency"])
-        assertEquals(2L shl 30, upload["max_bytes_per_run"])
+        assertEquals(8, upload["concurrency"])
+        // 下载并发与上传一致落到 config.json，引擎重新读取后才真正扩到 16 路
+        assertEquals(16, (merged["download"] as Map<*, *>)["concurrency"])
+        assertEquals(2L shl 30, upload["max_file_bytes"])
         assertEquals(50, upload["max_files_per_run"])
         assertEquals(false, upload["overwrite"])
         assertEquals(true, (merged["events"] as Map<*, *>)["auto_download"])
@@ -160,7 +161,7 @@ class SettingsMirrorTest {
                 "max_new_files" to 50
             )
         )
-        val on = SettingsMirror.merge(document, snapshot(backupEnabled = true))
+        val on = SettingsMirror.merge(document, snapshot(baseUrl = "https://dav.example", backupEnabled = true))
         val scan = on["scan"] as Map<*, *>
         assertEquals(true, scan["enabled"])
         // 同一节里人配的扫描根与上限原样保留
@@ -175,7 +176,7 @@ class SettingsMirrorTest {
     @Test
     fun autoDownloadAlsoStartsTheDownloadQueueWithoutDryRun() {
         // 事件只说明"有人想下载"，真正下字节要 P1b 的 download.enabled；
-        // 而引擎的 download.dry_run 默认 true，不显式写 false 就只在记账。
+        // 引擎的 download.dry_run 默认 false，界面每次写这一节也固定落 false。
         val on = SettingsMirror.merge(existing, snapshot(autoDownload = true))
         assertEquals(true, (on["events"] as Map<*, *>)["auto_download"])
         val download = on["download"] as Map<*, *>
@@ -185,26 +186,39 @@ class SettingsMirrorTest {
         val off = SettingsMirror.merge(on, snapshot(autoDownload = false))
         assertEquals(false, (off["events"] as Map<*, *>)["auto_download"])
         assertEquals(false, (off["download"] as Map<*, *>)["enabled"])
-        // 关闭主开关时不动演练键：下次打开还按当时的显式选择走
+        // 关闭主开关时 dry_run 也固定写 false，不留旧文档里的演练值
         assertEquals(false, (off["download"] as Map<*, *>)["dry_run"])
     }
 
     @Test
-    fun closingAutoDownloadDoesNotInventADryRunKey() {
+    fun closingAutoDownloadStillWritesDryRunOff() {
         val off = SettingsMirror.merge(existing, snapshot(autoDownload = false))
-        assertFalse((off["download"] as Map<*, *>).containsKey("dry_run"))
+        assertEquals(false, (off["download"] as Map<*, *>)["dry_run"])
     }
 
     @Test
-    fun explicitAdvancedDryRunIsRespected() {
-        // 高级设置里显式开着演练的机器：首页开关不许把它改成真写
-        val merged = SettingsMirror.merge(
-            existing,
-            snapshot(autoDownload = true, downloadDryRun = true)
+    fun legacyDryRunTrueIsNormalizedOffOnEveryMergedSection() {
+        val legacy = linkedMapOf<String, Any?>(
+            "download" to linkedMapOf<String, Any?>("dry_run" to true),
+            "trash" to linkedMapOf<String, Any?>("dry_run" to true),
+            "restore" to linkedMapOf<String, Any?>("dry_run" to true),
+            "slim" to linkedMapOf<String, Any?>("dry_run" to true),
+            "patch" to linkedMapOf<String, Any?>(
+                "dry_run" to true,
+                "text_dry_run" to true,
+                "text" to linkedMapOf<String, Any?>("dry_run" to true, "enabled" to false)
+            ),
+            "probe" to linkedMapOf<String, Any?>("dry_run" to true, "a_max" to 7),
+            "p31" to linkedMapOf<String, Any?>("dry_run" to true, "enabled" to true)
         )
-        val download = merged["download"] as Map<*, *>
-        assertEquals(true, download["enabled"])
-        assertEquals(true, download["dry_run"])
+        val merged = SettingsMirror.merge(legacy, snapshot())
+        for (section in listOf("download", "trash", "restore", "slim", "patch", "probe", "p31")) {
+            assertEquals(false, (merged[section] as Map<*, *>)["dry_run"])
+        }
+        val patch = merged["patch"] as Map<*, *>
+        assertEquals(false, patch["text_dry_run"])
+        assertEquals(false, (patch["text"] as Map<*, *>)["dry_run"])
+        assertEquals(7, (merged["probe"] as Map<*, *>)["a_max"])
     }
 
     @Test
@@ -262,7 +276,7 @@ class SettingsMirrorTest {
         val merged = SettingsMirror.merge(document, snapshot(slimEnabled = true))
         val slim = merged["slim"] as Map<*, *>
         assertEquals(listOf("DCIM/Camera"), slim["albums"])
-        assertEquals(true, slim["dry_run"])
+        assertEquals(false, slim["dry_run"])
 
         // 只剩测试残留时清成空数组：引擎把空数组当成"整个根"
         val onlyResidue = linkedMapOf<String, Any?>(
@@ -294,21 +308,84 @@ class SettingsMirrorTest {
     }
 
     @Test
-    fun backupSwitchOnlyTouchesReadOnlyAndUploadModes() {
-        assertEquals("upload", SettingsMirror.modeFor("read_only", true))
-        assertEquals("read_only", SettingsMirror.modeFor("upload", false))
-        assertEquals("upload", SettingsMirror.modeFor(null, true))
-        assertNull("新建文档且关闭备份时不要凭空写 mode", SettingsMirror.modeFor(null, false))
-        // 恢复演练是用户显式选的，开关不许覆盖
-        assertNull(SettingsMirror.modeFor("restore_test", true))
-        assertNull(SettingsMirror.modeFor("restore_dcim", false))
+    fun freshInstallStaysReadOnlyAfterSavingAValidServer() {
+        val defaults = SettingsMirror.Snapshot()
+        for (bad in listOf("", "http://", "ftp://localhost", "https://user:pass@host", "http://x:99999")) {
+            assertNull(SettingsMirror.initialize(null, defaults.copy(baseUrl = bad)))
+            val doc = SettingsMirror.merge(null, defaults.copy(baseUrl = bad))
+            assertEquals("read_only", doc["mode"])
+            assertFalse(SettingsMirror.bool(doc, "scan", "enabled"))
+        }
+        val config = defaults.copy(baseUrl = "http://127.0.0.1:18080")
+        val doc = SettingsMirror.initialize(null, config)!!
+        for (saved in listOf(doc, SettingsMirror.serverEdit(null, config),
+                SettingsMirror.updateOptions(doc, config.copy(uploadConcurrency = 4)))) {
+            assertEquals("read_only", saved["mode"])
+            assertFalse(MediaBackupPolicy.enabled(saved))
+            for (section in listOf("scan", "download", "slim", "patch", "probe", "p31", "p33", "restore")) {
+                assertEquals(false, (saved[section] as Map<*, *>)["enabled"])
+            }
+            for (section in listOf("download", "trash", "slim", "patch", "probe", "p31", "p33", "restore")) {
+                assertEquals(false, (saved[section] as Map<*, *>)["dry_run"])
+            }
+            assertEquals(false, (saved["patch"] as Map<*, *>)["text_dry_run"])
+            assertEquals(false, (saved["restore"] as Map<*, *>)["preview_only"])
+            assertEquals(false, (saved["slim"] as Map<*, *>)["upload_preview"])
+            assertEquals(false, (saved["trash"] as Map<*, *>)["watch"])
+            assertEquals(false, (saved["events"] as Map<*, *>)["auto_download"])
+            assertTrue(SettingsMirror.bool(saved, "meta", "enabled"))
+            assertTrue(SettingsMirror.bool(saved, "upload", "wifi_only"))
+        }
+        assertEquals(doc, SettingsMirror.initialize(doc, config))
+        assertEquals(existing, SettingsMirror.initialize(existing, config))
+        assertEquals("read_only", SettingsMirror.serverEdit(doc, defaults)["mode"])
     }
 
     @Test
-    fun mergeKeepsRestoreModeFromDocument() {
-        val document = linkedMapOf<String, Any?>("mode" to "restore_test")
-        val merged = SettingsMirror.merge(document, snapshot(backupEnabled = true))
-        assertEquals("restore_test", merged["mode"])
+    fun reopeningAnEnabledInstallationPreservesExplicitChoices() {
+        val on = SettingsMirror.Snapshot(baseUrl = "https://dav.example", backupEnabled = true,
+            autoDownload = true, trashSync = true, slimEnabled = true, previewOnly = true, uploadPreview = true)
+        val saved = SettingsMirror.serverEdit(null, on)
+        assertEquals(saved, SettingsMirror.initialize(saved, SettingsMirror.Snapshot()))
+        val updated = SettingsMirror.updateOptions(saved, on.copy(previewOnly = null, wifiOnly = false))
+        assertTrue(MediaBackupPolicy.enabled(updated))
+        for (section in listOf("scan", "download", "slim")) {
+            assertTrue(SettingsMirror.bool(updated, section, "enabled"))
+        }
+        assertTrue(SettingsMirror.bool(updated, "restore", "preview_only"))
+        assertTrue(SettingsMirror.bool(updated, "slim", "upload_preview"))
+        assertTrue(SettingsMirror.bool(updated, "trash", "watch"))
+        assertTrue(SettingsMirror.bool(updated, "events", "auto_download"))
+        assertFalse(SettingsMirror.bool(updated, "restore", "enabled"))
+    }
+
+    @Test
+    fun activeRestoreIsProtectedAndStaleModesRecover() {
+        for (mode in listOf("restore_dcim", "restore_test")) {
+            val inactive = existing + ("mode" to mode)
+            val active = inactive + ("restore" to mapOf("enabled" to true,
+                "mode" to if (mode == "restore_dcim") "album" else "test", "allow_album" to true))
+            for (enabled in listOf(false, true)) {
+                val pref = snapshot(backupEnabled = enabled)
+                val expected = if (enabled) "upload" else "read_only"
+                assertEquals(active, SettingsMirror.initialize(active, pref))
+                assertEquals(mode, SettingsMirror.merge(active, pref)["mode"])
+                assertEquals(expected, SettingsMirror.merge(inactive, pref)["mode"])
+                assertEquals(expected, SettingsMirror.initialize(inactive, pref)!!["mode"])
+            }
+        }
+    }
+
+    @Test
+    fun changingServerInvalidatesPastChecksAndCredentials() {
+        val doc = SettingsMirror.merge(existing, snapshot(baseUrl = "https://new.example"))
+        assertEquals("", SettingsMirror.string(doc, "webdav", "pass"))
+        assertEquals("", SettingsMirror.string(doc, "webdav", "user"))
+        assertEquals(1L, (doc["upload"] as Map<*, *>)["recheck_id"])
+        val reset = SettingsMirror.recheck(doc)
+        assertEquals(2L, (reset["upload"] as Map<*, *>)["recheck_id"])
+        assertEquals(false, (reset["upload"] as Map<*, *>)["overwrite"])
+        assertEquals(doc["webdav"], reset["webdav"])
     }
 
     @Test
@@ -349,5 +426,51 @@ class SettingsMirrorTest {
         assertEquals("/a/b", SettingsMirror.normalizeRoot("/a/b/"))
         assertEquals("/a/b", SettingsMirror.normalizeRoot("a/b"))
         assertEquals("/a", SettingsMirror.normalizeRoot("  /a  "))
+    }
+
+    @Test
+    fun albumScopeWritesSameSanitizedListToScanAndSlim() {
+        val document = linkedMapOf<String, Any?>(
+            "version" to 1L,
+            "scan" to linkedMapOf("enabled" to true, "custom_scan_key" to "keep"),
+            "slim" to linkedMapOf("enabled" to true, "albums" to listOf("DCIM/Old"), "max_files" to 3),
+            "unknown" to "keep-me"
+        )
+        val merged = SettingsMirror.mergeAlbumScope(
+            document,
+            listOf(" DCIM/Camera ", "Pictures/WeChat", "../evil", "DCIM/Camera", "")
+        )
+        val scan = merged["scan"] as Map<*, *>
+        val slim = merged["slim"] as Map<*, *>
+        assertEquals(listOf("DCIM/Camera", "Pictures/WeChat"), scan["albums"])
+        assertEquals(listOf("DCIM/Camera", "Pictures/WeChat"), slim["albums"])
+        // 同节里别的键与未知顶层键不能丢
+        assertEquals(true, scan["enabled"])
+        assertEquals("keep", scan["custom_scan_key"])
+        assertEquals(true, slim["enabled"])
+        assertEquals(3, slim["max_files"])
+        assertEquals("keep-me", merged["unknown"])
+        assertEquals(1L, merged["version"])
+
+        // 明确清空 = 两份都写空数组（一个相册都不选），不是删键
+        val cleared = SettingsMirror.mergeAlbumScope(document, emptyList())
+        assertTrue(((cleared["scan"] as Map<*, *>)["albums"] as List<*>).isEmpty())
+        assertTrue(((cleared["slim"] as Map<*, *>)["albums"] as List<*>).isEmpty())
+
+        // 从无到有建文档也能写
+        val created = SettingsMirror.mergeAlbumScope(null, listOf("DCIM/Camera"))
+        assertEquals(listOf("DCIM/Camera"), (created["scan"] as Map<*, *>)["albums"])
+        assertEquals(listOf("DCIM/Camera"), (created["slim"] as Map<*, *>)["albums"])
+    }
+
+    @Test
+    fun ordinarySettingsMergePreservesAlbumSelection() {
+        val document = linkedMapOf<String, Any?>(
+            "scan" to linkedMapOf("albums" to listOf("DCIM/Camera"), "enabled" to true),
+            "slim" to linkedMapOf("albums" to listOf("DCIM/Camera"), "enabled" to true)
+        )
+        val merged = SettingsMirror.merge(document, snapshot(backupEnabled = true, slimEnabled = true))
+        assertEquals(listOf("DCIM/Camera"), (merged["scan"] as Map<*, *>)["albums"])
+        assertEquals(listOf("DCIM/Camera"), (merged["slim"] as Map<*, *>)["albums"])
     }
 }

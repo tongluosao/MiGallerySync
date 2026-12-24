@@ -17,6 +17,9 @@ object PollBackoff {
 
     const val NORMAL_MS = 2_000L
 
+    /** 有传输在进行时更快刷新进度页（约 2 次/秒），空闲仍回到 [NORMAL_MS] 省电 */
+    const val ACTIVE_MS = 500L
+
     const val MAX_MS = 30_000L
 
     /** 当前退避翻倍后的下一次等待；已到上限就停在上限 */
@@ -134,7 +137,7 @@ class NativeStatusRepository(
                     lastUpdated = now,
                     restoredScanned = restoredScanned
                 )
-                PollBackoff.NORMAL_MS
+                if (hasLiveTransfer(result.status)) PollBackoff.ACTIVE_MS else PollBackoff.NORMAL_MS
             }
 
             is NativePollResult.Unavailable -> {
@@ -151,6 +154,19 @@ class NativeStatusRepository(
                 wait
             }
         }
+    }
+
+    /**
+     * 任一车道有正在传输或 100% 后后台处理的任务时，进度页需要更密的状态刷新。
+     * 只看聚合计数（不做字符串判断），上传与下载任一活跃即可；空闲/仅余等待或失败时不加速。
+     */
+    private fun hasLiveTransfer(status: NativeEngineStatus): Boolean {
+        val upload = status.upload
+        if ((upload?.running ?: 0L) > 0L || (upload?.postProcessing ?: 0L) > 0L) return true
+        if ((status.queue?.uploading ?: 0L) > 0L) return true
+        val download = status.download
+        val counters = download?.counters
+        return (counters?.active ?: 0L) > 0L || (counters?.postProcessing ?: 0L) > 0L
     }
 
     /**

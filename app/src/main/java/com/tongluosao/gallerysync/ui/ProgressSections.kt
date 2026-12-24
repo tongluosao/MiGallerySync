@@ -275,8 +275,9 @@ object ProgressSections {
                 remainingBytes = (totalBytes - doneBytes).coerceAtLeast(0L)
             )
         }
-        // 旧版本帧的兜底：按已列出的行累加（不写"共 N 项"这种承诺）
-        val rows = state.downloads
+        // 旧版本帧的兜底：按已列出的行累加（不写"共 N 项"这种承诺）。
+        // completed 行已不再出现在活跃列表里，但总数/已传字节仍要把它们算进去。
+        val rows = state.downloads + state.completed
         var doneBytes = 0L
         var totalBytes = 0L
         var doneItems = 0
@@ -467,20 +468,20 @@ object ProgressSections {
     fun formatRate(bytesPerSecond: Long): String = DownloadSpeed.format(bytesPerSecond)
 
     /**
-     * 两个区块的高度份额。
+     * 两个区块的高度份额：两侧都有任务时各占一半；一侧没有任务时收起让位。
      *
-     * <p>默认对半：两块结构完全一样，谁高谁低会让人以为下面那块是次要的。
-     * 但一侧完全空着时把它的份额让出去 —— 半屏只有一句"暂无"太浪费，
-     * 另一侧的行又得挤在剩下的一半里滚动。
+     * <p>返回值 0f 表示该块不参与 weight，按内容高度排布；非 0 的一侧吃掉剩余
+     * 高度。因此上传空、下载有任务时，下载会从上传卡下面直接铺开，借用原本
+     * 留给上传的半屏；另一方向同理。两侧都空时两张汇总卡紧凑排在上方。
      */
     fun blockWeights(uploadRows: Int, downloadRows: Int): Pair<Float, Float> {
-        val upEmpty = uploadRows <= 0
-        val downEmpty = downloadRows <= 0
+        val up = uploadRows > 0
+        val down = downloadRows > 0
         return when {
-            upEmpty && downEmpty -> 1f to 1f
-            upEmpty -> 0.7f to 1.3f
-            downEmpty -> 1.3f to 0.7f
-            else -> 1f to 1f
+            up && down -> 1f to 1f
+            up -> 1f to 0f
+            down -> 0f to 1f
+            else -> 0f to 0f
         }
     }
 }

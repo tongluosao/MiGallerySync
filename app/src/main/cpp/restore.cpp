@@ -507,6 +507,10 @@ bool parse_restore_entries(const std::string& xml, const std::string& base_path,
                 int64_t size = 0;
                 if (parse_decimal(lengths.front(), &size)) entry.size = size;
             }
+            const std::vector<std::string> etags = find_elements(block, "getetag");
+            if (!etags.empty()) entry.etag = decode_entities(trim_copy(etags.front()));
+            const std::vector<std::string> modified = find_elements(block, "getlastmodified");
+            if (!modified.empty()) entry.last_modified = decode_entities(trim_copy(modified.front()));
         }
         out->push_back(std::move(entry));
     }
@@ -1195,6 +1199,13 @@ bool RestoreEngine::restore_one(const Plan& plan, RestoreStats* stats, std::atom
         return false;
     }
     fs_->close_fd(fd);
+    if (plan.target.size >= 0 && written != plan.target.size) {
+        fs_->unlink(part);
+        ++stats->failed;
+        log("restore_fail path_hash=" + hash + " reason=size_mismatch");
+        record(plan, "failed", "", written, sha, 0, "size_mismatch");
+        return false;
+    }
     std::string expected_sha;
     if (journal_ && journal_->lookup(plan.target.rel, &expected_sha) && !expected_sha.empty() &&
         !sha.empty() && lower_copy(expected_sha) != lower_copy(sha)) {
@@ -1229,9 +1240,21 @@ bool RestoreEngine::restore_one(const Plan& plan, RestoreStats* stats, std::atom
                "exists_race");
         return false;
     }
-    // P0.5: write the sidecar snapshot back into the landed file (EXIF
-    // DateTimeOriginal/GPS/Orientation + mtime). Fail-open: a miss or a failed
-    // rewrite is logged inside the hook and never fails the restore.
+    // A metadata retry never downloads the original again, nor does it run
+    // on an existing file, a preview mirror hit or a dry run.
+    if (!config_.dry_run && config_.apply_metadata) {
+        std::string local_sha = sha;
+        for (int attempt = 0; ; ++attempt) {
+            if (config_.apply_metadata(plan.target.rel, plan.local, written, sha, &local_sha)) break;
+            if (attempt >= kRestoreRetries || (cancel && cancel->load())) {
+                ++stats->failed;
+                log("restore_fail path_hash=" + hash + " reason=meta_restore_failed");
+                record(plan, "failed", "", written, sha, 0, "meta_restore_failed");
+                return false;
+            }
+            sleeper_->sleep_ms(restore_retry_delay_ms(attempt + 1));
+        }
+    }
     if (!config_.dry_run) {
         RestoreMetaHook* hook = meta_hook_ != nullptr ? meta_hook_ : &meta_default_;
         hook->on_landed(plan.local, plan.target.rel, sha);

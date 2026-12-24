@@ -9,6 +9,8 @@ import com.tongluosao.gallerysync.core.CaptureTimePriority;
 import com.tongluosao.gallerysync.core.CloudRowDates;
 import com.tongluosao.gallerysync.core.DownloadQueue;
 import com.tongluosao.gallerysync.core.Logger;
+import com.tongluosao.gallerysync.core.MetaRestore;
+import com.tongluosao.gallerysync.core.MetaV2;
 import com.tongluosao.gallerysync.core.OriginalStore;
 
 import java.io.File;
@@ -302,6 +304,137 @@ public final class ScannerIngest implements DownloadQueue.Ingest {
         }
     }
 
+    /**
+     * mgs-meta/2 侧车相册字段恢复（规格 §10.5）：只填空，不覆盖既有非空字段。
+     * dateTaken/mixedDateTime 走 CloudRowDates.decideWrite；description 仅现有为空时写；
+     * isFavorite 仅现有 0 且侧车 true 时写 1；localFile 不改，绝不直接打开 gallery.db。
+     */
+    @Override
+    public boolean applySidecarGallery(File dest, String rowId, String sha1, MetaV2.Gallery g,
+            long takenMs) {
+        long row;
+        try {
+            row = Long.parseLong(rowId == null ? "" : rowId.trim());
+        } catch (NumberFormatException unreadable) {
+            Logger.d("event=meta_gallery_skipped reason=row_id_unreadable row=" + rowId);
+            return true;
+        }
+        if (row <= 0L) {
+            return true;
+        }
+        Context context = HostContext.get(mLoader);
+        if (context == null) {
+            Logger.w("event=meta_gallery_skipped reason=no_host_context row=" + row);
+            return true;
+        }
+        try (Cursor cursor = context.getContentResolver().query(CLOUD_URI,
+                new String[]{"_id", "sha1", "dateTaken", "mixedDateTime", "description",
+                        "isFavorite", "localFile"},
+                "_id = ?", new String[]{String.valueOf(row)}, null)) {
+            if (cursor == null || !cursor.moveToFirst()) {
+                Logger.i("event=meta_gallery_skipped reason=row_not_found row=" + row);
+                return true;
+            }
+            String rowSha1 = stringColumn(cursor, "sha1");
+            if (sha1 != null && !sha1.isEmpty() && rowSha1 != null && !rowSha1.isEmpty()
+                    && !sha1.equalsIgnoreCase(rowSha1)) {
+                Logger.w("event=meta_gallery_skipped reason=row_sha_mismatch row=" + row);
+                return false;
+            }
+            long existingTaken = longColumn(cursor, "dateTaken");
+            long existingMixed = longColumn(cursor, "mixedDateTime");
+            String existingDescription = stringColumn(cursor, "description");
+            long existingFavorite = longColumn(cursor, "isFavorite");
+            MetaRestore.RowState state = new MetaRestore.RowState();
+            state.dateTaken = existingTaken;
+            state.mixedDateTime = existingMixed;
+            state.description = existingDescription;
+            state.isFavorite = (int) existingFavorite;
+            state.sha1 = rowSha1;
+            MetaRestore.GalleryApply decision = MetaRestore.decideGallery(state, sha1, g, takenMs);
+            if (decision.rowNotFound) {
+                Logger.i("event=meta_gallery_skipped reason=row_not_found row=" + row);
+                return true;
+            }
+            if (decision.shaMismatch) {
+                Logger.w("event=meta_gallery_skipped reason=row_sha_mismatch row=" + row);
+                return false;
+            }
+            if (decision.applied.isEmpty()) {
+                Logger.i("event=meta_gallery_skipped reason=no_blank_fields row=" + row);
+                return true;
+            }
+            ContentValues values = new ContentValues();
+            boolean hasDate = decision.applied.contains("dateTaken");
+            if (hasDate) {
+                long write = CloudRowDates.decideWrite(existingTaken, existingMixed, takenMs);
+                if (write <= 0L) {
+                    // takenMs 不可写但 gallery 带 dateTakenMs/mixedDateTimeMs 时用它
+                    write = CloudRowDates.decideWrite(existingTaken, existingMixed,
+                            g == null || g.dateTakenMs == null ? 0L : g.dateTakenMs);
+                }
+                if (write <= 0L && g != null && g.mixedDateTimeMs != null) {
+                    write = CloudRowDates.decideWrite(existingTaken, existingMixed,
+                            g.mixedDateTimeMs);
+                }
+                if (write > 0L) {
+                    values.put("dateTaken", write);
+                    values.put("mixedDateTime", write);
+                }
+            }
+            if (decision.applied.contains("description")) {
+                values.put("description", g.description);
+            }
+            if (decision.applied.contains("isFavorite")) {
+                values.put("isFavorite", 1);
+            }
+            if (values.size() == 0) {
+                return true;
+            }
+            int updated = context.getContentResolver().update(CLOUD_URI, values, "_id = ?",
+                    new String[]{String.valueOf(row)});
+            if (updated <= 0) {
+                Logger.w("event=meta_restore_failed rel_hash=" + MetaRestore.pathHash(
+                        String.valueOf(dest)) + " reason=row_update row=" + row);
+                return false;
+            }
+            Logger.i("event=meta_gallery_applied row=" + row + " fields="
+                    + String.join(",", decision.applied));
+            return true;
+        } catch (Throwable t) {
+            Logger.w("event=meta_restore_failed reason=row_update row=" + row
+                    + " ex=" + t.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    /**
+     * 按远端路径/本地文件找既有云行 _id；找不到或不确定时返回空串（不是失败信号）。
+     */
+    @Override
+    public String findRowIdForFile(File dest) {
+        if (dest == null) return "";
+        Context context = HostContext.get(mLoader);
+        if (context == null) return "";
+        try {
+            Set<String> candidates = pathCandidates(dest.getAbsolutePath());
+            Integer row = uniqueRowId(context, candidates);
+            return row == null ? "" : String.valueOf(row);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private static String stringColumn(Cursor cursor, String column) {
+        int index = cursor.getColumnIndex(column);
+        if (index < 0 || cursor.isNull(index)) return "";
+        try {
+            return cursor.getString(index);
+        } catch (RuntimeException unreadable) {
+            return "";
+        }
+    }
+
     private static long longColumn(Cursor cursor, String column) {
         int index = cursor.getColumnIndex(column);
         if (index < 0 || cursor.isNull(index)) {
@@ -557,16 +690,18 @@ public final class ScannerIngest implements DownloadQueue.Ingest {
         try (Cursor cursor = context.getContentResolver().query(CLOUD_URI,
                 new String[]{"_id", "sha1", "localFile", "thumbnailFile"}, "sha1 = ?",
                 new String[]{source.sha1}, null)) {
-            while (cursor != null && examined < MAX_RENAMED_CANDIDATES
-                    && cursor.moveToNext()) {
+            if (cursor == null) return;
+            int id = cursor.getColumnIndex("_id");
+            int sha = cursor.getColumnIndex("sha1");
+            int local = cursor.getColumnIndex("localFile");
+            int thumb = cursor.getColumnIndex("thumbnailFile");
+            if (id < 0 || sha < 0 || local < 0 || thumb < 0) return;
+            while (examined < MAX_RENAMED_CANDIDATES && cursor.moveToNext()) {
                 examined++;
-                String rowId = cursor.getString(cursor.getColumnIndex("_id"));
-                String rowSha1 = cursor.getString(cursor.getColumnIndex("sha1"));
+                String rowId = cursor.getString(id);
+                String rowSha1 = cursor.getString(sha);
                 if (rowSha1 == null || !source.sha1.equalsIgnoreCase(rowSha1)) continue;
-                String[] paths = {
-                    cursor.getString(cursor.getColumnIndex("localFile")),
-                    cursor.getString(cursor.getColumnIndex("thumbnailFile"))
-                };
+                String[] paths = {cursor.getString(local), cursor.getString(thumb)};
                 for (String candidatePath : paths) {
                     if (candidatePath == null || candidatePath.isEmpty()) continue;
                     File candidate = new File(candidatePath);

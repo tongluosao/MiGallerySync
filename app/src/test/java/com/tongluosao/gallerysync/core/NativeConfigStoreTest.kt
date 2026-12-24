@@ -109,7 +109,7 @@ class NativeConfigStoreTest {
             "upload" to linkedMapOf<String, Any?>("concurrency" to 3),
             "user_added" to "keep me"
         )
-        val merged = RestoreConfig(enabled = true, mode = RestoreMode.ALBUM, allowAlbum = true, dryRun = false)
+        val merged = RestoreConfig(enabled = true, mode = RestoreMode.ALBUM, allowAlbum = true)
         assertEquals(NativeConfigStore.Write.Ok, store.save(merged, base))
         val written = shell.lastStdin!!
         // 顶层 mode 必须跟着变成 restore_dcim，否则引擎仍在 restore_test（强制镜像落点）
@@ -129,5 +129,24 @@ class NativeConfigStoreTest {
         assertTrue(written.contains("\"restore\""))
         assertTrue(written.contains("\"mode\":\"test\""))
         assertFalse(written.contains("user_added"))
+    }
+
+    @Test
+    fun updateNeverWritesOnInvalidReadOrNoChange() {
+        for (value in listOf("{", "{}", NativeConfigScript.MISSING_MARKER)) {
+            val shell = FakeShell { ShellResult(0, value) }
+            val result = NativeConfigStore(shell).update { it }
+            if (value == "{") assertTrue(result is NativeConfigStore.Read.Unavailable)
+            assertEquals(null, shell.lastStdin)
+        }
+    }
+
+    @Test
+    fun firstWriteUsesGalleryOwnerAndReturnsTheMergedDocument() {
+        val shell = FakeShell { ShellResult(0, NativeConfigScript.MISSING_MARKER) }
+        val result = NativeConfigStore(shell).update { mapOf("mode" to "read_only") }
+        assertEquals("read_only", (result as NativeConfigStore.Read.Present).document["mode"])
+        assertTrue(shell.lastScript!!.contains("stat -c %u:%g /data/data/com.miui.gallery"))
+        assertTrue(shell.lastStdin!!.contains("read_only"))
     }
 }

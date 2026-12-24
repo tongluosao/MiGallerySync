@@ -32,7 +32,9 @@ constexpr int kDefaultStatusPort = 39217;
 // 39217..39226 in STATUS-API v1 §1.
 constexpr int kMaxStatusPortFallbacks = 9;
 constexpr size_t kMaxRequestHead = 8 * 1024;
-constexpr size_t kMaxResponseBytes = 256 * 1024;
+// 传输页按 limit=200 拉完整队列窗口；给 200 条 rel/name 留出余量，与
+// NativeStatusClient.MAX_BYTES（512 KiB）保持一致。
+constexpr size_t kMaxResponseBytes = 512 * 1024;
 constexpr int kStatusRequestTimeoutMs = 5000;
 constexpr int kDefaultQueueLimit = 50;
 constexpr int kMaxQueueLimit = 200;
@@ -70,6 +72,10 @@ struct QueueStatus {
     int skipped = 0;
     int64_t bytes_done = 0;
     int64_t speed_bps = 0;
+    // t2: uploads whose body reached 100% and that now wait for the server
+    // response / verification on the background post pool. Excluded from
+    // "running"/v1 "uploading"; their bytes are part of bytes_done.
+    int post_processing = 0;
 };
 
 struct WebdavStatus {
@@ -116,6 +122,9 @@ struct QueueItemStatus {
     std::string path_hash;  // SHA-256(relative path) first 8 hex chars
     std::string state;      // pending|uploading|done|failed|retry
     std::string name;       // basename only; "" when the engine has none
+    // t2: POSIX relative path below storage_root (loopback /status only, for
+    // local thumbnail decoding). Emitted only when status_rel_ok() passes.
+    std::string rel;
     int64_t size = 0;
     int64_t sent = 0;
     int attempts = 0;
@@ -130,8 +139,13 @@ struct QueueItemStatus {
 struct TransferItemStatus {
     std::string dir;        // "upload" | "download"
     std::string path_hash;  // SHA-256(relative path) first 8 hex chars
-    std::string state;      // upload: pending|uploading|retry|done|failed
-                            // download: pending|active|planned|done|skip|conflict|failed|quarantined
+    // t2: POSIX relative path below storage_root; serialized ONLY when the
+    // loopback /status caller asked for it and status_rel_ok() accepts it.
+    // Never part of logs, journals or snapshots.
+    std::string rel;
+    std::string state;      // upload: pending|uploading|post_processing|retry|done|failed
+                            // download: pending|active|post_processing|planned|done|skip|
+                            //           conflict|failed|quarantined
     // Display name: the file's basename ONLY (never a path). Empty means "old
     // engine": the App then falls back to path_hash[:8]. Produced by
     // dav::path_basename() on the engine side and re-sanitized when serialized.
@@ -193,6 +207,14 @@ class StatusStore {
     // credential).
     void set_slim(const std::string& json);
     void clear_slim();
+    // mgs-meta/2 counters (no paths, credentials or digests of photos).
+    void set_meta(const std::string& json);
+    void clear_meta();
+    // Live meta counters: when set, /status calls this provider on every
+    // snapshot (after releasing the store lock), so backfill/upload/restore
+    // updates are visible without waiting for an explicit publish call.
+    void set_preview_provider(std::function<std::string()> provider);
+    void set_meta_provider(std::function<std::string()> provider);
 
     struct Snapshot {
         int pid = 0;
@@ -222,6 +244,9 @@ class StatusStore {
         std::string p26_json;
         bool has_slim = false;
         std::string slim_json;
+        bool has_meta = false;
+        std::string meta_json;
+        std::string preview_json;
         std::vector<TransferItemStatus> download_items;  // capped, newest first
         // M5 fills these; v1 always reports -1.
         int64_t patch_synced_count = -1;
@@ -263,6 +288,10 @@ class StatusStore {
     std::string p26_json_;
     bool has_slim_ = false;
     std::string slim_json_;
+    bool has_meta_ = false;
+    std::string meta_json_;
+    std::function<std::string()> meta_provider_;
+    std::function<std::string()> preview_provider_;
     std::vector<TransferItemStatus> download_items_;
 };
 
@@ -297,7 +326,14 @@ std::string build_error_json(const char* code);
 // cap. Upload wins a tie: the App sorts by lane anyway.
 std::vector<TransferItemStatus> merge_transfer_items(
         const std::vector<QueueItemStatus>& upload,
-        const std::vector<TransferItemStatus>& download, size_t limit);
+        const std::vector<TransferItemStatus>& download, size_t limit,
+        bool include_rel = false);
+
+// t2: validation for the optional items[].rel field served on loopback /status:
+// non-empty, <= 512 bytes, valid UTF-8, starts with "DCIM/", no backslash, no
+// control characters (< 0x20 or 0x7f), no leading/trailing '/', and no empty,
+// "." or ".." segment. Returns false for anything else (the field is omitted).
+bool status_rel_ok(const std::string& rel);
 
 // ---------------------------------------------------------------------------
 // POST /control (v2)

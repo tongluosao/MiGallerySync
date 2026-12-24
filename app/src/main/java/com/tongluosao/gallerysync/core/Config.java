@@ -17,7 +17,9 @@ public final class Config {
     public static final String KEY_REMOTE_ROOT = "remote_root";
     public static final String KEY_WIFI_ONLY = "wifi_only";
     public static final String KEY_MAX_RETRY = "max_retry";
-    public static final String KEY_VERBOSE_LOG = "verbose_log";
+    // Do not honor a legacy unbounded verbose_log=true after an upgrade.
+    public static final String KEY_VERBOSE_LOG = "verbose_until_ms";
+    public static final long VERBOSE_WINDOW_MS = 30 * 60 * 1000L;
     public static final String KEY_UI_MASK = "ui_mask";
     /**
      * 远端目录的分法。见 {@link #LAYOUT_ALBUM} 等三个取值。
@@ -42,15 +44,8 @@ public final class Config {
      */
     public static final String KEY_VERIFY_ASYNC = "verify_async";
     /**
-     * 上传前先看远端有没有同名文件，有就当作"这一份已经备份过了"，跳过上传。
-     *
-     * <p>相册那边每轮同步会把同一批脏项反复交下来，模块虽然有自己的 done 表去重，但那份表
-     * 是按"本地文件"记的，换账号、换根目录、清数据都会失效；只要失效过一轮，几千张照片
-     * 就要按字节重发一遍。远端同名的判定不需要流量（一次 PROPFIND 换回整个目录的名字），
-     * 所以默认打开：真正的"重传一遍"应该由用户显式清远端或换目录来触发。
-     *
-     * <p>代价要说清楚：**不比对内容**。远端那个同名文件是上一次自己传的、还是别人放的同名
-     * 文件，模块分不出来，都按"已完成"处理。想要严格一致就把它关掉。
+     * 目录查询只用于发现候选文件。同名候选必须通过完整内容校验才能跳过。
+     * 开启后若同大小文件的内容不一致或无法验证，保留远端文件，稍后重试。
      */
     public static final String KEY_SKIP_EXISTING_REMOTE = "skip_existing_remote";
     /** 优化图与 HQ 下载完成后是否保留原图元数据。 */
@@ -85,7 +80,7 @@ public final class Config {
      * {@code getDownloadType()} 与 {@code BatchDownloadManager.checkCondition()}，于是用户在
      * 相册里关掉小米云同步之后，WebDAV 上传 / 下载 / 瘦身 / 回收站会跟着一起停 —— 那不是模块的
      * 意图。本开关（连同 {@link #KEY_SLIM_ENABLED} 与 {@link #KEY_TRASH_SYNC_ENABLED}）是模块
-     * 自己的主开关，默认全开，升级后行为不变。
+     * 自己的主开关，首次安装默认关闭。
      *
      * <p>关掉之后模块不再做任何上传 / 下载 / 瘦身 / 回收站动作，但**仍然**在替换模式下拦住
      * 原链路："只传 WebDAV、不回退小米云"是模式级承诺，不该被一个功能开关悄悄推翻。
@@ -94,13 +89,11 @@ public final class Config {
     /** 空间优化总开关：关掉之后模块不再改写本地原图（宿主自己的清理仍会被安全闸门拦住）。 */
     public static final String KEY_SLIM_ENABLED = "slim_enabled";
     /**
-     * 删除同步开关：关掉之后"仅删本地"的删除不进模块回收站（与相册原来的语义一致）；
-     * 打开时**即使系统里勾了"仅删本地"**也仍然排回收站 —— 回收站是模块自己的能力，
-     * 不该被系统的"删除同步云端"开关关掉。
+     * 删除同步默认关闭。开启后按模块设置将对应的 WebDAV 文件移入回收站。
      */
     public static final String KEY_TRASH_SYNC_ENABLED = "trash_sync_enabled";
     /**
-     * 云端预览镜像开关（默认开）：原地瘦身成功之后，把那张带完整 EXIF/ICC 的高清预览图
+     * 云端预览镜像开关（默认关）：原地瘦身成功之后，把那张带完整 EXIF/ICC 的高清预览图
      * 额外 PUT 到 {@code <remote_root>/.mgs-previews/<rel>}。
      *
      * <p>这是与设置页「上传预览图」同名同义的键（{@code SettingsModel.KEY_SLIM_UPLOAD_PREVIEW}），
@@ -110,10 +103,10 @@ public final class Config {
      */
     public static final String KEY_SLIM_UPLOAD_PREVIEW = "slim_upload_preview";
     /**
-     * 换机仅下预览图（默认关）：打开后补齐下载优先 GET
+     * 下载时自动优化照片（默认关）：打开后补齐下载优先 GET
      * {@code <remote_root>/.mgs-previews/<rel>}，只有云端没有预览图（404/410）时才回退原图。
      *
-     * <p>与主界面「换机仅下预览图」同一个键；OS4 侧对应 {@code config.json}
+     * <p>与主界面「下载时自动优化照片」同一个键；OS4 侧对应 {@code config.json}
      * 的 {@code restore.preview_only}。默认关，老用户升级后补齐下载行为逐字不变。
      */
     public static final String KEY_RESTORE_PREVIEW_ONLY = "restore_preview_only";
@@ -150,7 +143,7 @@ public final class Config {
      */
     public static final String FLAG_MODE_PER_TARGET = "per_target";
 
-    public static final String DEFAULT_REPLACE_MODE = MODE_REPLACE;
+    public static final String DEFAULT_REPLACE_MODE = MODE_OFF;
     public static final String DEFAULT_REMOTE_ROOT = "MiGallerySync";
     /**
      * 默认按相册分。
@@ -187,12 +180,24 @@ public final class Config {
     /**
      * "把注册表里只有远端副本的那些行（{@code REMOTE_ONLY}）自动从 WebDAV 下回来"。
      *
-     * <p>与"自动下载高质量图"是同一件事：接管（{@code takeover}）只登记、不下字节，
-     * 登记完之后本地一张照片都没有，必须有人真的去自建 WebDAV 拉。默认开启，因为
-     * 用户接管的意图就是"让模块管我整库"，但真正动网络还要过相册自己的原生下载事件、
-     * 仅 Wi-Fi、每轮上限与失败上限这四道闸。
+     * 默认关闭。接管只登记，用户开启自动下载后才会按网络和队列策略下载。
      */
     public static final String KEY_AUTO_DOWNLOAD = "auto_download_remote_only";
+
+    // ---- mgs-meta/2 侧车（规格 §7.3 meta 节；键名与 C++ config.json 的 meta 节一致）----
+    /** 总开关：false 停 v2 写与回填；读 v2 仍参与恢复 */
+    public static final String KEY_META_ENABLED = "meta_enabled";
+    public static final String KEY_META_BACKFILL_ENABLED = "meta_backfill_enabled";
+    public static final String KEY_META_BACKFILL_INTERVAL_MS = "meta_backfill_interval_ms";
+    public static final String KEY_META_BACKFILL_MAX_FILES = "meta_backfill_max_files";
+    public static final String KEY_META_BACKFILL_THROTTLE_MS = "meta_backfill_throttle_ms";
+    public static final String KEY_META_RESTORE_ENABLED = "meta_restore_enabled";
+    public static final boolean DEFAULT_META_ENABLED = true;
+    public static final boolean DEFAULT_META_BACKFILL_ENABLED = true;
+    public static final long DEFAULT_META_BACKFILL_INTERVAL_MS = 3600_000L;
+    public static final int DEFAULT_META_BACKFILL_MAX_FILES = 200;
+    public static final int DEFAULT_META_BACKFILL_THROTTLE_MS = 200;
+    public static final boolean DEFAULT_META_RESTORE_ENABLED = true;
     /**
      * 自动下载（按注册表把 {@code REMOTE_ONLY} 行下回来）的并行路数，
      * 1..{@link #MAX_DOWNLOAD_CONCURRENCY}。
@@ -211,27 +216,14 @@ public final class Config {
     public static final boolean DEFAULT_PRESERVE_METADATA = true;
     /** 默认保留 HEIC 原格式；设备不支持处理时也应保留原件。 */
     public static final boolean DEFAULT_PRESERVE_HEIC_FORMAT = true;
+    // 填写服务器信息不等于同意自动传输、删除或改写本地文件。
+    public static final boolean DEFAULT_AUTO_DOWNLOAD = false;
+    public static final boolean DEFAULT_BACKUP_ENABLED = false;
+    public static final boolean DEFAULT_SLIM_ENABLED = false;
+    public static final boolean DEFAULT_TRASH_SYNC_ENABLED = false;
+    public static final boolean DEFAULT_SLIM_UPLOAD_PREVIEW = false;
     /**
-     * 默认开启：见 {@link #KEY_AUTO_DOWNLOAD}。关着的时候 {@code REMOTE_ONLY} 行
-     * 永远不会被排进下载队列，日志里是 {@code event=auto_download_skip reason=disabled}。
-     */
-    public static final boolean DEFAULT_AUTO_DOWNLOAD = true;
-    /**
-     * 三个模块主开关的默认值：全开，保证升级后行为与改造前逐字一致。
-     *
-     * <p>默认值必须是"开"：这几个键是**新键**，老用户的 SharedPreferences 里没有它们，
-     * 缺失时若走 {@code false}，升级之后备份会突然一动不动 —— 那是比多传一遍严重得多的回归。
-     */
-    public static final boolean DEFAULT_BACKUP_ENABLED = true;
-    public static final boolean DEFAULT_SLIM_ENABLED = true;
-    public static final boolean DEFAULT_TRASH_SYNC_ENABLED = true;
-    /**
-     * 云端预览镜像默认开：只多传一张**已经生成好**的小图（不重复编码、不重读原图），
-     * 换来的是换机/其它设备只下预览图就够 —— 省流量是净收益。失败只记日志，不影响瘦身。
-     */
-    public static final boolean DEFAULT_SLIM_UPLOAD_PREVIEW = true;
-    /**
-     * 换机仅下预览图默认关：这是新键，缺失时若走 {@code true}，老用户升级后的一次补齐
+     * 下载时自动优化照片默认关：这是新键，缺失时若走 {@code true}，老用户升级后的一次补齐
      * 下载会悄悄变成"只下预览图"，画质下降且不可逆 —— 必须由用户显式打开。
      */
     public static final boolean DEFAULT_RESTORE_PREVIEW_ONLY = false;
@@ -271,7 +263,7 @@ public final class Config {
     /** 单文件体积上限（字节），0 = 不限，见 {@link #KEY_MAX_UPLOAD_BYTES} */
     private final long maxUploadBytes;
     private final boolean uiMask;
-    private final boolean verboseLog;
+    private final long verboseUntil;
     private final String remoteLayout;
     private final int uploadConcurrency;
     private final boolean verifyAsync;
@@ -283,12 +275,19 @@ public final class Config {
     private final boolean backupEnabled;
     private final boolean slimEnabled;
     private final boolean trashSyncEnabled;
-    /** 云端预览镜像与换机仅下预览图，见 {@link #KEY_SLIM_UPLOAD_PREVIEW} / {@link #KEY_RESTORE_PREVIEW_ONLY} */
+    /** 云端预览镜像与下载时自动优化照片，见 {@link #KEY_SLIM_UPLOAD_PREVIEW} / {@link #KEY_RESTORE_PREVIEW_ONLY} */
     private final boolean slimUploadPreview;
     private final boolean restorePreviewOnly;
     private final String localFlagMode;
     /** 自动下载并行路数，见 {@link #KEY_DOWNLOAD_CONCURRENCY} */
     private final int downloadConcurrency;
+    /** mgs-meta/2 侧车开关，见 {@link #KEY_META_ENABLED} 等 */
+    private final boolean metaEnabled;
+    private final boolean metaBackfillEnabled;
+    private final long metaBackfillIntervalMs;
+    private final int metaBackfillMaxFiles;
+    private final int metaBackfillThrottleMs;
+    private final boolean metaRestoreEnabled;
 
     private Config(SharedPreferences prefs) {
         if (prefs == null) {
@@ -301,7 +300,7 @@ public final class Config {
             maxRetry = DEFAULT_MAX_RETRY;
             maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES;
             uiMask = false;
-            verboseLog = true;
+            verboseUntil = 0L;
             remoteLayout = DEFAULT_REMOTE_LAYOUT;
             uploadConcurrency = DEFAULT_UPLOAD_CONCURRENCY;
             verifyAsync = DEFAULT_VERIFY_ASYNC;
@@ -316,8 +315,14 @@ public final class Config {
             restorePreviewOnly = DEFAULT_RESTORE_PREVIEW_ONLY;
             localFlagMode = DEFAULT_LOCAL_FLAG_MODE;
             downloadConcurrency = DEFAULT_DOWNLOAD_CONCURRENCY;
+            metaEnabled = DEFAULT_META_ENABLED;
+            metaBackfillEnabled = DEFAULT_META_BACKFILL_ENABLED;
+            metaBackfillIntervalMs = DEFAULT_META_BACKFILL_INTERVAL_MS;
+            metaBackfillMaxFiles = DEFAULT_META_BACKFILL_MAX_FILES;
+            metaBackfillThrottleMs = DEFAULT_META_BACKFILL_THROTTLE_MS;
+            metaRestoreEnabled = DEFAULT_META_RESTORE_ENABLED;
         } else {
-            replaceMode = prefs.getString(KEY_REPLACE_MODE, DEFAULT_REPLACE_MODE);
+            replaceMode = readReplaceMode(prefs);
             baseUrl = prefs.getString(KEY_BASE_URL, "");
             username = prefs.getString(KEY_USERNAME, "");
             password = prefs.getString(KEY_PASSWORD, "");
@@ -326,7 +331,7 @@ public final class Config {
             maxRetry = prefs.getInt(KEY_MAX_RETRY, DEFAULT_MAX_RETRY);
             maxUploadBytes = readMaxUploadBytes(prefs);
             uiMask = prefs.getBoolean(KEY_UI_MASK, false);
-            verboseLog = prefs.getBoolean(KEY_VERBOSE_LOG, true);
+            verboseUntil = readVerboseUntil(prefs);
             remoteLayout = readLayout(prefs);
             uploadConcurrency = clampConcurrency(
                     prefs.getInt(KEY_UPLOAD_CONCURRENCY, DEFAULT_UPLOAD_CONCURRENCY));
@@ -337,7 +342,7 @@ public final class Config {
             preserveHeicFormat = prefs.getBoolean(
                     KEY_PRESERVE_HEIC_FORMAT, DEFAULT_PRESERVE_HEIC_FORMAT);
             autoDownload = prefs.getBoolean(KEY_AUTO_DOWNLOAD, DEFAULT_AUTO_DOWNLOAD);
-            backupEnabled = prefs.getBoolean(KEY_BACKUP_ENABLED, DEFAULT_BACKUP_ENABLED);
+            backupEnabled = readBackupEnabled(prefs, replaceMode);
             slimEnabled = prefs.getBoolean(KEY_SLIM_ENABLED, DEFAULT_SLIM_ENABLED);
             trashSyncEnabled = prefs.getBoolean(
                     KEY_TRASH_SYNC_ENABLED, DEFAULT_TRASH_SYNC_ENABLED);
@@ -347,7 +352,71 @@ public final class Config {
                     KEY_RESTORE_PREVIEW_ONLY, DEFAULT_RESTORE_PREVIEW_ONLY);
             localFlagMode = readFlagMode(prefs);
             downloadConcurrency = clampDownloadConcurrency(readDownloadConcurrency(prefs));
+            metaEnabled = readBool(prefs, KEY_META_ENABLED, DEFAULT_META_ENABLED);
+            metaBackfillEnabled = readBool(prefs, KEY_META_BACKFILL_ENABLED,
+                    DEFAULT_META_BACKFILL_ENABLED);
+            metaBackfillIntervalMs = clampLong(readLong(prefs, KEY_META_BACKFILL_INTERVAL_MS,
+                    DEFAULT_META_BACKFILL_INTERVAL_MS), 60_000L, 86_400_000L);
+            metaBackfillMaxFiles = (int) clampLong(readLong(prefs, KEY_META_BACKFILL_MAX_FILES,
+                    DEFAULT_META_BACKFILL_MAX_FILES), 0L, 100_000L);
+            metaBackfillThrottleMs = (int) clampLong(readLong(prefs, KEY_META_BACKFILL_THROTTLE_MS,
+                    DEFAULT_META_BACKFILL_THROTTLE_MS), 0L, 10_000L);
+            metaRestoreEnabled = readBool(prefs, KEY_META_RESTORE_ENABLED,
+                    DEFAULT_META_RESTORE_ENABLED);
         }
+    }
+
+    /** 只有显式启用备份的旧配置才能在缺少模式时使用替换模式。 */
+    public static String readReplaceMode(SharedPreferences prefs) {
+        if (prefs == null) return DEFAULT_REPLACE_MODE;
+        try {
+            String mode = prefs.getString(KEY_REPLACE_MODE, null);
+            if (mode == null && readBool(prefs, KEY_BACKUP_ENABLED, DEFAULT_BACKUP_ENABLED)) {
+                return MODE_REPLACE;
+            }
+            if (MODE_REPLACE.equals(mode) || MODE_MIRROR.equals(mode)) return mode;
+        } catch (RuntimeException ignored) {
+            // 无法解析时不接管相册。
+        }
+        return DEFAULT_REPLACE_MODE;
+    }
+
+    /** 兼容只显式保存了 replace 或 mirror 的旧配置。off 优先于残留的开关值。 */
+    public static boolean readBackupEnabled(SharedPreferences prefs, String mode) {
+        if (prefs == null || !(MODE_REPLACE.equals(mode) || MODE_MIRROR.equals(mode))) return false;
+        try {
+            return prefs.getBoolean(KEY_BACKUP_ENABLED, true);
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    /** 读不出来就用默认值、绝不抛：共享偏好可能被手改或写了别的类型。 */
+    private static boolean readBool(SharedPreferences prefs, String key, boolean fallback) {
+        try {
+            return prefs.getBoolean(key, fallback);
+        } catch (Throwable t) {
+            return fallback;
+        }
+    }
+
+    private static long readLong(SharedPreferences prefs, String key, long fallback) {
+        try {
+            if (prefs.contains(key)) {
+                return prefs.getLong(key, fallback);
+            }
+            String raw = prefs.getString(key, null);
+            if (raw != null && !raw.trim().isEmpty()) {
+                return Long.parseLong(raw.trim());
+            }
+        } catch (Throwable t) {
+            return fallback;
+        }
+        return fallback;
+    }
+
+    private static long clampLong(long value, long min, long max) {
+        return Math.max(min, Math.min(max, value));
     }
 
     /**
@@ -496,8 +565,20 @@ public final class Config {
         return uiMask;
     }
 
+    public static long readVerboseUntil(SharedPreferences prefs) {
+        return prefs == null ? 0L : readLong(prefs, KEY_VERBOSE_LOG, 0L);
+    }
+
+    public static boolean verboseActive(long until, long now) {
+        return now > 0 && until > now && until - now <= VERBOSE_WINDOW_MS;
+    }
+
+    public long getVerboseUntil() {
+        return verboseUntil;
+    }
+
     public boolean isVerboseLog() {
-        return verboseLog;
+        return verboseActive(verboseUntil, System.currentTimeMillis());
     }
 
     public String getRemoteLayout() {
@@ -519,7 +600,7 @@ public final class Config {
         return verifyAsync;
     }
 
-    /** true 表示上传前先列一次远端目录，名字对上就跳过（不比对内容） */
+    /** true 表示上传前先列一次远端目录，同名候选校验内容后才跳过 */
     public boolean isSkipExistingRemote() {
         return skipExistingRemote;
     }
@@ -540,7 +621,7 @@ public final class Config {
     }
 
     /**
-     * 模块备份总开关（默认开）。见 {@link #KEY_BACKUP_ENABLED}。
+     * 模块备份总开关（默认关）。见 {@link #KEY_BACKUP_ENABLED}。
      *
      * <p>这是上传 / 下载 / 回收站的**唯一**主开关：宿主相册的"自动备份 / 云同步"开关、
      * {@code GalleryPreferences$Sync.isAutoDownload()}、{@code DownloadType} 一律不再参与判定
@@ -550,18 +631,18 @@ public final class Config {
         return backupEnabled;
     }
 
-    /** 模块空间优化总开关（默认开）。见 {@link #KEY_SLIM_ENABLED}。 */
+    /** 模块空间优化总开关（默认关）。见 {@link #KEY_SLIM_ENABLED}。 */
     public boolean isSlimEnabled() {
         return slimEnabled;
     }
 
-    /** 模块回收站开关（默认开）。见 {@link #KEY_TRASH_SYNC_ENABLED}。 */
+    /** 模块回收站开关（默认关）。见 {@link #KEY_TRASH_SYNC_ENABLED}。 */
     public boolean isTrashSyncEnabled() {
         return trashSyncEnabled;
     }
 
     /**
-     * 云端预览镜像开关（默认开）。见 {@link #KEY_SLIM_UPLOAD_PREVIEW}。
+     * 云端预览镜像开关（默认关）。见 {@link #KEY_SLIM_UPLOAD_PREVIEW}。
      *
      * <p>原地瘦身成功后把预览图 best-effort 传到 {@code .mgs-previews/<rel>}；
      * 关掉之后 java 侧不再往云端写预览图（OS4 Native 侧的同名开关见 guard.h:151）。
@@ -571,7 +652,7 @@ public final class Config {
     }
 
     /**
-     * 换机仅下预览图（默认关）。见 {@link #KEY_RESTORE_PREVIEW_ONLY}。
+     * 下载时自动优化照片（默认关）。见 {@link #KEY_RESTORE_PREVIEW_ONLY}。
      *
      * <p>打开后补齐下载优先从 {@code .mgs-previews/<rel>} 直下预览图，云端没有时才回退原图。
      */
@@ -591,6 +672,39 @@ public final class Config {
     /** 自动下载并行路数，已保证在 1..{@link #MAX_DOWNLOAD_CONCURRENCY} 内 */
     public int getDownloadConcurrency() {
         return downloadConcurrency;
+    }
+
+    /** 侧车总开关：false 停 v2 写与回填（读 v2 仍参与恢复）。 */
+    public boolean isMetaEnabled() {
+        return metaEnabled;
+    }
+
+    public boolean isMetaBackfillEnabled() {
+        return metaBackfillEnabled;
+    }
+
+    public long getMetaBackfillIntervalMs() {
+        return metaBackfillIntervalMs;
+    }
+
+    public int getMetaBackfillMaxFiles() {
+        return metaBackfillMaxFiles;
+    }
+
+    public int getMetaBackfillThrottleMs() {
+        return metaBackfillThrottleMs;
+    }
+
+    public boolean isMetaRestoreEnabled() {
+        return metaRestoreEnabled;
+    }
+
+    /**
+     * 回填前置（规格 §8.1）：总开关+回填开关+就绪（非 off 且已配置）+备份开关；
+     * 替换与双写（mirror）两种非只读模式都允许回填；WLAN 由调用方另查。
+     */
+    public boolean metaBackfillAllowed() {
+        return metaEnabled && metaBackfillEnabled && isReady() && backupEnabled;
     }
 
 

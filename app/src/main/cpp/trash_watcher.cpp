@@ -402,10 +402,9 @@ TrashConfig p1c_config_from_guard(const GuardState& state) {
     config.enabled = state.p1c_enabled && state.config_valid;
     config.sub_db_path = std::string(kGalleryDbDir) + "/" + kGallerySubDbName;
     config.gallery_db_path = std::string(kGalleryDbDir) + "/" + kGalleryDbName;
-    // Dry-run unless config.json says trash.dry_run=false: the guard has no
-    // such field yet (guard.cpp is t5's file), so p1c_start_for_process reads
-    // the switch itself with p1c_read_dry_run() before starting the thread.
-    config.dry_run = true;
+    // dry_run defaults off; p1c_start_for_process still re-reads the switch
+    // itself with p1c_read_dry_run() before starting the thread.
+    config.dry_run = false;
     config.journal_path = "journal.log";  // the caller resolves it against data_dir
     config.webdav_url = state.webdav_url;
     config.webdav_root = state.webdav_root.empty() ? std::string("/MiGallerySync")
@@ -657,12 +656,12 @@ bool p1c_read_dry_run(const char* data_dir) {
     json::Value root;
     char err[64] = {0};
     if (!json::parse_file(path.c_str(), 1u << 20, &root, err, sizeof(err))) {
-        return true;  // missing/unreadable config: stay dry-run
+        return false;  // missing/unreadable config: dry_run defaults off
     }
     const json::Value* trash = root.find("trash");
-    if (!trash || !trash->is_object()) return true;
+    if (!trash || !trash->is_object()) return false;
     const json::Value* dry = trash->find("dry_run");
-    if (!dry || !dry->is_bool()) return true;  // absent or mistyped: fail closed
+    if (!dry || !dry->is_bool()) return false;  // absent or mistyped: default off
     return dry->boolean;
 }
 

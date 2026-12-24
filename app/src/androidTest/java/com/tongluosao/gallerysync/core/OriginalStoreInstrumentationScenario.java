@@ -215,7 +215,11 @@ final class OriginalStoreInstrumentationScenario {
             write(uploadSource, original);
             long sourceMtime = uploadSource.lastModified();
             // An async completion must retain the bytes fingerprint captured before PUT.
-            write(uploadSource, sentinel);
+            // Simulate an in-place replacement with another valid JPEG. A text
+            // sentinel must fail the registration payload gate before this check.
+            byte[] replacement = readAll(noMetadataPreview);
+            require(!Arrays.equals(replacement, original), "fixture must change the bytes");
+            write(uploadSource, replacement);
             reloaded.registerUploadedOriginal(config, "/synthetic/uploaded.jpg", uploadSource,
                     "async-source", "async-sha1", originalHash, original.length, sourceMtime);
             OriginalStore.Record uploadedRecord = reloaded.find(config, "async-source", "async-sha1");

@@ -103,8 +103,6 @@ class EngineConfigModel(
 
     fun onDownloadEnabledChange(enabled: Boolean) = update { it.copy(downloadEnabled = enabled) }
 
-    fun onDownloadDryRunChange(dryRun: Boolean) = update { it.copy(downloadDryRun = dryRun) }
-
     fun onTrashWatchChange(enabled: Boolean) = update { it.copy(trashWatch = enabled) }
 
     fun onScanEnabledChange(enabled: Boolean) = update { it.copy(scanEnabled = enabled) }
@@ -112,7 +110,6 @@ class EngineConfigModel(
     /** P2.8 空间优化：总开关与演练开关（写 slim 节，策略键由引擎侧默认值兜底） */
     fun onSlimEnabledChange(enabled: Boolean) = update { it.copy(slimEnabled = enabled) }
 
-    fun onSlimDryRunChange(dryRun: Boolean) = update { it.copy(slimDryRun = dryRun) }
 
     /** 扫描根输入：每次按键都解析一份给 [draft]，原始文本单独保留（不吞掉用户的换行） */
     fun onScanDirsChange(text: String) {
@@ -133,17 +130,9 @@ class EngineConfigModel(
         val config = draft
         saveState = SaveState.Saving
         scope.launch {
-            val read = withContext(io) { store.read() }
-            if (read is NativeConfigStore.Read.Unavailable) {
-                // 读不到就不写：宁可报错，也不能拿空文档覆盖引擎现有配置
-                saveState = SaveState.Failed(read.reason)
-                return@launch
-            }
-            val base = (read as? NativeConfigStore.Read.Present)?.document
-            val merged = config.mergeInto(base)
-            val result = withContext(io) { store.write(NativeJsonWriter.encode(merged)) }
-            when (result) {
-                NativeConfigStore.Write.Ok -> {
+            when (val result = withContext(io) { store.update(config::mergeInto) }) {
+                is NativeConfigStore.Read.Present -> {
+                    val merged = result.document
                     baseline = config
                     draft = config
                     scanDirsText = EngineConfig.formatDirs(config.scanDirs)
@@ -151,7 +140,8 @@ class EngineConfigModel(
                     saveState = SaveState.Saved
                 }
 
-                is NativeConfigStore.Write.Failed -> saveState = SaveState.Failed(result.reason)
+                is NativeConfigStore.Read.Unavailable -> saveState = SaveState.Failed(result.reason)
+                NativeConfigStore.Read.Missing -> saveState = SaveState.Failed("config_missing")
             }
         }
     }

@@ -15,8 +15,7 @@ data class EngineConfig(
     val autoDownload: Boolean = false,
     /** P1b：下载队列总开关（download.enabled）；默认关，打开后才会建队列 */
     val downloadEnabled: Boolean = false,
-    /** P1b：只判定落点不写文件（download.dry_run）；默认 true */
-    val downloadDryRun: Boolean = true,
+    // dry_run 不再作为界面开关暴露；写回时固定为 false（默认关闭演练）。
     /** P1c：删除观察（trash.watch）；本阶段只写计划，不搬文件 */
     val trashWatch: Boolean = false,
     /** 扫描：是否启用本地扫描（scan.enabled） */
@@ -24,9 +23,7 @@ data class EngineConfig(
     /** 扫描根（scan.dirs）；空列表 = 用引擎默认的相册目录 */
     val scanDirs: List<String> = emptyList(),
     /** P2.8 空间优化总开关（slim.enabled）；默认关，关着时 slim_now 会被引擎拒 */
-    val slimEnabled: Boolean = false,
-    /** P2.8 只判定候选与远端校验、不替换任何文件（slim.dry_run）；默认 true */
-    val slimDryRun: Boolean = true
+    val slimEnabled: Boolean = false
 ) {
 
     /**
@@ -46,6 +43,9 @@ data class EngineConfig(
         // 白名单只清理测试残留，条目本身（人配的相册）原样保留：见 sanitizeAlbums。
         sanitizeAlbums(slim[KEY_ALBUMS])?.let { slim[KEY_ALBUMS] = it }
         out[SECTION_SLIM] = slim
+        if (scanEnabled != fromDocument(document).scanEnabled || out["mode"] == null) {
+            BackupMode.apply(out)
+        }
         return out
     }
 
@@ -62,7 +62,7 @@ data class EngineConfig(
 
     fun downloadSection(): LinkedHashMap<String, Any?> = linkedMapOf(
         LEGACY_ENABLED to downloadEnabled,
-        KEY_DRY_RUN to downloadDryRun
+        KEY_DRY_RUN to false
     )
 
     fun scanSection(): LinkedHashMap<String, Any?> = linkedMapOf(
@@ -76,7 +76,7 @@ data class EngineConfig(
      */
     fun slimSection(): LinkedHashMap<String, Any?> = linkedMapOf(
         LEGACY_ENABLED to slimEnabled,
-        KEY_DRY_RUN to slimDryRun
+        KEY_DRY_RUN to false
     )
 
     /** 同节内的未知键必须保留：引擎将来加的键不能被 App 一次保存抹掉 */
@@ -117,12 +117,10 @@ data class EngineConfig(
             return EngineConfig(
                 autoDownload = boolOf(events, KEY_AUTO_DOWNLOAD) ?: boolOf(events, LEGACY_ENABLED) ?: false,
                 downloadEnabled = boolOf(download, LEGACY_ENABLED) ?: false,
-                downloadDryRun = boolOf(download, KEY_DRY_RUN) ?: true,
                 trashWatch = boolOf(trash, KEY_WATCH) ?: boolOf(trash, LEGACY_ENABLED) ?: false,
                 scanEnabled = boolOf(scan, LEGACY_ENABLED) ?: false,
                 scanDirs = dirs(scan?.get(KEY_DIRS)),
-                slimEnabled = boolOf(slim, LEGACY_ENABLED) ?: false,
-                slimDryRun = boolOf(slim, KEY_DRY_RUN) ?: true
+                slimEnabled = boolOf(slim, LEGACY_ENABLED) ?: false
             )
         }
 

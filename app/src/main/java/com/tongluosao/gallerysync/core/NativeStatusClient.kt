@@ -113,7 +113,7 @@ class NativeStatusClient(
     }
 
     private fun statusOf(port: Int): Probe<NativeEngineStatus> {
-        when (val response = transport.get(port, "/status")) {
+        when (val response = transport.get(port, STATUS_PATH)) {
             is NativeHttpGet.Failed -> return Probe(null, response.reason)
             is NativeHttpGet.Ok -> {
                 rejectReason(response)?.let { return Probe(null, it) }
@@ -142,7 +142,11 @@ class NativeStatusClient(
 
         const val READ_TIMEOUT_MS = 1200
 
-        internal const val MAX_BYTES = 64 * 1024
+        /** 传输页一次最多显示 200 项；每项可带 rel，给 512 KiB 留足余量 */
+        internal const val MAX_BYTES = 512 * 1024
+
+        /** 让 /status 返回合并窗口的完整上限（默认只给 32 条，传输页无法懒加载更多） */
+        internal const val STATUS_PATH = "/status?limit=200"
 
         internal fun isJson(contentType: String?): Boolean =
             contentType?.substringBefore(';')?.trim()?.equals("application/json", ignoreCase = true) == true
@@ -165,7 +169,7 @@ class NativeStatusClient(
 }
 
 /**
- * [NativeStatusTransport] 的裸 socket 实现：连接 800ms、读 1200ms、响应体最多 64 KiB。
+ * [NativeStatusTransport] 的裸 socket 实现：连接 800ms、读 1200ms、响应体最多 512 KiB。
  *
  * <p>只连 127.0.0.1（[LoopbackHttp] 用 {@code InetAddress.getByAddress(127,0,0,1)} 直连，
  * 零 DNS、零系统代理），也不带任何凭据 —— STATUS-API 本身无鉴权、只读。

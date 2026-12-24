@@ -28,11 +28,7 @@ import io.github.libxposed.api.XposedInterface;
  * <p><b>只观测、不拦截</b>：返回原样放行，删除该怎么走还怎么走。
  * 模块在这里做的全部事情就是"记下来这一份的远端副本该进回收站了"。
  *
- * <p><b>要区分"仅删本地"</b>：{@code DeleteMethod.delete} 有一个 {@code i == 1} 的分支
- * 表示"只删手机上的、不同步给云端"。那是<b>相册自己的</b>云同步选项，不是模块的意图：
- * 模块的回收站有自己的开关（{@link Config#isTrashSyncEnabled()}），打开时这个分支照排
- * （见 {@link #shouldQueueRemoteTrash(boolean, int)}），关掉时才回到"仅删本地不动远端"的
- * 老语义。用户关掉系统云同步不该顺手把模块回收站也关掉。
+ * <p>WebDAV 删除同步只受模块开关控制，关闭时任何相册删除操作都不会入队。
  */
 final class DeleteHook {
 
@@ -86,12 +82,10 @@ final class DeleteHook {
                     .intercept(chain -> {
                         try {
                             // DEX: (context, db, manager, arrayList, ids, deleteOptions,
-                            //       affectedRows, deleteReason). Local-only is argument 5.
+                            //       affectedRows, deleteReason).
                             Object idsArg = chain.getArg(4);
-                            Object optionsArg = chain.getArg(5);
                             long[] ids = idsArg instanceof long[] ? (long[]) idsArg : null;
-                            int deleteOptions = optionsArg instanceof Integer ? (Integer) optionsArg : 0;
-                            handleDelete(ids, deleteOptions);
+                            handleDelete(ids);
                         } catch (Throwable t) {
                             // 观测失败绝不能影响相册自己的删除流程
                             Logger.w("event=delete_hook_failed detail=" + t);
@@ -106,24 +100,10 @@ final class DeleteHook {
         }
     }
 
-    /**
-     * @param deleteOptions 1 表示"仅删本地"。语义由模块自己的回收站开关决定，见
-     *                      {@link #shouldQueueRemoteTrash(boolean, int)}
-     */
-    private void handleDelete(long[] ids, int deleteOptions) {
-        if (ids == null || ids.length == 0) {
-            return;
-        }
+    private void handleDelete(long[] ids) {
         Config config = mConfig;
         TrashQueue trash = mTrash;
-        if (config == null || trash == null || !config.isReplace()) {
-            // 非替换模式下相册自己的删除同步还在跟小米云打交道，远端 WebDAV 上没有对应的
-            // 东西可搬，硬搬只会把用户已经备份的内容移走
-            return;
-        }
-        if (!shouldQueueRemoteTrash(config.isTrashSyncEnabled(), deleteOptions)) {
-            Logger.d("event=delete_local_only count=" + ids.length
-                    + " trashSyncEnabled=" + config.isTrashSyncEnabled());
+        if (ids == null || ids.length == 0 || trash == null || !TrashQueue.allowsSync(config)) {
             return;
         }
         List<String> remotePaths = TrashQueue.remotePathsOf(mContext, config, ids);
@@ -133,22 +113,5 @@ final class DeleteHook {
         }
         Logger.i("event=delete_detected ids=" + ids.length + " remote=" + remotePaths.size());
         trash.schedule(new ArrayList<>(remotePaths));
-    }
-
-    /**
-     * 这次删除要不要排进模块回收站（纯判据，JVM 单测直接钉）。
-     *
-     * <p>相册的 {@code deleteOptions == 1} 是它自己的"仅删本地、不要同步给云端"—— 那个选项
-     * 挂在小米云同步上，**不该关掉模块的回收站**：用户开了模块回收站，就是希望 WebDAV 上那份
-     * 跟着一起进回收站，而不是因为系统里勾了"仅删本地"就留在原地。
-     *
-     * <p>反过来，用户把模块回收站关掉（{@code trashSyncEnabled=false}）时，行为回到相册原来的
-     * 语义：{@code deleteOptions == 1} 一律不排，其余照排。这样两种开关各管各的，谁也不越权。
-     */
-    static boolean shouldQueueRemoteTrash(boolean trashSyncEnabled, int deleteOptions) {
-        if (trashSyncEnabled) {
-            return true;
-        }
-        return deleteOptions != 1;
     }
 }

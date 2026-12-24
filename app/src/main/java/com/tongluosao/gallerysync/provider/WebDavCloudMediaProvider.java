@@ -13,7 +13,6 @@ import android.provider.CloudMediaProvider;
 import android.provider.CloudMediaProviderContract;
 import android.util.Log;
 
-import com.tongluosao.gallerysync.core.Config;
 
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -42,8 +41,7 @@ import java.util.Set;
  * 找到我们，调用下面这几个回调拿目录和字节。
  *
  * <p><b>本轮只做"能不能被认领"</b>：契约要求的方法全部实现、能返回合法游标和可读的文件描述符，
- * 数据来源是（1）{@code files/cloudmedia/index.jsonl} 这个导出的 WebDAV 索引 + （2）一个内置的
- * 演示项。它<b>不做</b>：不主动上传、不主动下载、不监听相册、不做增量同步代次、不实现
+ * 数据来自导出的 {@code files/cloudmedia/index.jsonl}，没有索引时返回空表。它<b>不做</b>：不主动上传、不主动下载、不监听相册、不做增量同步代次、不实现
  * {@code onGetCapabilities} 之外的搜索/分类/媒体集回调（用父类默认实现，返回空表）。
  * 真机 15 分钟实验只回答一个问题：HyperOS 4 的 Photo Picker 会不会把这个 authority 拉起来。
  *
@@ -66,7 +64,7 @@ import java.util.Set;
  *   <li>看 logcat：{@code adb logcat -s MgsCloudMedia}。出现
  *       {@code event=cloud_media_provider_ready} 说明 provider 被拉起来了，跟着出现
  *       {@code event=query_media} 才算真正被认领；</li>
- *   <li>被认领后在 Picker 里应该能看到"演示"相册里那张蓝底图。</li>
+ *   <li>使用隔离索引检查相册、原图和缩略图。</li>
  * </ol>
  * 若 MediaProvider 只认白名单包名（HyperOS 有可能），这里会一条日志都没有 —— 那就是本轮的结论，
  * 记进验收报告，不要为了"让它出现"去改系统。
@@ -74,6 +72,8 @@ import java.util.Set;
  * <p><b>JVM 单测</b>：目录逻辑全部在 {@link Catalog} 里（纯 Java，不碰 Android），
  * {@code WebDavCloudMediaProviderTest} 直接钉分页、相册聚合、MIME 推断与索引解析的边界。
  */
+@androidx.annotation.RequiresApi(33)
+@androidx.annotation.RequiresExtension(extension = Build.VERSION_CODES.R, version = 3)
 public class WebDavCloudMediaProvider extends CloudMediaProvider {
 
     private static final String TAG = "MgsCloudMedia";
@@ -105,6 +105,7 @@ public class WebDavCloudMediaProvider extends CloudMediaProvider {
 
     private static final String[] MEDIA_COLUMNS = new String[]{
             CloudMediaProviderContract.MediaColumns.ID,
+            CloudMediaProviderContract.MediaColumns.SYNC_GENERATION,
             CloudMediaProviderContract.MediaColumns.MIME_TYPE,
             CloudMediaProviderContract.MediaColumns.DATE_TAKEN_MILLIS,
             CloudMediaProviderContract.MediaColumns.SIZE_BYTES,
@@ -176,8 +177,8 @@ public class WebDavCloudMediaProvider extends CloudMediaProvider {
         info.putString(CloudMediaProviderContract.MediaCollectionInfo.MEDIA_COLLECTION_ID, AUTHORITY);
         // 同步代次：契约要求非 0。这里直接用索引文件的秒级 mtime —— 换了索引代次就变，
         // Picker 会重新拉目录，PoC 阶段这个语义刚好够。
-        info.putInt(CloudMediaProviderContract.MediaCollectionInfo.LAST_MEDIA_SYNC_GENERATION,
-                (int) generation());
+        info.putLong(CloudMediaProviderContract.MediaCollectionInfo.LAST_MEDIA_SYNC_GENERATION,
+                generation());
         info.putString(CloudMediaProviderContract.MediaCollectionInfo.ACCOUNT_NAME, accountName());
         return info;
     }
@@ -217,6 +218,7 @@ public class WebDavCloudMediaProvider extends CloudMediaProvider {
                         album.dateTakenMillis,
                 });
             }
+            cursor.setExtras(collectionExtras());
             Log.i(TAG, "event=query_albums rows=" + albums.size());
             return cursor;
         } catch (Throwable t) {
@@ -231,15 +233,16 @@ public class WebDavCloudMediaProvider extends CloudMediaProvider {
      */
     @Override
     public Cursor onQueryDeletedMedia(Bundle extras) {
-        return new MatrixCursor(DELETED_COLUMNS, 0);
+        MatrixCursor cursor = new MatrixCursor(DELETED_COLUMNS, 0);
+        cursor.setExtras(collectionExtras());
+        return cursor;
     }
 
     @Override
     public ParcelFileDescriptor onOpenMedia(String mediaId, Bundle extras,
             CancellationSignal cancellationSignal) throws FileNotFoundException {
         File file = resolveFile(mediaId, false);
-        Log.i(TAG, "event=open_media id=" + mediaId + " file=" + file.getAbsolutePath()
-                + " bytes=" + file.length());
+        Log.i(TAG, "event=open_media bytes=" + file.length());
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
     }
 
@@ -247,8 +250,7 @@ public class WebDavCloudMediaProvider extends CloudMediaProvider {
     public AssetFileDescriptor onOpenPreview(String mediaId, Point size, Bundle extras,
             CancellationSignal cancellationSignal) throws FileNotFoundException {
         File file = resolveFile(mediaId, true);
-        Log.i(TAG, "event=open_preview id=" + mediaId + " file=" + file.getAbsolutePath()
-                + " bytes=" + file.length() + " requested=" + (size == null ? "-" : size.x + "x" + size.y));
+        Log.i(TAG, "event=open_preview bytes=" + file.length());
         ParcelFileDescriptor pfd =
                 ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
         return new AssetFileDescriptor(pfd, 0, file.length());
@@ -258,10 +260,9 @@ public class WebDavCloudMediaProvider extends CloudMediaProvider {
     // 数据来源
     // ------------------------------------------------------------------
 
-    /** 当前目录：真实索引（若有）+ 演示项。每次查询重读，PoC 阶段不值得缓存。 */
+    /** A fresh installation must not publish a synthetic photo to the system picker. */
     List<Entry> entries() {
-        List<Entry> indexed = Catalog.parseIndex(readIndexLines());
-        return Catalog.merge(indexed, Catalog.demoEntries(System.currentTimeMillis()));
+        return Catalog.parseIndex(readIndexLines());
     }
 
     private List<String> readIndexLines() {
@@ -371,28 +372,23 @@ public class WebDavCloudMediaProvider extends CloudMediaProvider {
         return Math.max(1L, millis / 1000L);
     }
 
-    /**
-     * 展示名：能读到模块配置就带上 WebDAV 地址，让用户在 Picker 里一眼认出这是哪台服务器。
-     * 读不到（模块进程里没有 remote prefs）时降级成固定文案，绝不抛。
-     */
     private String accountName() {
-        try {
-            Config config = Config.from(
-                    mAppContext.getSharedPreferences(Config.PREF_GROUP, Context.MODE_PRIVATE));
-            if (config != null && config.isReady()) {
-                return "WebDAV · " + config.getBaseUrl();
-            }
-        } catch (Throwable t) {
-            Log.d(TAG, "event=account_name_unavailable detail=" + t);
-        }
-        return "WebDAV · 未配置";
+        return "MiGallerySync · WebDAV";
+    }
+
+    private static Bundle collectionExtras() {
+        Bundle extras = new Bundle();
+        extras.putString(CloudMediaProviderContract.EXTRA_MEDIA_COLLECTION_ID, AUTHORITY);
+        return extras;
     }
 
     private Cursor mediaCursor(Page page) {
         MatrixCursor cursor = new MatrixCursor(MEDIA_COLUMNS, page.entries.size());
+        long syncGeneration = generation();
         for (Entry entry : page.entries) {
             cursor.addRow(new Object[]{
                     entry.id,
+                    syncGeneration,
                     entry.mimeType,
                     entry.dateTakenMillis,
                     entry.sizeBytes,
@@ -403,11 +399,11 @@ public class WebDavCloudMediaProvider extends CloudMediaProvider {
                     0,
             });
         }
+        Bundle extras = collectionExtras();
         if (page.nextPageToken != null) {
-            Bundle extras = new Bundle();
             extras.putString(CloudMediaProviderContract.EXTRA_PAGE_TOKEN, page.nextPageToken);
-            cursor.setExtras(extras);
         }
+        cursor.setExtras(extras);
         return cursor;
     }
 

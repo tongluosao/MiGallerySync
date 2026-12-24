@@ -65,6 +65,11 @@ struct RestoreEntry {
     std::string rel;   // decoded path relative to the requested collection
     int64_t size = -1; // DAV:getcontentlength, -1 when absent
     bool collection = false;
+    // t15: validators used to notice a remote change without downloading the
+    // resource again (ETag preferred, Last-Modified fallback). Empty when the
+    // server did not send the property.
+    std::string etag;
+    std::string last_modified;
 };
 
 // Parses every <response> of a Depth:1 multistatus for the collection
@@ -148,11 +153,17 @@ struct RestoreConfig {
     std::string album_root;                // "" -> storage_root
     RestoreLanding landing = RestoreLanding::Test;  // configured intent (logs/ledger)
     bool album_allowed = false;            // may write below album_root
-    bool dry_run = true;                   // decide + ledger only, no media writes
+    bool dry_run = false;                  // decide + ledger only, no media writes
     int max_files = 50;                    // 0 = unlimited
     int64_t max_bytes = 0;                 // 0 = unlimited
     std::string part_tag = "0";            // ".part-<pid>" suffix
     dav::Options dav_options;
+    // Optional remote metadata pass for a newly verified original. The mutable
+    // local digest survives metadata-only retries after a partial EXIF rewrite.
+    using ApplyMetadata = std::function<bool(const std::string& rel, const std::string& local,
+                                             int64_t size, const std::string& raw_sha,
+                                             std::string* local_sha)>;
+    ApplyMetadata apply_metadata;
 };
 
 struct RestoreStats {

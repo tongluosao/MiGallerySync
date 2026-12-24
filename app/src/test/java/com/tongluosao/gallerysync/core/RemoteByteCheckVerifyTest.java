@@ -237,6 +237,40 @@ public class RemoteByteCheckVerifyTest {
         }
     }
 
+    @Test(timeout = 15000L)
+    public void completeReadRejectsEmptyShortOrChangedMiddleAndBypassesOldLinks() throws Exception {
+        byte[] original = new byte[600000];
+        new java.util.Random(7).nextBytes(original);
+        String sha = OriginalStore.sha256(original);
+        for (int mode = 0; mode < 5; mode++) {
+            Response response = new Response();
+            response.code = 200;
+            response.body = Arrays.copyOf(original, mode == 1 ? 0 : mode == 2 ? 599999 : original.length);
+            response.contentLength = response.body.length;
+            if (mode == 3) response.body[300000] ^= 1;
+            if (mode == 4) {
+                response.code = 206;
+                response.contentRange = "bytes 0-599999/600001";
+            }
+            // The client rejects invalid headers before reading the body. Avoid racing
+            // that deliberate close with a large write from the test server.
+            if (mode == 2 || mode == 4) response.body = new byte[0];
+            try (RangeServer server = new RangeServer(1, range -> response)) {
+                WebDavClient client = server.client();
+                String url = "http://127.0.0.1:" + server.server.getLocalPort() + "/dav/a.bin";
+                WebDavClient.cacheDirectUrl(url, "http://127.0.0.1:9/previous");
+                try {
+                    assertEquals(mode == 0, RemoteByteCheck.verifyComplete(client, "a.bin", original.length, sha));
+                    server.assertServed();
+                    assertEquals(Collections.singletonList(null), server.ranges);
+                } finally {
+                    WebDavClient.invalidateDirectUrl(url);
+                    client.close();
+                }
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- helpers
 
     private interface Handler {

@@ -127,15 +127,26 @@ public final class UploadProgressPublisher {
         public final boolean video;
         /** {@link ProgressProtocol#DIR_UP} 或 {@link ProgressProtocol#DIR_DOWN} */
         public final String dir;
+        /** Terminal state (e.g. "failed") or null for a normal queued item (F15). */
+        public final String state;
+        /** Failure reason token (no paths/credentials) or null (F15). */
+        public final String reason;
 
         public PendingItem(String key, String name, String path, long size, boolean video,
                 String dir) {
+            this(key, name, path, size, video, dir, null, null);
+        }
+
+        public PendingItem(String key, String name, String path, long size, boolean video,
+                String dir, String state, String reason) {
             this.key = key;
             this.name = name;
             this.path = path;
             this.size = size;
             this.video = video;
             this.dir = dir;
+            this.state = state;
+            this.reason = reason;
         }
     }
 
@@ -167,6 +178,14 @@ public final class UploadProgressPublisher {
     private final Object mLock = new Object();
     /** 在传集合，插入序 = 开始顺序，客户端按 key 复用卡片所以顺序只影响首次布局 */
     private final Map<String, Active> mActive = new LinkedHashMap<>();
+    /**
+     * 字节已经到 100%、但后台后处理（等响应/复核/落盘/发布）还没结束的项。
+     *
+     * <p>它们从 {@code active} 里挪出来，所以进度页的"进行中"列表立刻少一行、传输槽位也
+     * 立刻空出来；但**不能**记进完成数 —— 后处理失败会退回重试。总量/字节仍把它们算在
+     * 未完成里（见 {@link #buildPayload()}），顶部进度条因此不会在 100% 处倒退。
+     */
+    private final Map<String, Active> mPost = new LinkedHashMap<>();
     /** 结构性变化后不等心跳、立刻发帧 */
     private boolean mDirty = true;
 
@@ -266,6 +285,9 @@ public final class UploadProgressPublisher {
                 mDownDrained = false;
                 mDownLastActivityAt = System.currentTimeMillis();
             }
+            // 同一 key 重新开始（失败重排）时，上一轮可能还躺在后处理集合里：先摘掉，
+            // 否则后处理结束时会把这一次的新行误记成完成
+            mPost.remove(key);
             mActive.put(key, new Active(key, name, path, size, video, dir));
             mDirty = true;
             mLock.notifyAll();
@@ -442,9 +464,55 @@ public final class UploadProgressPublisher {
      *           （退避后重试），进度条上不该少掉它
      */
     public void taskEnd(String key, boolean ok) {
-        Active removed;
+        finish(key, ok);
+    }
+
+    /**
+     * 传输槽位腾出来的那一刻：字节已经 100%，但后处理还没跑完。
+     *
+     * <p>从 {@code active} 挪到 {@code post} —— 进度页"进行中"列表立刻摘掉这一行，队列可以
+     * 马上去领下一项；完成数**不动**，等后处理真的成功再由 {@link #taskFinish} 记账。
+     * 没有对应项时是空操作（探测阶段就零字节收场的项不会走到这里）。
+     */
+    public void taskPostProcessing(String key) {
+        Active moved;
         synchronized (mLock) {
-            removed = mActive.remove(key);
+            moved = mActive.remove(key);
+            if (moved != null) {
+                // 后处理项按整份算进度：字节已经发完，行内进度条不会再往前走
+                moved.sent = Math.max(moved.size, 0L);
+                mPost.put(key, moved);
+            }
+            if (mActive.isEmpty() && mPost.isEmpty()) {
+                mSessionIdleSince = System.currentTimeMillis();
+            }
+            mDirty = true;
+            mLock.notifyAll();
+        }
+        if (moved != null) {
+            Logger.d("event=progress_task_post key=" + key + " size=" + moved.size);
+        }
+    }
+
+    /**
+     * 后处理结束后的唯一记账点：成功才算完成，失败退回重试。
+     *
+     * <p>与 {@link #taskEnd} 的差别只在"允许从 post 集合里摘"：同步路径（没有后处理）
+     * 与异步路径共用同一套完成数/会话语义，不会出现两份口径。
+     */
+    public void taskFinish(String key, boolean ok) {
+        finish(key, ok);
+    }
+
+    private void finish(String key, boolean ok) {
+        Active removed;
+        boolean fromPost;
+        synchronized (mLock) {
+            removed = mPost.remove(key);
+            fromPost = removed != null;
+            if (removed == null) {
+                removed = mActive.remove(key);
+            }
             if (removed != null && ok) {
                 mDoneItems++;
                 mDoneBytes += removed.size;
@@ -459,7 +527,7 @@ public final class UploadProgressPublisher {
                 mDownDrained = false;
                 mDownLastActivityAt = System.currentTimeMillis();
             }
-            if (mActive.isEmpty()) {
+            if (mActive.isEmpty() && mPost.isEmpty()) {
                 mSessionIdleSince = System.currentTimeMillis();
             }
             mDirty = true;
@@ -467,13 +535,19 @@ public final class UploadProgressPublisher {
         }
         if (removed != null) {
             Logger.d("event=progress_task_end key=" + key + " ok=" + ok
-                    + " sent=" + removed.sent + " size=" + removed.size);
+                    + " sent=" + removed.sent + " size=" + removed.size
+                    + " post=" + fromPost);
         }
     }
 
-    /** 在传集合里还有没有下载项（上传项不影响下载会话的收尾） */
+    /** 在传**或后处理中**还有没有下载项（上传项不影响下载会话的收尾） */
     private boolean hasActiveDownloadLocked() {
         for (Active active : mActive.values()) {
+            if (ProgressProtocol.DIR_DOWN.equals(active.dir)) {
+                return true;
+            }
+        }
+        for (Active active : mPost.values()) {
             if (ProgressProtocol.DIR_DOWN.equals(active.dir)) {
                 return true;
             }
@@ -513,6 +587,13 @@ public final class UploadProgressPublisher {
                             Math.max(active.size, 0L));
                 }
             }
+            // 后处理项的字节也要算进会话进度：否则 100% 后、done 之前的静默窗口里
+            // 下载进度条会先回落再跳满
+            for (Active active : mPost.values()) {
+                if (ProgressProtocol.DIR_DOWN.equals(active.dir)) {
+                    activeBytes += Math.max(active.size, 0L);
+                }
+            }
         }
         Logger.i("event=download_session_progress total_items=" + totalItems
                 + " done_items=" + doneItems + " total_bytes=" + totalBytes
@@ -544,7 +625,7 @@ public final class UploadProgressPublisher {
             synchronized (mLock) {
                 dirty = mDirty;
                 mDirty = false;
-                activeCount = mActive.size();
+                activeCount = mActive.size() + mPost.size();
                 // 会话收尾：在传集合空置够久就关掉，下次开始新项时累计清零。
                 // 放在这里而不是 taskEnd 里，是因为"够久"只能在时间轴上判
                 if (mSessionOpen && activeCount == 0
@@ -630,6 +711,7 @@ public final class UploadProgressPublisher {
         }
 
         List<Active> snapshot = new ArrayList<>();
+        List<Active> posting = new ArrayList<>();
         int doneItems;
         long doneBytes;
         int downPlannedItems;
@@ -639,6 +721,7 @@ public final class UploadProgressPublisher {
         boolean downEnded;
         synchronized (mLock) {
             snapshot.addAll(mActive.values());
+            posting.addAll(mPost.values());
             doneItems = mDoneItems;
             doneBytes = mDoneBytes;
             downPlannedItems = mDownPlannedItems;
@@ -650,6 +733,19 @@ public final class UploadProgressPublisher {
 
         long activeBytes = 0;
         long downActiveBytes = 0;
+        long postBytes = 0;
+        int downPostItems = 0;
+        long downPostBytes = 0;
+        for (Active post : posting) {
+            postBytes += Math.max(post.size, 0L);
+            if (ProgressProtocol.DIR_DOWN.equals(post.dir)) {
+                downPostItems++;
+                downPostBytes += Math.max(post.size, 0L);
+                // 下载会话的“已传字节”包含 post：否则 100% 交棒那一刻 active 里的整份字节
+                // 会消失，dDone 还没加上，进度条先回落再跳满
+                downActiveBytes += Math.max(post.size, 0L);
+            }
+        }
         JSONArray activeArray = new JSONArray();
         for (Active active : snapshot) {
             activeBytes += active.size;
@@ -672,7 +768,7 @@ public final class UploadProgressPublisher {
         String state;
         if (!healthy) {
             state = ProgressProtocol.STATE_UNHEALTHY;
-        } else if (!snapshot.isEmpty()) {
+        } else if (!snapshot.isEmpty() || !posting.isEmpty()) {
             state = ProgressProtocol.STATE_UPLOADING;
         } else {
             state = ProgressProtocol.STATE_IDLE;
@@ -696,9 +792,15 @@ public final class UploadProgressPublisher {
         // 会话总量 = 已完成 + 正在传 + 还没轮到。中途新入队的项也计入，所以进度条可能
         // 微退 —— 诚实优于假装单调
         root.put("sDoneItems", doneItems);
-        root.put("sTotalItems", doneItems + snapshot.size() + pendingCount);
+        root.put("sTotalItems", doneItems + snapshot.size() + posting.size() + pendingCount);
         root.put("sDoneBytes", doneBytes);
-        root.put("sTotalBytes", doneBytes + activeBytes + pendingBytes);
+        root.put("sTotalBytes", doneBytes + activeBytes + postBytes + pendingBytes);
+        // 后处理项单独列出来：它们既不在 active[] 里、也不在 done 里，客户端要拿它
+        // 把顶部总进度算对（并把"后台处理中 N 项"说给用户听）
+        root.put(ProgressProtocol.UPLOAD_POST_ITEMS, posting.size());
+        root.put(ProgressProtocol.UPLOAD_POST_BYTES, postBytes);
+        root.put(ProgressProtocol.DOWN_POST_ITEMS, downPostItems);
+        root.put(ProgressProtocol.DOWN_POST_BYTES, downPostBytes);
         // 下载会话的累计计数（只增）：与上面的 s* 是两套语义，s* 一个字都没改。
         // s* 里的 total 会随着队列被消费而变小，只能当"还剩多少活"；这里给的才是
         // "本次要下多少 / 下完了多少"
@@ -755,6 +857,8 @@ public final class UploadProgressPublisher {
                     obj.put("s", item.size);
                     obj.put("vid", item.video);
                     obj.put("dir", item.dir);
+                    if (item.state != null) obj.put("st", item.state);
+                    if (item.reason != null) obj.put("rs", item.reason);
                     array.put(obj);
                 }
             }

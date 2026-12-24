@@ -249,6 +249,12 @@ final class NativeDownloadHook implements BooleanSupplier {
         return false;
     }
 
+    private volatile Runnable mMetaBackfillKick;
+
+    void setMetaBackfillKick(Runnable kick) {
+        mMetaBackfillKick = kick;
+    }
+
     /** 模块自驱：请求一次扫描，并把周期重扫挂上。 */
     void resume() {
         if (stopped) return;
@@ -277,6 +283,13 @@ final class NativeDownloadHook implements BooleanSupplier {
         @Override public void run() {
             if (stopped) return;
             requestNow("periodic");
+            try {
+                // 规格 §8.1：NativeDownloadHook 周期 tick 也触发一次元数据回填（独立线程）
+                Runnable metaKick = mMetaBackfillKick;
+                if (metaKick != null) metaKick.run();
+            } catch (Throwable ignored) {
+                // 回填是附加动作，不能影响下载自驱
+            }
             scheduleTick();
         }
     };

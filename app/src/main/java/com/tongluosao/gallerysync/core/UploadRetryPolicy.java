@@ -65,7 +65,7 @@ final class UploadRetryPolicy {
     /**
      * 多大的文件值得在发送前先花几百字节探一次锁。
      *
-     * <p>0 字节探针换来的是"不必白烧一整份文件"，所以门槛越低越省流量；但每一项都探
+     * <p>只读 HEAD 探测换来的是"不必白烧一整份文件"，所以门槛越低越省流量；但每一项都探
      * 就多一次往返。取 4MB：这个量级以下最坏损失只有几 MB，而它以上一次白烧就是几十
      * 到几百 MB。已经撞过锁的路径**无视**这个门槛。
      */
@@ -174,8 +174,8 @@ final class UploadRetryPolicy {
         return Math.min(PROBE_FAIL_CLOSED_BASE << shift, PROBE_FAIL_CLOSED_MAX);
     }
 
-    /** 这一项值不值得在发送前先花一个 0 字节 PUT 探一次锁。 */
-    static boolean worthZeroByteProbe(long size, boolean struckBefore) {
+    /** 这一项值不值得在发送前先花一个 HEAD 探一次锁。 */
+    static boolean worthLockProbe(long size, boolean struckBefore) {
         return size >= PATH_LOCK_PROBE_MIN_BYTES || struckBefore;
     }
 
@@ -235,7 +235,7 @@ final class UploadRetryPolicy {
     }
 
     /**
-     * "这条路径被锁着"——由**零字节探针**判出来的，一个字节的正文都没发。
+     * "这条路径被锁着"——由**只读 HEAD 探测**判出来的，一个字节的正文都没发。
      *
      * <p>单独一个类型是为了让日志与统计能把它和"真的发了整份文件才收到 423"分开：
      * 后者白烧了一整份上行，前者只花了一个空请求。两者都进

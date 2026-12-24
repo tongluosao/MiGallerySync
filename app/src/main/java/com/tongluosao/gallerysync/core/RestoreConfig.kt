@@ -2,10 +2,10 @@ package com.tongluosao.gallerysync.core
 
 /** 恢复落点模式。wire 名与引擎 {@code restore.mode} 完全一致，改名即等于改协议 */
 enum class RestoreMode(val wire: String) {
-    /** 只判定落点并写账本，绝不落盘（引擎默认值） */
+    /** 旧配置中的镜像落点，dry_run=false 时也会下载 */
     TEST("test"),
 
-    /** 一律落到镜像目录 DCIM/MiGallerySync/，不碰相册原路径 */
+    /** 一律落到镜像目录 DCIM/.mgs-mirror/，不碰相册原路径 */
     MIRROR("mirror"),
 
     /** 允许把 DCIM/、Pictures/、Movies/ 下的相对路径写回 /storage/emulated/0/ 原位置 */
@@ -39,14 +39,13 @@ enum class RestoreMode(val wire: String) {
  * （restore.mode="dcim"、allow_dcim）—— 引擎两侧都认，同时写两套只会让排查时
  * 分不清哪个值真正生效。
  *
- * <p>默认值刻意是"最保守"的一组：关着、test 模式、dry_run、不许写原路径。
- * 用户什么都没改就点保存，也不会把相册里的文件覆盖掉。
+ * <p>默认值刻意是"最保守"的一组：关着、test 模式、不许写原路径。
+ * dry_run 不再作为用户开关暴露，写回时固定 false（引擎默认也关闭演练）。
  */
 data class RestoreConfig(
     val enabled: Boolean = false,
     val mode: RestoreMode = RestoreMode.DEFAULT,
     val allowAlbum: Boolean = false,
-    val dryRun: Boolean = true,
     /** P0 引擎不解析这个键，只为 P1a 的"关云同步后自动下载原图"预留 */
     val autoDownload: Boolean = false,
     val maxFiles: Int = DEFAULT_MAX_FILES,
@@ -82,7 +81,7 @@ data class RestoreConfig(
         out["enabled"] = enabled
         out["mode"] = mode.wire
         out["allow_album"] = allowAlbum
-        out["dry_run"] = dryRun
+        out["dry_run"] = false
         out["auto_download"] = autoDownload
         out["max_files"] = maxFiles
         out["max_bytes"] = maxBytes
@@ -93,9 +92,7 @@ data class RestoreConfig(
      * 把本节合并进整份 config.json：只替换 {@code restore} 节与顶层 {@code mode}，
      * 其余节（upload、webdav、scan…）与用户手加的未知键原样带回。
      *
-     * <p>关掉恢复时不动顶层 mode：那是引擎的总开关，可能被用户手工设成 upload，
-     * 我们无权因为他关了个恢复就把上传也一起关掉。此时引擎看到 restore.enabled=false
-     * 同样不会恢复任何东西。
+     * 退出恢复时根据扫描开关和服务器地址回到日常模式，保留未知字段。
      */
     fun applyTo(document: Map<String, Any?>?): Map<String, Any?> {
         val out = LinkedHashMap<String, Any?>()
@@ -107,10 +104,11 @@ data class RestoreConfig(
         if (!out.containsKey(KEY_VERSION)) {
             out[KEY_VERSION] = VERSION
         }
-        if (enabled) {
-            out[KEY_MODE] = engineMode()
+        val previous = out[SECTION] as? Map<*, *>
+        out[SECTION] = previous.orEmpty().entries.associate { it.key.toString() to it.value } + section()
+        if (enabled || BackupMode.restoring(out[KEY_MODE]) || out[KEY_MODE] == null) {
+            BackupMode.apply(out)
         }
-        out[SECTION] = section()
         return out
     }
 
@@ -159,7 +157,6 @@ data class RestoreConfig(
                 enabled = section.boolOr("enabled", false),
                 mode = mode,
                 allowAlbum = allowFromNewKey || allowFromLegacyKey,
-                dryRun = section.boolOr("dry_run", true),
                 autoDownload = section.boolOr("auto_download", false),
                 maxFiles = clampMaxFiles(section.longOr("max_files", DEFAULT_MAX_FILES.toLong())),
                 maxBytes = clampMaxBytes(section.longOr("max_bytes", DEFAULT_MAX_BYTES))

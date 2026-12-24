@@ -559,7 +559,11 @@ std::vector<std::string> meta_path_forms(const std::string& abs_path,
     const char* kPrimary = "/storage/emulated/0/";
     const size_t primary_len = std::strlen(kPrimary);
     if (abs_path.compare(0, primary_len, kPrimary) == 0) {
-        push_unique(std::string("/sdcard/") + abs_path.substr(primary_len));
+        const std::string rel = abs_path.substr(primary_len);
+        push_unique("/sdcard/" + rel);
+        push_unique("/storage/self/primary/" + rel);
+        push_unique("/mnt/user/0/primary/" + rel);
+        push_unique("/mnt/user/0/emulated/0/" + rel);
     }
     std::string root = storage_root;
     while (!root.empty() && root.back() == '/') root.pop_back();

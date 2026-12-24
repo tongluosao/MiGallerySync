@@ -18,6 +18,20 @@ class NativeConfigStore(
     private val path: String = NativeConfigScript.CONFIG_PATH
 ) {
 
+    /** All three editors share one file and one staging path. */
+    fun update(edit: (Map<String, Any?>?) -> Map<String, Any?>?): Read =
+        synchronized(NativeConfigStore::class.java) {
+            val current = read()
+            if (current is Read.Unavailable) return@synchronized current
+            val base = (current as? Read.Present)?.document
+            val next = edit(base)
+            if (next == null || next == base) return@synchronized current
+            when (val saved = write(NativeJsonWriter.encode(next))) {
+                Write.Ok -> Read.Present(next)
+                is Write.Failed -> Read.Unavailable(saved.reason)
+            }
+        }
+
     sealed interface Read {
 
         /** 文件存在且是合法 JSON 对象 */

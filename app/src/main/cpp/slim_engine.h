@@ -52,19 +52,20 @@ struct SlimConfig {
     std::string base_url;
     std::string remote_root;
     bool enabled = false;
-    bool dry_run = true;
+    bool dry_run = false;
     int min_age_days = kSlimDefaultMinAgeDays;
     int64_t min_bytes = kSlimDefaultMinBytes;
     // Absolute album prefixes (usually storage_root + "/DCIM/Camera"); empty
-    // means every album under storage_root.
+    // means every album under storage_root unless scope_empty is set (the
+    // album picker selected nothing, so slim must not widen to the whole root).
     std::vector<std::string> albums;
+    bool scope_empty = false;
     int max_files = kSlimDefaultMaxFiles;
     int64_t max_bytes = kSlimDefaultMaxBytes;
     int preview_max_edge = kSlimDefaultPreviewMaxEdge;
     int preview_quality = kSlimDefaultPreviewQuality;
-    // P2.9: mirror the freshly made preview to <root>/.mgs-previews/<rel>. On by
-    // default; a failed mirror is a warning, never a slim failure.
-    bool upload_preview = true;
+    // Opt in to mirroring the preview to <root>/.mgs-previews/<rel>.
+    bool upload_preview = false;
 };
 
 // Pixel encoder seam. The module App stages a metadata-complete preview next to
@@ -77,6 +78,15 @@ class SlimPreviewMaker {
     // the same directory). Returns false with a short reason on failure.
     virtual bool make(const std::string& src_path, const std::string& dst_path, int max_edge,
                       int quality, std::string* reason) = 0;
+    // Cheap preflight used by the real (non-dry-run) walk so a candidate whose
+    // preview is not staged does not pay PROPFIND + full-original SHA-256 only
+    // to be rejected by make(). Staged makers return false for photos this
+    // batch did not prepare; real encoders keep the default true.
+    virtual bool available(const std::string& src_path, std::string* reason) {
+        (void)src_path;
+        if (reason != nullptr) reason->clear();
+        return true;
+    }
 };
 
 struct SlimRemoteInfo {
@@ -91,6 +101,10 @@ class SlimRemote {
   public:
     virtual ~SlimRemote() = default;
     virtual bool head(const std::string& rel_path, SlimRemoteInfo* info, std::string* reason) = 0;
+    // Required before a real replacement if head() has no current digest.
+    virtual bool original_digest(const std::string&, int64_t, std::string*, std::string*) {
+        return false;
+    }
     // Downloads rel_path to dst_path (a fresh path), returning the byte count and
     // the digest the engine must compare against the ledger.
     virtual bool get(const std::string& rel_path, const std::string& dst_path, int64_t* written,
@@ -131,7 +145,7 @@ struct SlimItemView {
 
 struct SlimStats {
     bool enabled = false;
-    bool dry_run = true;
+    bool dry_run = false;
     std::string state = "idle";  // idle|running|done|cancelled|failed|disabled
     int scanned = 0;
     int candidates = 0;
@@ -194,7 +208,7 @@ int slim_restore_album(const SlimConfig& config, SlimRemote* remote,
 // true only when the file was actually replaced; reason is a short code.
 bool slim_preview_restore(const SlimConfig& config, SlimPreviewMaker* maker,
                           const std::string& abs_path, const std::string& rel, int64_t now_s,
-                          LedgerEntry* out, std::string* reason);
+                          LedgerEntry* out, std::string* reason, const std::string& expected_sha = {});
 
 // Reverse slim: land only the lightweight preview at the original path (EXIF and
 // directory preserved) and keep the entry marked SLIMMED, for every slimmed

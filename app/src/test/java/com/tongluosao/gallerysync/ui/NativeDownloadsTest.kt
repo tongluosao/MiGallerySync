@@ -104,7 +104,8 @@ class NativeDownloadsTest {
         assertEquals(2048L, view.speedBps)
         assertEquals(1, view.download.running)
         assertEquals(5, view.download.queued)
-        assertEquals(9, view.download.done)
+        // done + skipped：跳过项也算完成，否则总百分比会被跳过项拉低
+        assertEquals(13, view.download.done)
         assertEquals(3, view.download.failed)
         assertEquals(1, view.download.conflicts)
         assertTrue(view.canPause)
@@ -197,6 +198,61 @@ class NativeDownloadsTest {
             "http_500",
             NativeDownloads.reasonOf(NativeDownloads.Row("aa", "failed", 0, 1, 3, "http_500", 0))
         )
+        assertEquals(
+            "destination_conflict",
+            NativeDownloads.reasonOf(NativeDownloads.Row("aa", "conflict", 0, 1, 0, "destination_conflict", 0))
+        )
+        // 传输中/等待行上的旧 reason 是引擎未清掉的残留，不能刷成红字
+        assertNull(NativeDownloads.reasonOf(NativeDownloads.Row("aa", "active", 1, 2, 0, "transport", 0)))
+        assertNull(NativeDownloads.reasonOf(NativeDownloads.Row("aa", "uploading", 1, 2, 0, "server", 0)))
+        assertNull(NativeDownloads.reasonOf(NativeDownloads.Row("aa", "pending", 0, 2, 0, "io", 0)))
+        assertNull(NativeDownloads.reasonOf(NativeDownloads.Row("aa", "post_processing", 2, 2, 0, "io", 0)))
+    }
+
+    @Test
+    fun activeRowsHideQuarantinedAndOrderTransferringFirst() {
+        val rows = listOf(
+            NativeDownloads.Row("f1", "failed", 0, 100, 2, "io", 7),
+            NativeDownloads.Row("q1", "quarantined", 0, 100, 3, "content_mismatch", 8),
+            NativeDownloads.Row("p1", "pending", 0, 100, 0, "http_500", 6),
+            NativeDownloads.Row("c1", "conflict", 0, 100, 1, "destination_conflict", 5),
+            NativeDownloads.Row("a1", "active", 50, 100, 0, "transport", 1),
+            NativeDownloads.Row("u1", "uploading", 50, 100, 0, "server", 2),
+            NativeDownloads.Row("d1", "done", 100, 100, 0, null, 9),
+            NativeDownloads.Row("x1", "post_processing", 100, 100, 0, null, 10),
+            NativeDownloads.Row("s1", "skip", 0, 100, 0, null, 11)
+        )
+        val lane = NativeDownloads.LaneView(
+            lane = NativeDownloads.Lane.DOWNLOAD,
+            rows = rows,
+            running = 2,
+            queued = 2,
+            done = 2,
+            failed = 2,
+            conflicts = 1
+        )
+        // 已隔离/完成/跳过/后处理中都不进传输列表；进行中的排最前，等待其次，失败/冲突最后
+        assertEquals(
+            listOf("a1", "u1", "p1", "f1", "c1"),
+            lane.activeRows.map { it.pathHash }
+        )
+    }
+
+    @Test
+    fun waitingRowsPeekAndLazyLoadByPages() {
+        val rows = (0 until 20).map { i ->
+            if (i < 2) NativeDownloads.Row("a$i", "active", 1, 10, 0, null, i.toLong())
+            else NativeDownloads.Row("p$i", "pending", 0, 10, 0, null, i.toLong())
+        }
+        // 首屏 2 路真实进行中 + 3 条等待；剩余靠滚动每次 8 条追加
+        assertEquals(6, NativeDownloads.initialVisibleCount(rows))
+        assertEquals(6, NativeDownloads.visibleCount(rows.size, 6, 0))
+        assertEquals(14, NativeDownloads.visibleCount(rows.size, 6, 1))
+        assertEquals(20, NativeDownloads.visibleCount(rows.size, 6, 2))
+        assertEquals(20, NativeDownloads.visibleCount(rows.size, 6, 99))
+        assertEquals(0, NativeDownloads.initialVisibleCount(emptyList()))
+        // 行数少于初始露出数量时直接封顶，不越界
+        assertEquals(2, NativeDownloads.visibleCount(2, 5, 0))
     }
 
     @Test
@@ -218,8 +274,8 @@ class NativeDownloadsTest {
     @Test
     fun rowNameFallsBackToPathHashPrefix() {
         // v2.1：name 是 basename，直接显示；旧引擎没有 name 时回退 hash 前 8 位
-        val named = NativeDownloads.Row("aa11bb22cc", "active", 40, 100, 0, "", 0, "IMG_20260101_120000.HEIC")
-        assertEquals("IMG_20260101_120000.HEIC", named.displayName)
+        val named = NativeDownloads.Row("aa11bb22cc", "active", 40, 100, 0, "", 0, "IMG_20010101_010101.HEIC")
+        assertEquals("IMG_20010101_010101.HEIC", named.displayName)
         // 空白名字比 hash 更没信息：按缺省处理
         val blank = NativeDownloads.Row("aa11bb22cc", "active", 40, 100, 0, "", 0, "  ")
         assertEquals("aa11bb22", blank.displayName)
@@ -269,13 +325,15 @@ class NativeDownloadsTest {
         )
         assertEquals(1, withObject.upload.running)
         assertEquals(2, withObject.upload.queued)
-        assertEquals(3, withObject.upload.done)
+        // 3 done + 5 skipped：跳过项在展示层计入已完成
+        assertEquals(8, withObject.upload.done)
         assertEquals(4, withObject.upload.failed)
         assertEquals(400L, withObject.upload.bytesDone)
         assertEquals(1000L, withObject.upload.bytesTotal)
         assertEquals(2048L, withObject.upload.speedBps)
-        assertEquals(0.4, withObject.upload.fraction!!.toDouble(), 0.001)
-        assertEquals(40, withObject.upload.percent)
+        // 条数口径：(3+5 done) / (1 running + 2 queued + 8 done + 4 failed) = 8/15
+        assertEquals(8.0 / 15.0, withObject.upload.fraction!!.toDouble(), 0.001)
+        assertEquals(53, withObject.upload.percent)
 
         // 旧 v2 引擎只报 items[]：计数/字节从行里聚合，速度没有就是 0
         val legacy = NativeDownloads.of(
@@ -291,7 +349,30 @@ class NativeDownloadsTest {
         assertEquals(50L, legacy.upload.bytesDone)
         assertEquals(200L, legacy.upload.bytesTotal)
         assertEquals(0L, legacy.upload.speedBps)
+        // done 为 0 时条数口径 0，字节口径的 50/200 推动进度条。
         assertEquals(0.25, legacy.upload.fraction!!.toDouble(), 0.001)
+    }
+
+    @Test
+    fun completedHistoryDrivesLaneProgressDespiteResettingBytes() {
+        // 真实配置场景：队列有 10070 项、重启后 bytesDone 只有本次运行几 MB，
+        // bytesTotal 仍是 15 GB；条数口径 4649/10070 应让进度条走出 0%。
+        val lane = NativeDownloads.LaneView(
+            lane = NativeDownloads.Lane.DOWNLOAD,
+            rows = emptyList(),
+            running = 0,
+            queued = 5389,
+            done = 4649,
+            failed = 32,
+            conflicts = 0,
+            bytesDone = 54_000_000L,
+            bytesTotal = 15_000_000_000L
+        )
+        assertEquals(4649f / 10070f, lane.fraction!!, 0.001f)
+        assertEquals(46, lane.percent)
+        // 字节传播得更远时取字节进度（当前项仍在传，条数尚未完成）。
+        val moving = lane.copy(done = 0, queued = 1, failed = 0, bytesDone = 500, bytesTotal = 1000)
+        assertEquals(0.5f, moving.fraction!!, 0.001f)
     }
 
     @Test
@@ -343,5 +424,116 @@ class NativeDownloadsTest {
                 NativeDownloads.Row("01234567", "done", 1, 1, 1, "x", 0)
             )
         )
+    }
+
+    @Test
+    fun postProcessingRowsLeaveActiveListButStayInTotals() {
+        val rows = listOf(
+            NativeDownloads.Row("a1", "active", 50, 200, 0, null, 1),
+            NativeDownloads.Row("b2", "post_processing", 180, 200, 0, null, 2),
+            NativeDownloads.Row("c3", "done", 200, 200, 0, null, 3),
+            NativeDownloads.Row("d4", "skip", 0, 200, 0, null, 4),
+            NativeDownloads.Row("e5", "failed", 0, 200, 2, "io", 5)
+        )
+        val lane = NativeDownloads.LaneView(
+            lane = NativeDownloads.Lane.DOWNLOAD,
+            rows = rows,
+            running = 1,
+            queued = 0,
+            done = 2,
+            failed = 1,
+            conflicts = 0,
+            postProcessing = 1
+        )
+        // 活跃列表只留还在动的项：完成/跳过/后处理立刻摘掉，失败项留给人看原因
+        assertEquals(listOf("a1", "e5"), lane.activeRows.map { it.pathHash })
+        // 但总数仍包含后处理，百分比不能因此变小
+        assertEquals(5, lane.totalItems)
+        assertTrue(lane.busy)
+
+        val post = rows[1]
+        assertEquals(1.0, post.fraction!!.toDouble(), 0.001)
+        assertEquals(100, post.percent)
+        assertTrue(post.postProcessing)
+        assertFalse(post.transferring)
+
+        // 只剩后处理时汇总仍算忙，不能报“全部完成”
+        val onlyPost = NativeDownloads.LaneView(
+            lane = NativeDownloads.Lane.DOWNLOAD,
+            rows = listOf(rows[1]),
+            running = 0,
+            queued = 0,
+            done = 0,
+            failed = 0,
+            conflicts = 0,
+            postProcessing = 1
+        )
+        assertTrue(onlyPost.busy)
+        assertTrue(onlyPost.activeRows.isEmpty())
+        assertEquals(1, onlyPost.totalItems)
+    }
+
+    @Test
+    fun skippedRowsAreHiddenFromActiveListAndCountedAsDone() {
+        val view = NativeDownloads.of(
+            status(
+                items = listOf(
+                    item("upload", "aa11", "skip"),
+                    item("upload", "bb22", "skipped"),
+                    item("upload", "cc33", "uploading", bytes = 50)
+                )
+            )
+        )
+        assertEquals(listOf("cc33"), view.upload.activeRows.map { it.pathHash })
+        assertEquals(2, view.upload.done)
+        assertEquals(3, view.upload.totalItems)
+    }
+
+    @Test
+    fun thumbnailPathJoinsRelToPrimaryStorageAndRejectsUnsafeShapes() {
+        fun relOf(value: String?) = NativeDownloads.Row(
+            pathHash = "aa11",
+            state = "done",
+            bytes = 1,
+            size = 1,
+            attempts = 0,
+            reason = null,
+            updatedAt = 0,
+            name = "IMG_1.JPG",
+            rel = value
+        ).thumbnailPath
+        assertEquals(
+            "/storage/emulated/0/DCIM/Camera/IMG_1.JPG",
+            relOf("DCIM/Camera/IMG_1.JPG")
+        )
+        assertNull(relOf(null))
+        assertNull(relOf(""))
+        assertNull(relOf("   "))
+        assertNull(relOf("/DCIM/Camera/IMG_1.JPG"))
+        assertNull(relOf("DCIM/Camera/"))
+        assertNull(relOf("DCIM//Camera/IMG_1.JPG"))
+        assertNull(relOf("DCIM/./IMG_1.JPG"))
+        assertNull(relOf("DCIM/../IMG_1.JPG"))
+        assertNull(relOf("DCIM\\Camera\\IMG_1.JPG"))
+        assertNull(relOf("DCIM/Camera/IMG\u0001.JPG"))
+        // 超过 512 字节的路径直接丢弃，避免异常长的状态字段进解码器
+        assertNull(relOf("DCIM/" + "a".repeat(510)))
+        assertEquals("/storage/emulated/0/DCIM/Camera/IMG_1.JPG", relOf("DCIM/Camera/IMG_1.JPG"))
+    }
+
+    @Test
+    fun mediaKindsFollowExtension() {
+        fun row(name: String) = NativeDownloads.Row(
+            "aa11", "done", 1, 1, 0, null, 0, name, "DCIM/Camera/$name"
+        )
+        assertTrue(row("VID_1.MP4").video)
+        assertTrue(row("VID_2.mov").video)
+        assertFalse(row("VID_1.MP4").image)
+        assertTrue(row("IMG_1.JPG").image)
+        assertTrue(row("IMG_2.heic").image)
+        assertFalse(row("IMG_1.JPG").video)
+        assertFalse(row("notes.txt").video)
+        assertFalse(row("notes.txt").image)
+        assertEquals("/storage/emulated/0/DCIM/Camera/VID_1.MP4", row("VID_1.MP4").thumbnailPath)
     }
 }

@@ -37,7 +37,7 @@ public class DownloadQueueHostScanGateTest {
 
     @Test public void backslashSeparatedAndMixedCaseSlimPathsAreAlsoRejected() {
         assertFalse(DownloadQueue.hostScanAllowed(
-                "D:\\COD\\album\\.gallerysync-slim\\IMG_0001.heic"));
+                "C:\\example\\album\\.gallerysync-slim\\IMG_0001.heic"));
         assertFalse(DownloadQueue.hostScanAllowed(
                 "/storage/emulated/0/DCIM/Camera/.GallerySync-Slim/IMG_0001.HEIC"));
         assertFalse(DownloadQueue.hostScanAllowed(

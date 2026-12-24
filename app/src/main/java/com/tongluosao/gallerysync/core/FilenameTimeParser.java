@@ -50,14 +50,24 @@ public final class FilenameTimeParser {
     private FilenameTimeParser() {
     }
 
+    /** 白名单模式解析出的原始时间字段（不解释时区；侧车生成按秒精度解释墙钟）。 */
+    public static final class Fields {
+        public boolean epochMs;
+        public long ms;
+        public int year;
+        public int month;
+        public int day;
+        public int hour;
+        public int minute;
+        public int second;
+        public int millis;
+    }
+
     /**
-     * 解析文件名里的时间。
-     *
-     * @param fileName 文件名（可带路径；只取最后一段）
-     * @param zone     yyyyMMdd_HHmmss 按哪个时区解释；null 用默认时区
-     * @return 毫秒时间戳；没有可识别的时间戳、或解出的时间不在 2000..2100 之间时返回 null
+     * 按白名单解析文件名的原始时间字段，不解释时区、不校验日历、不检查 plausible。
+     * 供 mgs-meta/2 时间生成按 §4.7.4 解释（墙钟按设备时区 wallToEpoch，13 位毫秒为绝对时刻）。
      */
-    public static Long parse(String fileName, TimeZone zone) {
+    public static Fields parseFields(String fileName) {
         if (fileName == null || fileName.isEmpty()) {
             return null;
         }
@@ -68,55 +78,83 @@ public final class FilenameTimeParser {
                 return null;
             }
         }
-        TimeZone local = zone == null ? TimeZone.getDefault() : zone;
-
         Matcher android = ANDROID_SCREENSHOT.matcher(name);
         if (android.find()) {
-            return build(android.group(1), android.group(2), null, local);
+            return fields(android.group(1), android.group(2), null);
         }
         Matcher dash = DASH_SCREENSHOT.matcher(name);
         if (dash.find()) {
-            return buildDash(dash, local);
+            return fieldsDash(dash);
         }
         Matcher camera = CAMERA.matcher(name);
         if (camera.find()) {
-            return build(camera.group(1), camera.group(2), camera.group(3), local);
+            return fields(camera.group(1), camera.group(2), camera.group(3));
         }
         Matcher recorder = SCREEN_RECORDER.matcher(name);
         if (recorder.find()) {
-            return buildDash(recorder, local);
+            return fieldsDash(recorder);
         }
         Matcher epoch = EPOCH_MILLIS.matcher(name);
         if (epoch.find()) {
-            long ms = Long.parseLong(epoch.group(1));
-            return CaptureTimePriority.plausible(ms) ? ms : null;
+            Fields f = new Fields();
+            f.epochMs = true;
+            f.ms = Long.parseLong(epoch.group(1));
+            return f;
         }
         return null;
     }
 
-    /** yyyyMMdd + HHmmss + 可选 SSS。 */
-    private static Long build(String yyyymmdd, String hhmmss, String millis, TimeZone zone) {
+    /**
+     * 解析文件名里的时间。
+     *
+     * @param fileName 文件名（可带路径；只取最后一段）
+     * @param zone     yyyyMMdd_HHmmss 按哪个时区解释；null 用默认时区
+     * @return 毫秒时间戳；没有可识别的时间戳、或解出的时间不在 2000..2100 之间时返回 null
+     */
+    public static Long parse(String fileName, TimeZone zone) {
+        Fields f = parseFields(fileName);
+        if (f == null) {
+            return null;
+        }
+        if (f.epochMs) {
+            return CaptureTimePriority.plausible(f.ms) ? f.ms : null;
+        }
+        TimeZone local = zone == null ? TimeZone.getDefault() : zone;
         try {
-            int year = Integer.parseInt(yyyymmdd.substring(0, 4));
-            int month = Integer.parseInt(yyyymmdd.substring(4, 6));
-            int day = Integer.parseInt(yyyymmdd.substring(6, 8));
-            int hour = Integer.parseInt(hhmmss.substring(0, 2));
-            int minute = Integer.parseInt(hhmmss.substring(2, 4));
-            int second = Integer.parseInt(hhmmss.substring(4, 6));
-            int ms = millis == null ? 0 : Integer.parseInt(millis);
-            return checked(year, month, day, hour, minute, second, ms, zone);
+            return checked(f.year, f.month, f.day, f.hour, f.minute, f.second, f.millis, local);
         } catch (RuntimeException unreadable) {
             return null;
         }
     }
 
-    private static Long buildDash(Matcher matcher, TimeZone zone) {
+    /** yyyyMMdd + HHmmss + 可选 SSS。 */
+    private static Fields fields(String yyyymmdd, String hhmmss, String millis) {
         try {
-            int millis = matcher.group(7) == null ? 0 : Integer.parseInt(matcher.group(7));
-            return checked(Integer.parseInt(matcher.group(1)), Integer.parseInt(matcher.group(2)),
-                    Integer.parseInt(matcher.group(3)), Integer.parseInt(matcher.group(4)),
-                    Integer.parseInt(matcher.group(5)), Integer.parseInt(matcher.group(6)),
-                    millis, zone);
+            Fields f = new Fields();
+            f.year = Integer.parseInt(yyyymmdd.substring(0, 4));
+            f.month = Integer.parseInt(yyyymmdd.substring(4, 6));
+            f.day = Integer.parseInt(yyyymmdd.substring(6, 8));
+            f.hour = Integer.parseInt(hhmmss.substring(0, 2));
+            f.minute = Integer.parseInt(hhmmss.substring(2, 4));
+            f.second = Integer.parseInt(hhmmss.substring(4, 6));
+            f.millis = millis == null ? 0 : Integer.parseInt(millis);
+            return f;
+        } catch (RuntimeException unreadable) {
+            return null;
+        }
+    }
+
+    private static Fields fieldsDash(Matcher matcher) {
+        try {
+            Fields f = new Fields();
+            f.year = Integer.parseInt(matcher.group(1));
+            f.month = Integer.parseInt(matcher.group(2));
+            f.day = Integer.parseInt(matcher.group(3));
+            f.hour = Integer.parseInt(matcher.group(4));
+            f.minute = Integer.parseInt(matcher.group(5));
+            f.second = Integer.parseInt(matcher.group(6));
+            f.millis = matcher.group(7) == null ? 0 : Integer.parseInt(matcher.group(7));
+            return f;
         } catch (RuntimeException unreadable) {
             return null;
         }
