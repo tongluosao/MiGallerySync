@@ -115,7 +115,7 @@ class NativeStatusParserV2Test {
             """
             {"engine":"mgs-native","api":2,
              "items":[
-               {"dir":"upload","path_hash":"aa11","name":"IMG_20260101_120000.HEIC",
+               {"dir":"upload","path_hash":"aa11","name":"IMG_20010101_010101.HEIC",
                 "state":"uploading","size":100,"bytes":40,"attempts":0,"reason":"","updated_at":1765000100},
                {"dir":"download","path_hash":"bb22","name":"/sdcard/DCIM/Camera/VID_1.mp4",
                 "state":"active","size":200,"bytes":50,"attempts":1,"reason":"","updated_at":1765000200},
@@ -128,7 +128,7 @@ class NativeStatusParserV2Test {
                "items":[{"path_hash":"dd44","name":"P2.jpg","state":"done","size":10,"bytes":10}]}}
             """.trimIndent()
         )
-        assertEquals("IMG_20260101_120000.HEIC", parsed.items[0].name)
+        assertEquals("IMG_20010101_010101.HEIC", parsed.items[0].name)
         // 协议只给 basename；引擎万一带上了目录，解析层也只剩最后一段（路径不进 UI）
         assertEquals("VID_1.mp4", parsed.items[1].name)
         // 旧 v2.0 引擎没有 name：null，展示层回退 hash 前 8 位

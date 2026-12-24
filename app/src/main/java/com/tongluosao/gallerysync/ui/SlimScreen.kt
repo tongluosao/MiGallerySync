@@ -534,7 +534,7 @@ private fun statusTitle(state: SlimState): String = when (state.state) {
  * 中间省略。
  *
  * Compose 的 `overflow = TextOverflow.Ellipsis` 只会砍尾巴，而相册文件名是
- * `IMG_20260101_120000.heic` 这种"前面是时间、后面是扩展名"的形状，砍掉尾巴等于把
+ * `IMG_20010101_010101.heic` 这种"前面是时间、后面是扩展名"的形状，砍掉尾巴等于把
  * 唯一的线索砍掉，所以自己按字符数从中间截。
  */
 private fun middleEllipsis(text: String, max: Int = MAX_NAME_CHARS): String {

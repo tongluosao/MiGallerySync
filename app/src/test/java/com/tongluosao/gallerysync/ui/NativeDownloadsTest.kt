@@ -274,8 +274,8 @@ class NativeDownloadsTest {
     @Test
     fun rowNameFallsBackToPathHashPrefix() {
         // v2.1：name 是 basename，直接显示；旧引擎没有 name 时回退 hash 前 8 位
-        val named = NativeDownloads.Row("aa11bb22cc", "active", 40, 100, 0, "", 0, "IMG_20260101_120000.HEIC")
-        assertEquals("IMG_20260101_120000.HEIC", named.displayName)
+        val named = NativeDownloads.Row("aa11bb22cc", "active", 40, 100, 0, "", 0, "IMG_20010101_010101.HEIC")
+        assertEquals("IMG_20010101_010101.HEIC", named.displayName)
         // 空白名字比 hash 更没信息：按缺省处理
         val blank = NativeDownloads.Row("aa11bb22cc", "active", 40, 100, 0, "", 0, "  ")
         assertEquals("aa11bb22", blank.displayName)

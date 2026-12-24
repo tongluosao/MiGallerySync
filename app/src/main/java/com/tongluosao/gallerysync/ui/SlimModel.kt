@@ -108,7 +108,7 @@ data class SlimState(
  * 上报载荷（JSON）：
  * ```
  * {"v":1,"state":"running","total":40,"done":12,"failed":1,
- *  "saved":1331691520,"current":"IMG_20260101_120000.heic",
+ *  "saved":1331691520,"current":"IMG_20010101_010101.heic",
  *  "startedAt":1760000000000,"updatedAt":1760000000000}
  * ```
  * - 必填：`v`、`state`、`total`、`done`

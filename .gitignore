@@ -56,3 +56,14 @@ debug/
 *.db-shm
 *.dump
 *.dexdump
+
+# Local diagnostics, secrets and handover notes
+.secrets/
+.env
+.env.*
+!.env.example
+local.properties.*
+*.jks.bak
+*.key
+*.pfx
+/docs/HANDOVER*.md
