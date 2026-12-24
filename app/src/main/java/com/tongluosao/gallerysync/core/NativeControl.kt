@@ -11,6 +11,8 @@ enum class NativeControlAction(val wire: String) {
     PAUSE("pause"),
     RESUME("resume"),
     RETRY("retry"),
+    RETRY_UPLOAD("retry_upload"),
+    DISMISS_UPLOAD("dismiss_upload"),
     DOWNLOAD_NOW("download_now"),
 
     /** P2.8：跑一轮空间优化（受 slim.enabled 与 SAFE_LOCK 门控） */
@@ -163,6 +165,11 @@ object NativeControlRequest {
     ): String {
         val out = StringBuilder()
         out.append("{\"action\":\"").append(action.wire).append('"')
+        // Never silently turn a malformed single-item request into a batch operation.
+        if (pathHash != null && (action == NativeControlAction.RETRY_UPLOAD ||
+                action == NativeControlAction.DISMISS_UPLOAD)) {
+            require(pathHash.length == 64 && HASH_SHAPE.matches(pathHash))
+        }
         if (pathHash != null && HASH_SHAPE.matches(pathHash)) {
             out.append(",\"").append(PATH_HASH_FIELD).append("\":\"").append(pathHash).append('"')
         }

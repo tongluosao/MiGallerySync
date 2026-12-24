@@ -612,6 +612,9 @@ std::atomic<bool> g_scan_cancel{false};
 // t11: upload self-drive thread (owns the serial scan+queue rounds). Process
 // lifetime; never detached, and UploadSelfDrive::stop() joins when asked.
 std::mutex g_upload_self_drive_mu;
+std::mutex g_failure_mu;
+mgs::FailureAction g_failure_action = mgs::FailureAction::None;
+std::map<std::string, mgs::FailureAction> g_failure_items;
 mgs::UploadSelfDrive* g_upload_self_drive = nullptr;
 
 // Optional WebDAV quota probe for /status (M4): one PROPFIND, then a refresh
@@ -887,7 +890,14 @@ void start_scanner_if_enabled() {
         return mgs::upload_self_drive_gate(g_guard, g_guard_ready, wifi && wifi->wifi_up());
     };
     hooks.run_round = [round_config, round_hooks, mi_guard]() {
-        return mgs::run_upload_round(round_config, round_hooks, &g_scan_cancel);
+        auto next = round_config;
+        {
+            std::lock_guard<std::mutex> lock(g_failure_mu);
+            next.queue.failures = g_failure_action;
+            g_failure_action = mgs::FailureAction::None;
+            next.queue.failure_items.swap(g_failure_items);
+        }
+        return mgs::run_upload_round(next, round_hooks, &g_scan_cancel);
     };
     hooks.cancelled = [] { return g_scan_cancel.load(); };
     hooks.log = emit_self_drive;
@@ -918,7 +928,7 @@ void start_scanner_if_enabled() {
 //   and the P0.0 byte check both pass. Nothing downloads: events are log lines
 //   and /status counters, and P1b consumes them later.
 //   P1c watches gallery_sub.db-wal, reads DeleteRecord and records delete
-//   decisions in trash_plan.jsonl (0600); there is no mover in this phase.
+//   decisions in trash_plan.jsonl (0600). Verified backups can move to trash.
 // Wakes the P1b queue without owning it: the service may already be gone when a
 // late P1a callback lands, and copying the shared_ptr under the lock keeps that
 // safe. False means no service was listening, so the caller must not treat the
@@ -2594,6 +2604,26 @@ mgs::preview::PreviewMirror* preview_mirror_instance() {
 // shared_ptr copy: the service's own lock is taken after it is released, so a
 // long download cycle can never block /status.
 bool control_dispatch(const mgs::ControlRequest& request, std::string* reason) {
+    if (request.action == "retry_upload" || request.action == "dismiss_upload") {
+        std::lock_guard<std::mutex> lock(g_upload_self_drive_mu);
+        if (!g_upload_self_drive || !g_upload_self_drive->running()) {
+            if (reason) *reason = "upload_unavailable";
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> pending(g_failure_mu);
+            const auto action = request.action == "retry_upload" ? mgs::FailureAction::Retry
+                                                                  : mgs::FailureAction::Dismiss;
+            if (request.path_hash.empty()) {
+                g_failure_items.clear();
+                g_failure_action = action;
+            } else {
+                g_failure_items[request.path_hash] = action;
+            }
+        }
+        g_upload_self_drive->request_round();
+        return true;
+    }
     // P2.8 slim verbs do not need the download service.
     if (request.action == "slim_now" || request.action == "restore_original") {
         return slim_run_job(request.action, request.path, reason);
@@ -2742,7 +2772,7 @@ void start_meta_backfill_if_enabled() {
 
 void start_p1ac_if_enabled() {
     if (!g_guard_ready) return;
-    // Read-only watchers, but they still write trash_plan.jsonl: keep them out
+    // P1c can move remote files. Keep both watchers out
     // of a safe-locked / post-crash session.
     if (g_guard.safe_lock || g_guard.crash_flag) {
         // Both watchers are skipped here, so both say so: a parse of

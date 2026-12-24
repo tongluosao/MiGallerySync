@@ -16,7 +16,7 @@ data class EngineConfig(
     /** P1b：下载队列总开关（download.enabled）；默认关，打开后才会建队列 */
     val downloadEnabled: Boolean = false,
     // dry_run 不再作为界面开关暴露；写回时固定为 false（默认关闭演练）。
-    /** P1c：删除观察（trash.watch）；本阶段只写计划，不搬文件 */
+    /** P1c：删除同步（trash.watch），仅处理启用后的记录 */
     val trashWatch: Boolean = false,
     /** 扫描：是否启用本地扫描（scan.enabled） */
     val scanEnabled: Boolean = false,
@@ -36,7 +36,14 @@ data class EngineConfig(
         val out = LinkedHashMap<String, Any?>(document?.size?.plus(4) ?: 8)
         document?.let { out.putAll(it) }
         out[SECTION_EVENTS] = mergeSection(eventsSection(), document?.get(SECTION_EVENTS))
-        out[SECTION_TRASH] = mergeSection(trashSection(), document?.get(SECTION_TRASH))
+        val trash = mergeSection(trashSection(), document?.get(SECTION_TRASH))
+        if (!trashWatch) {
+            trash.remove("since_ms")
+        } else if (!fromDocument(document).trashWatch || ((trash["since_ms"] as? Number)?.toLong() ?: 0L) <= 0L) {
+            trash["since_ms"] = System.currentTimeMillis()
+        }
+        if (trashWatch) trash.putIfAbsent("dry_run", false)
+        out[SECTION_TRASH] = trash
         out[SECTION_DOWNLOAD] = mergeSection(downloadSection(), document?.get(SECTION_DOWNLOAD))
         out[SECTION_SCAN] = mergeSection(scanSection(), document?.get(SECTION_SCAN))
         val slim = mergeSection(slimSection(), document?.get(SECTION_SLIM))

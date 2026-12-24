@@ -1,5 +1,35 @@
 package com.tongluosao.gallerysync.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.requiredWidth
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -144,6 +174,8 @@ internal fun NativeLaneSummaryCard(
 /** 左侧那一段：有活报总速度，干完了报"全部完成"，不挂一个 0 B/s */
 @Composable
 private fun laneSpeedText(lane: NativeDownloads.LaneView, speedBps: Long): String {
+    if (!lane.busy && lane.unresolved > 0)
+        return stringResource(R.string.progress_needs_attention, lane.unresolved)
     return if (!lane.busy && lane.totalItems > 0) {
         stringResource(R.string.progress_all_done)
     } else {
@@ -271,12 +303,155 @@ private fun NativeStateBadge(state: String?) {
     }
 }
 
+internal class UploadItemActions(val send: (NativeControlAction, String) -> Unit) {
+    var selected by mutableStateOf<String?>(null)
+    var actionBounds = Rect.Zero
+    private var origin = Offset.Zero
+
+    fun updateOrigin(position: Offset) { origin = position }
+
+    fun dismissOutside(position: Offset) {
+        if (selected != null && !actionBounds.contains(origin + position)) selected = null
+    }
+}
+
+internal fun Modifier.dismissUploadActionsOutside(actions: UploadItemActions): Modifier =
+    onGloballyPositioned { actions.updateOrigin(it.positionInRoot()) }
+        .pointerInput(actions) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                actions.dismissOutside(down.position)
+            }
+        }
+
+@Composable
+internal fun UploadFailureRow(
+    row: NativeDownloads.Row,
+    actions: UploadItemActions,
+    modifier: Modifier = Modifier
+) {
+    val key = row.pathHash
+    val open = actions.selected == key
+    val haptic = LocalHapticFeedback.current
+    val label = stringResource(R.string.upload_item_actions)
+    val width = with(LocalDensity.current) { 136.dp.toPx() }
+    var drag by remember(key) { mutableFloatStateOf(Float.NaN) }
+    // Track the finger directly. On release, settle from its last position.
+    val animated by animateFloatAsState(
+        targetValue = if (!drag.isNaN()) drag else if (open) 1f else 0f,
+        animationSpec = if (drag.isNaN()) spring(dampingRatio = 1f, stiffness = 500f) else snap(),
+        label = "uploadActions"
+    )
+    val reveal = animated.coerceIn(0f, 1f)
+    val show = {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        actions.selected = key
+    }
+    fun submit(action: NativeControlAction) {
+        if (actions.selected != key) return
+        actions.selected = null
+        actions.send(action, key)
+    }
+    Card(
+        modifier = modifier.fillMaxWidth().padding(horizontal = ScreenMargin)
+            .onGloballyPositioned { if (actions.selected == key) actions.actionBounds = it.boundsInRoot() }
+            .semantics { onLongClick(label) { show(); true } }
+            .pointerInput(key) {
+                detectTapGestures(
+                    onLongPress = { show() },
+                    onTap = { actions.selected = null }
+                )
+            }
+            .pointerInput(key, width) {
+                detectHorizontalDragGestures(
+                    onDragStart = { drag = if (actions.selected == key) 1f else 0f },
+                    onDragEnd = {
+                        actions.selected = if (drag > 0.34f) key else null
+                        drag = Float.NaN
+                    },
+                    onDragCancel = { drag = Float.NaN }
+                ) { change, delta ->
+                    change.consume()
+                    drag = (drag - delta / width).coerceIn(0f, 1f)
+                }
+            },
+        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 60.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.width(60.dp * (1f - reveal)).graphicsLayer { alpha = 1f - reveal; clip = true }) {
+                RowThumbnail(row.thumbnailPath, row.video, true)
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(row.displayName, modifier = Modifier.weight(1f), style = MiuixTheme.textStyles.body2,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (reveal < 0.1f) NativeStateBadge(row.state)
+                }
+                Text(
+                    listOfNotNull(row.uploadFolder, NativeStatusFormat.bytes(row.size)).joinToString(" · "),
+                    style = MiuixTheme.textStyles.footnote2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+                NativeDownloads.reasonOf(row)?.let {
+                    val reason = if (it == "remote_conflict" && reveal > 0.1f) {
+                        stringResource(R.string.upload_conflict_short)
+                    } else reasonText(it)
+                    Text(reason, style = MiuixTheme.textStyles.footnote2,
+                        color = MiuixTheme.colorScheme.error, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (reveal > 0f) {
+                Box(Modifier.width(136.dp * reveal).graphicsLayer { alpha = reveal; clip = true }) {
+                    Row(Modifier.requiredWidth(136.dp).padding(start = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(text = stringResource(R.string.upload_ignore_one),
+                            modifier = Modifier.weight(1f), minWidth = 0.dp,
+                            insideMargin = PaddingValues(horizontal = 2.dp, vertical = 12.dp),
+                            onClick = { submit(NativeControlAction.DISMISS_UPLOAD) })
+                        TextButton(text = stringResource(R.string.native_engine_retry),
+                            modifier = Modifier.weight(1f), minWidth = 0.dp,
+                            colors = ButtonDefaults.textButtonColorsPrimary(),
+                            insideMargin = PaddingValues(horizontal = 2.dp, vertical = 12.dp),
+                            onClick = { submit(NativeControlAction.RETRY_UPLOAD) })
+                    }
+                }
+            }
+        }
+    }
+}
+
 /**
  * 下载车道的控制按钮组：暂停/恢复 + 重试失败项 + 立即下载。
  *
  * <p>按钮是否可点由 [NativeDownloads.View] 决定，这里不再二次判断 ——
  * 判断逻辑是纯函数，单测覆盖得到，渲染层只负责画。
  */
+@Composable
+internal fun UploadFailureActions(
+    control: NativeControlModel.UiState,
+    send: (NativeControlAction, String?) -> Unit
+) {
+    val enabled = control.busy == null
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ControlButton(stringResource(R.string.native_dl_btn_retry), enabled) {
+            send(NativeControlAction.RETRY_UPLOAD, null)
+        }
+        ControlButton(stringResource(R.string.upload_ignore), enabled) {
+            send(NativeControlAction.DISMISS_UPLOAD, null)
+        }
+    }
+    Text(stringResource(R.string.upload_gesture_hint), style = MiuixTheme.textStyles.footnote1,
+        color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+    if (control.lastAction == NativeControlAction.RETRY_UPLOAD ||
+        control.lastAction == NativeControlAction.DISMISS_UPLOAD) {
+        control.lastReason?.let {
+            Text(stringResource(R.string.native_dl_control_failed, it),
+                style = MiuixTheme.textStyles.footnote1, color = MiuixTheme.colorScheme.error)
+        }
+    }
+}
+
 @Composable
 internal fun NativeLaneActions(
     view: NativeDownloads.View,
@@ -299,6 +474,8 @@ internal fun NativeLaneActions(
         )
     }
     ControlButtons(view, controlState, onControl)
+    if (controlState.lastAction == NativeControlAction.RETRY_UPLOAD ||
+        controlState.lastAction == NativeControlAction.DISMISS_UPLOAD) return
     controlState.lastReason?.let {
         Text(
             text = stringResource(R.string.native_dl_control_failed, it),
@@ -326,7 +503,8 @@ private fun controlActionLabel(action: NativeControlAction): String {
     val res = when (action) {
         NativeControlAction.PAUSE -> R.string.native_dl_btn_pause
         NativeControlAction.RESUME -> R.string.native_dl_btn_resume
-        NativeControlAction.RETRY -> R.string.native_dl_btn_retry
+        NativeControlAction.RETRY, NativeControlAction.RETRY_UPLOAD -> R.string.native_dl_btn_retry
+        NativeControlAction.DISMISS_UPLOAD -> R.string.upload_ignore
         NativeControlAction.DOWNLOAD_NOW -> R.string.native_dl_btn_now
         else -> null
     }
@@ -562,6 +740,7 @@ private fun stateColor(state: String?): Color = when (state) {
 @Composable
 private fun reasonText(reason: String): String {
     val res = when (reason) {
+        "remote_conflict" -> R.string.upload_conflict
         "probe_missing" -> R.string.native_dl_reason_probe_missing
         "not_found" -> R.string.native_dl_reason_not_found
         "transport" -> R.string.native_dl_reason_transport

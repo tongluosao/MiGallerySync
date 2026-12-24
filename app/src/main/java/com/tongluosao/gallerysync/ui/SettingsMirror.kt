@@ -181,6 +181,11 @@ object SettingsMirror {
 
         // P1c：删除观察 + 远端 MOVE 进回收站。dry_run 不再作为用户开关，固定落 false。
         val trash = LinkedHashMap<String, Any?>(sectionOf(out, SECTION_TRASH))
+        if (!snapshot.trashSync) {
+            trash.remove("since_ms")
+        } else if (trash[KEY_WATCH] != true || (trash["since_ms"] as? Number)?.toLong()?.let { it > 0 } != true) {
+            trash["since_ms"] = System.currentTimeMillis()
+        }
         trash[KEY_WATCH] = snapshot.trashSync
         trash[KEY_DRY_RUN] = false
         out[SECTION_TRASH] = trash

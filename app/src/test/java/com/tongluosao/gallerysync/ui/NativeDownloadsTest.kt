@@ -13,6 +13,28 @@ import org.junit.Test
  */
 class NativeDownloadsTest {
 
+    @Test fun onlyFailedUploadsWithFullIdentifierOfferItemActions() {
+        val row = NativeDownloads.Row("a".repeat(64), "failed", 0, 10, 1, null, null)
+        val upload = NativeDownloads.Lane.UPLOAD
+        assertTrue(NativeDownloads.canManageUpload(upload, row))
+        assertEquals("DCIM/Other", row.copy(rel = "DCIM/Other/A.jpg").uploadFolder)
+        assertNull(row.copy(rel = "/private/A.jpg").uploadFolder)
+        assertNull(row.copy(rel = "../A.jpg").uploadFolder)
+        assertFalse(NativeDownloads.canManageUpload(NativeDownloads.Lane.DOWNLOAD, row))
+        assertFalse(NativeDownloads.canManageUpload(upload, row.copy(state = "uploading")))
+        assertFalse(NativeDownloads.canManageUpload(upload, row.copy(pathHash = "abcd1234")))
+    }
+
+    @Test fun failedUploadsKeepSummaryIncompleteEvenWhenBytesAreDone() {
+        val view = NativeDownloads.LaneView(
+            NativeDownloads.Lane.UPLOAD, emptyList(), 0, 0, 2035, 2, 0, 100L, 100L
+        )
+        assertEquals(2037, view.totalItems)
+        assertEquals(2, view.unresolved)
+        assertEquals(99, view.percent)
+        assertEquals(100, view.copy(failed = 0).percent)
+    }
+
     private fun item(
         dir: String,
         hash: String,

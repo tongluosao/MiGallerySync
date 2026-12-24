@@ -1124,7 +1124,7 @@ namespace {
 bool control_action_allowed(const std::string& action) {
     return action == "pause" || action == "resume" || action == "retry" ||
            action == "download_now" || action == "slim_now" || action == "restore_original" ||
-           action == "meta_backfill";
+           action == "meta_backfill" || action == "retry_upload" || action == "dismiss_upload";
 }
 
 // Absolute media path for restore_original: no relative segments, no doubled
@@ -1202,7 +1202,10 @@ std::string handle_control_request(const std::string& raw, const HttpRequest& re
         }
         control.path_hash = hash->str;
     }
-    if (control.action != "retry" && !control.path_hash.empty()) {
+    if (control.action == "retry_upload" || control.action == "dismiss_upload") {
+        if (hash && control.path_hash.size() != 64)
+            return reject("bad_path_hash", "invalid_upload_target", 400);
+    } else if (control.action != "retry" && !control.path_hash.empty()) {
         return reject("bad_path_hash", "path_hash_without_retry", 400);
     }
     const json::Value* path = root.find("path");

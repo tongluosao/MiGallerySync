@@ -1,5 +1,7 @@
 package com.tongluosao.gallerysync.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -159,9 +161,17 @@ fun ProgressContent(
     val (uploadWeight, downloadWeight) =
         ProgressSections.blockWeights(uploadTaskCount, downloadTaskCount)
     val direction = LocalLayoutDirection.current
+    val currentSend by rememberUpdatedState(onControl)
+    val itemActions = remember { UploadItemActions { action, key -> currentSend(action, key) } }
+    BackHandler(enabled = itemActions.selected != null) { itemActions.selected = null }
+    LaunchedEffect(uploadLane?.rows, controlState.busy) {
+        val selected = itemActions.selected ?: return@LaunchedEffect
+        if (controlState.busy != null || uploadLane?.rows?.none {
+                it.pathHash == selected && NativeDownloads.canManageUpload(uploadLane.lane, it)
+            } != false) itemActions.selected = null
+    }
     Column(
-        modifier = Modifier
-            .fillMaxSize()
+        modifier = Modifier.fillMaxSize().dismissUploadActionsOutside(itemActions)
             .padding(
                 start = innerPadding.calculateStartPadding(direction),
                 end = innerPadding.calculateEndPadding(direction),
@@ -221,6 +231,10 @@ fun ProgressContent(
             },
             modifier = if (uploadWeight > 0f) Modifier.weight(uploadWeight) else Modifier,
             nativeLane = uploadLane,
+            onUploadItem = if (controlState.busy == null) itemActions else null,
+            nativeActions = if (uploadLane != null && !uploadLane.busy && uploadLane.failed > 0) {
+                { UploadFailureActions(controlState, onControl) }
+            } else null,
             nativeSubtitle = stringResource(R.string.progress_upload_subtitle)
         )
         ProgressBlock(
@@ -281,6 +295,7 @@ private fun ProgressBlock(
     footerNote: String?,
     modifier: Modifier = Modifier,
     nativeLane: NativeDownloads.LaneView? = null,
+    onUploadItem: UploadItemActions? = null,
     /** 原生车道卡的小字说明（由页面传资源文案） */
     nativeSubtitle: String? = null,
     /** 汇总卡里的额外控件（下载车道的暂停/恢复/重试/立即下载） */
@@ -292,6 +307,7 @@ private fun ProgressBlock(
                 lane = nativeLane,
                 emptyText = emptyText,
                 actions = nativeActions,
+                onUploadItem = onUploadItem,
                 title = title,
                 subtitle = nativeSubtitle
             )
@@ -374,7 +390,8 @@ private fun ColumnScope.NativeBlock(
     emptyText: String,
     title: String? = null,
     subtitle: String? = null,
-    actions: (@Composable () -> Unit)? = null
+    actions: (@Composable () -> Unit)? = null,
+    onUploadItem: UploadItemActions? = null
 ) {
     val rows = lane.activeRows
     var extraPages by rememberSaveable(lane.lane.name) { mutableIntStateOf(0) }
@@ -391,6 +408,7 @@ private fun ColumnScope.NativeBlock(
     // 等待项挤在页面里"的老问题。数据重排本身不能算成用户滚动。
     LaunchedEffect(listState, dragging) {
         if (!dragging) return@LaunchedEffect
+        onUploadItem?.selected = null
         snapshotFlow {
             listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0
         }.collect { moved ->
@@ -444,10 +462,11 @@ private fun ColumnScope.NativeBlock(
             // 稳定 key：进度/状态刷新不重建行，避免列表锚点漂移与动画遮挡。
             key = { it.pathHash }
         ) { row ->
-            NativeTransferRow(
-                row = row,
-                modifier = Modifier.animateItem()
-            )
+            if (onUploadItem != null && NativeDownloads.canManageUpload(lane.lane, row)) {
+                UploadFailureRow(row, onUploadItem, Modifier.animateItem())
+            } else {
+                NativeTransferRow(row = row, modifier = Modifier.animateItem())
+            }
         }
         if (visibleCount < rows.size) {
             item(key = "load_more") {

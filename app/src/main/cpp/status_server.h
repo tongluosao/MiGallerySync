@@ -4,9 +4,9 @@
 // write route is POST /control, which requires a loopback peer AND the token
 // file written at startup (<data_dir>/control.token, 0600). The transport is
 // injectable (ServerSocket) and the HTTP/JSON layer is pure, so host tests
-// exercise every route without a socket. No path, credential or URL ever
-// reaches a response: items are identified by the first 8 hex chars of
-// SHA-256(relative path). Nothing in a response echoes the control token.
+// exercise every route without a socket. Upload targets use the complete
+// SHA-256 of the relative path. Download targets retain their short IDs.
+// Nothing in a response echoes the control token.
 //
 // v2 is additive: every v1 key keeps its name and meaning, so a v1 reader
 // still parses the payload; it sees api=2 and ignores the new items[] object.
@@ -119,7 +119,7 @@ struct RestoreStatus {
 };
 
 struct QueueItemStatus {
-    std::string path_hash;  // SHA-256(relative path) first 8 hex chars
+    std::string path_hash;  // SHA-256(relative path), full for uploads
     std::string state;      // pending|uploading|done|failed|retry
     std::string name;       // basename only; "" when the engine has none
     // t2: POSIX relative path below storage_root (loopback /status only, for
@@ -138,7 +138,7 @@ struct QueueItemStatus {
 // dir distinguishes the two lanes for the App's two-column progress page.
 struct TransferItemStatus {
     std::string dir;        // "upload" | "download"
-    std::string path_hash;  // SHA-256(relative path) first 8 hex chars
+    std::string path_hash;  // SHA-256(relative path), full for uploads
     // t2: POSIX relative path below storage_root; serialized ONLY when the
     // loopback /status caller asked for it and status_rel_ok() accepts it.
     // Never part of logs, journals or snapshots.
@@ -342,8 +342,8 @@ bool status_rel_ok(const std::string& rel);
 // retry the matching download item. slim_now starts one optimisation pass;
 // restore_original needs an absolute media path (and nothing else does).
 struct ControlRequest {
-    std::string action;  // pause|resume|retry|download_now|slim_now|restore_original
-    std::string path_hash;  // optional, retry only (8 lowercase hex chars)
+    std::string action;  // validated by control_action_allowed
+    std::string path_hash;  // optional for retry and upload actions, 64 hex chars for uploads
     // Absolute device path for restore_original only. Never echoed back: the
     // /status slim block reports the path hash, not the path.
     std::string path;

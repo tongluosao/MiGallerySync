@@ -77,17 +77,20 @@ class CvUploadSelfDriveClock final : public UploadSelfDriveClock {
         if (stop.load()) return true;
         const int64_t wait_ms = ms > 0 ? ms : 0;
         cv_.wait_for(lock, std::chrono::milliseconds(wait_ms),
-                     [&stop] { return stop.load(); });
+                     [this, &stop] { return stop.load() || requested_; });
+        requested_ = false;
         return stop.load();
     }
     void wake() override {
         std::lock_guard<std::mutex> lock(mu_);
+        requested_ = true;
         cv_.notify_all();
     }
 
   private:
     std::mutex mu_;
     std::condition_variable cv_;
+    bool requested_ = false;
 };
 
 }  // namespace
@@ -253,7 +256,8 @@ UploadRoundStats run_upload_round(const UploadRoundConfig& config, const UploadR
                                         static_cast<int64_t>(time(nullptr)) * 1000;
                                 for (const mgs::QueueItemView& view : q->session_items()) {
                                     mgs::QueueItemStatus item;
-                                    item.path_hash = mgs::path_hash8(view.path);
+                                    item.path_hash = dav::Sha256::hex_of(
+                                            view.path.data(), view.path.size());
                                     switch (view.state) {
                                         case mgs::ItemState::Pending:
                                             item.state = view.retry_at_ms > now_ms ? "retry"

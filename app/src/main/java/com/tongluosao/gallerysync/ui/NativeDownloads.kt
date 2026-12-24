@@ -106,6 +106,10 @@ object NativeDownloads {
         /** 下载项本地已落盘、可解码缩略图时才给出（不检查权限，由解码器兜底失败） */
         val thumbnailPath: String?
             get() = localPathOf(rel)
+
+        val uploadFolder: String?
+            get() = rel?.takeIf { localPathOf(it) != null }
+                ?.substringBeforeLast('/', "")?.ifBlank { null }
     }
 
     /**
@@ -237,8 +241,9 @@ object NativeDownloads {
                 }
             }
 
+        val unresolved: Int get() = failed.coerceAtLeast(0) + conflicts.coerceAtLeast(0)
         val percent: Int
-            get() = fraction?.let { (it * 100f).toInt().coerceIn(0, 100) } ?: 0
+            get() = fraction?.let { (it * 100f).toInt().coerceIn(0, if (unresolved > 0) 99 else 100) } ?: 0
 
         /** 还有活没干完（决定汇总卡片报速度还是"全部完成"）：后处理也算没干完 */
         val busy: Boolean
@@ -419,7 +424,12 @@ object NativeDownloads {
         return reason
     }
 
-    /** 该行是否可以单独重试（只有下载车道有 path_hash 重试语义） */
+    private val uploadTarget = Regex("[0-9a-f]{64}")
+
+    fun canManageUpload(lane: Lane, row: Row): Boolean =
+        lane == Lane.UPLOAD && row.state == "failed" && uploadTarget.matches(row.pathHash)
+
+    /** 下载队列单项重试也支持旧版短标识。 */
     fun retryable(lane: Lane, row: Row): Boolean =
         lane == Lane.DOWNLOAD && row.pathHash.length in 8..64 &&
             (row.state == "failed" || row.state == "pending" || row.state == "conflict")

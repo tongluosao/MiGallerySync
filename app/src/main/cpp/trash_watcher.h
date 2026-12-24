@@ -63,21 +63,25 @@ bool build_cloud_row_query(std::string* sql);
 
 struct TrashRecord {
     int64_t id = 0;
-    int64_t timestamp = 0;
+    int64_t timestamp = 0;  // epoch seconds
     std::string file_path;
     std::string tag;
     int reason = -1;
     bool is_thumbnail = false;
     std::string sha1;  // filled from gallery.db when available
+    int64_t deleted_ms = 0;
 };
 
 bool parse_delete_record_row(const SqliteRow& row, TrashRecord* out);
 bool parse_trash_sync_tag_row(const SqliteRow& row, std::string* account, std::string* sync_tag,
                               bool* has_sync_tag);
 
+bool trash_record_eligible(const TrashRecord& record, int64_t since_ms, int64_t now_s);
+
 // New DeleteRecord rows only.
 class TrashLedger {
   public:
+    bool contains(const TrashRecord& record) const;
     bool ingest(const TrashRecord& record);  // false = already known
     size_t size() const { return ids_.size() + keys_.size(); }
     void clear();
@@ -179,8 +183,7 @@ class TrashPlanner {
 //
 // OS1 TrashQueue parity, now with an actual remote move:
 //   * gate: trash.watch && !trash.dry_run && no SAFE_LOCK (fail closed),
-//   * retention: only a remote copy whose local delete is at least 30 days old
-//     is moved, so the album's own recycle window finishes first,
+//   * retention: process new deletes immediately and expire stale requests,
 //   * budget: at most kTrashMaxPlansPerRound moves per round,
 //   * target: <root>_trash/<rel> (same account, same host),
 //   * ledger: every attempt appends "result":"moved" / "result":"failed" to
@@ -264,9 +267,9 @@ class TrashMover {
     int64_t skipped_ = 0;
 };
 
-// trash.dry_run from <data_dir>/config.json. Default off: an absent or
-// mistyped key reads as dry_run=false, matching guard.cpp's parser.
-bool p1c_read_dry_run(const char* data_dir);
+// A missing opt-in or a changed destination blocks writes until the next startup.
+struct TrashConfig;
+bool p1c_read_dry_run(const char* data_dir, const TrashConfig* expected = nullptr);
 
 // --- configuration and device glue -----------------------------------------
 
@@ -280,12 +283,12 @@ struct TrashConfig {
     bool dry_run = false;
     int debounce_ms = 300;
     int poll_ms = 60000;
-    int max_rows = 200;
-    // P0.0: DeleteRecord.reason=13 / tag=MediaScanner in the baseline; kept for
-    // logging only, never used as a filter (a new tag must not silence P1c).
+    int max_rows = 1000;
+    int64_t since_ms = 0;
+    int64_t recheck_id = 0;
+    bool wifi_only = true;
     std::string sub_db_path;
     std::string gallery_db_path;
-    std::string journal_path;
     // WebDAV target of the real mover (webdav.* in config.json). webdav_pass is
     // never logged; only dav::redact_url/mask_secret output would carry it.
     std::string webdav_url;

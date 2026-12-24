@@ -16,6 +16,17 @@ import org.junit.Test
  */
 class SettingsMirrorTest {
 
+    @Test fun trashOnlyProcessesDeletesSinceOptIn() {
+        val on = snapshot(trashSync = true)
+        val enabled = SettingsMirror.merge(existing, on)
+        val timestamp = (enabled["trash"] as Map<*, *>)["since_ms"] as Long
+        assertTrue(timestamp > 0)
+        val saved = SettingsMirror.merge(enabled, on)
+        assertEquals(timestamp, (saved["trash"] as Map<*, *>)["since_ms"])
+        val disabled = SettingsMirror.merge(saved, snapshot(trashSync = false))
+        assertNull((disabled["trash"] as Map<*, *>)["since_ms"])
+    }
+
     private val existing: Map<String, Any?> = linkedMapOf(
         "version" to 1L,
         "mode" to "read_only",
