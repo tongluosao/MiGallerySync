@@ -26,6 +26,27 @@ class NativeSetupTest {
     private val io = Dispatchers.Unconfined
     private val server = SettingsMirror.Snapshot(baseUrl = "https://dav.example", username = "a")
 
+    @Test fun temporaryLoggingDoesNotStartBackupOrExtendOnReload() {
+        val mirror = NativeMirrorModel(store, io, CoroutineScope(io))
+        val until = System.currentTimeMillis() + 1800000L
+        mirror.load()
+        mirror.setVerboseUntil(0)
+        assertEquals(0, shell.writes)
+        mirror.setVerboseUntil(until)
+        assertEquals(until, mirror.verboseUntil)
+        assertEquals("read_only", mirror.document?.get("mode"))
+        assertFalse(MediaBackupPolicy.enabled(mirror.document))
+        mirror.saveServer(server)
+        mirror.load(server)
+        assertEquals(until, mirror.verboseUntil)
+        assertFalse(MediaBackupPolicy.enabled(mirror.document))
+        mirror.sync(server.copy(backupEnabled = true), backupChanged = true)
+        mirror.setVerboseUntil(0)
+        assertEquals(0L, mirror.verboseUntil)
+        assertTrue(MediaBackupPolicy.enabled(mirror.document))
+        mirror.close()
+    }
+
     @Test fun bootAndServerEditAreIdempotent() {
         val mirror = NativeMirrorModel(store, io, CoroutineScope(io))
         mirror.load(SettingsMirror.Snapshot())

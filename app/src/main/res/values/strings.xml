@@ -100,7 +100,8 @@
     <string name="label_p3_video">视频探针</string>
     <string name="summary_p3_video">探测视频播放链路，只读不改</string>
     <string name="label_verbose_log">详细日志</string>
-    <string name="summary_verbose_log">把每个动作与失败原因写进 logcat，排障时再开</string>
+    <string name="summary_verbose_log">记录传输步骤，30 分钟后自动关闭。原始日志可能含文件路径，反馈问题请导出脱敏日志。</string>
+    <string name="verbose_remaining">约 %1$d 分钟后自动关闭，可随时手动关闭</string>
     <string name="adv_debug_native_only">本机没有原生引擎，这些开关只在 OS4 生效</string>
     <string name="adv_debug_hint">保存后重启相册进程生效</string>
     <string name="mirror_save_failed">未保存到引擎配置：%1$s</string>

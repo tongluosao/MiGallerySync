@@ -711,12 +711,31 @@ internal fun PrefItem(
             summary = stringResource(R.string.summary_preserve_heic_format)
         )
 
-        SettingId.VERBOSE_LOG -> SwitchPreference(
-            checked = model.verboseLog,
-            onCheckedChange = model::onVerboseLogChange,
-            title = stringResource(R.string.label_verbose_log),
-            summary = stringResource(R.string.summary_verbose_log)
-        )
+        SettingId.VERBOSE_LOG -> {
+            val native = mirror?.takeIf { backend?.isNative == true }
+            val until = maxOf(model.verboseUntil, native?.verboseUntil ?: 0L)
+            var now by remember(until) { mutableStateOf(System.currentTimeMillis()) }
+            LaunchedEffect(until) {
+                while (Config.verboseActive(until, now)) {
+                    kotlinx.coroutines.delay(minOf(15_000L, until - now))
+                    now = System.currentTimeMillis()
+                }
+            }
+            val active = Config.verboseActive(until, now)
+            SwitchPreference(
+                checked = active,
+                onCheckedChange = { checked ->
+                    val expiry = if (checked) System.currentTimeMillis() + Config.VERBOSE_WINDOW_MS else 0L
+                    model.onVerboseLogChange(expiry)
+                    native?.setVerboseUntil(expiry)
+                },
+                title = stringResource(R.string.label_verbose_log),
+                summary = if (active) stringResource(R.string.verbose_remaining,
+                    (until - now + 59_999L) / 60_000L) else stringResource(R.string.summary_verbose_log),
+                enabled = active || (model.ready && (native == null || native.available))
+            )
+            if (native != null && !native.available) MirrorStatusHint(native)
+        }
 
         SettingId.LOCAL_FLAG_MODE -> OverlayDropdownPreference(
             items = listOf(

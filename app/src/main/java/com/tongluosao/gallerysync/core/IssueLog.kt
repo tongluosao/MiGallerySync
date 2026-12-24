@@ -24,7 +24,7 @@ internal class IssueLog private constructor(val text: String, val events: Int) {
             takeover_started takeover_skipped takeover_done takeover_query_failed ui_takeover_auto_start
             upload_begin upload_bytes_verified upload_bytes_mismatch upload_retry upload_give_up
             upload_probe_rejected upload_rejected upload_skip_remote_exists upload_ledger_verify_failed
-            upload_ledger_requeue upload_phase upload_guard_probe_failed upload_ledger_skip_verified
+            upload_ledger_requeue upload_phase download_phase upload_guard_probe_failed upload_ledger_skip_verified
             backend_probe native_init engine_init status_listen status_listen_failed control_disabled
             control_reject control_ok frb_install frb_hook_off p1a_hook_on p1a_hook_off p1a_skip p1c_skip
             scan_start scan_done scan_skip scan_failed queue_start queue_done queue_skip queue_failed
@@ -70,6 +70,9 @@ internal class IssueLog private constructor(val text: String, val events: Int) {
         private val counters = setOf("dirs", "files", "cand", "queued", "dup", "err", "errors", "excl", "unstable",
             "attempted", "uploaded", "skipped", "failed", "pending", "done", "failed_total", "count",
             "concurrency", "attempt", "interval_ms", "duration_ms", "ms", "max_files", "records", "post_processing")
+        private val phases = setOf("prepare_start", "prepare_done", "resolve_start", "resolve_done",
+            "probe_start", "probe_done", "put_start", "put_sent", "put_response_wait", "put_done",
+            "verify_start", "verify_done", "sidecar_check", "get_start", "finalize_start", "finalize_done")
         private val flags = setOf("safe_lock", "crash", "config_valid", "config_present", "wifi_only",
             "wifi_blocked", "overwrite", "budget", "cancel", "ok", "dry_run", "hooked")
         private val number = Regex("""[0-9]{1,7}""")
@@ -111,12 +114,14 @@ internal class IssueLog private constructor(val text: String, val events: Int) {
             val level = if (source == Source.MODULE && stamp != null) levels[stamp[3]] else null
             val message = stamp?.last() ?: line
             val action = message.substringBefore(' ').removePrefix("event=").takeIf { it in events } ?: return null
+            val isPhase = action == "upload_phase" || action == "download_phase"
             val fields = linkedMapOf<String, String>()
             for (part in message.split(' ', limit = 32).drop(1)) {
                 val key = part.substringBefore('=')
                 val value = part.substringAfter('=', "")
                 if (key in fields) continue
                 fields[key] = when {
+                    isPhase && key == "name" && value in phases -> value
                     key == "reason" -> reason(value)
                     key == "mode" && value in modes -> value
                     key in setOf("http", "code", "status") && value in http -> value
@@ -126,7 +131,8 @@ internal class IssueLog private constructor(val text: String, val events: Int) {
                     else -> continue
                 }
             }
-            return Entry(validTime(millis), level ?: inferred(action, fields), source, action,
+            val debug = source == Source.ENGINE && isPhase && message.startsWith("event=$action level=DEBUG ")
+            return Entry(validTime(millis), level ?: (if (debug) "DEBUG" else inferred(action, fields)), source, action,
                 fields.entries.joinToString(" ") { "${it.key}=${it.value}" })
         }
 

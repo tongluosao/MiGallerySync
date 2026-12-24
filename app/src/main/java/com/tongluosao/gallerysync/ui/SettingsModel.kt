@@ -107,13 +107,8 @@ class SettingsModel : CoroutineScope {
     var themeModeIndex by mutableStateOf(THEME_SYSTEM)
         private set
 
-    /**
-     * 详细日志：模块与原生引擎把每个动作、每个失败原因写进 logcat。
-     *
-     * <p>默认关闭 —— 开启后每条上传/下载都会多打几十行，长期开着会拖慢相册首屏。
-     * 排障时在"高级与调试"里临时打开即可，这是唯一一处"记录"类开关。
-     */
-    var verboseLog by mutableStateOf(Config.DEFAULT_VERBOSE_LOG)
+    /** 只保存截止时间。重启应用或重新载入设置不会延长调试。 */
+    var verboseUntil by mutableStateOf(0L)
         private set
 
     /** 界面用它决定是否提示"云端功能失效"，MODE_VALUES 首位即 replace */
@@ -309,9 +304,9 @@ class SettingsModel : CoroutineScope {
         writeNow(Config.KEY_UI_MASK, checked)
     }
 
-    fun onVerboseLogChange(checked: Boolean) {
-        verboseLog = checked
-        writeNow(KEY_VERBOSE_LOG, checked)
+    fun onVerboseLogChange(until: Long) {
+        writeNow(KEY_VERBOSE_LOG, until)
+        if (!writeFailed) verboseUntil = until
     }
 
     /**
@@ -719,7 +714,7 @@ class SettingsModel : CoroutineScope {
             Config.KEY_TRASH_SYNC_ENABLED, Config.DEFAULT_TRASH_SYNC_ENABLED
         )
         themeModeIndex = source.getInt(KEY_THEME_MODE, THEME_SYSTEM).coerceIn(0, 2)
-        verboseLog = source.getBoolean(KEY_VERBOSE_LOG, Config.DEFAULT_VERBOSE_LOG)
+        verboseUntil = Config.readVerboseUntil(source)
         // 连上框架（或重连）时凭据可能整批换过：旧配额不再代表这台服务器
         resetQuota()
     }
@@ -751,7 +746,7 @@ class SettingsModel : CoroutineScope {
             Config.KEY_REMOTE_ROOT -> remoteRoot = source.getString(key, Config.DEFAULT_REMOTE_ROOT) ?: ""
             Config.KEY_WIFI_ONLY -> wifiOnly = source.getBoolean(key, true)
             Config.KEY_UI_MASK -> uiMask = source.getBoolean(key, false)
-            KEY_VERBOSE_LOG -> verboseLog = source.getBoolean(key, Config.DEFAULT_VERBOSE_LOG)
+            KEY_VERBOSE_LOG -> verboseUntil = Config.readVerboseUntil(source)
             Config.KEY_REMOTE_LAYOUT -> layoutIndex = layoutIndexOf(readLayout(source))
             Config.KEY_VERIFY_ASYNC -> verifyAsync =
                 source.getBoolean(key, Config.DEFAULT_VERIFY_ASYNC)

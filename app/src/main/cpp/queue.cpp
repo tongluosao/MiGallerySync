@@ -1435,6 +1435,7 @@ void Queue::process(Item* item, std::atomic<bool>* cancel, RunStats* stats,
                          &write_err);
         }
         const std::string url = remote_url(item->path);
+        engine_debug_phase(data_dir_.c_str(), "upload", "probe_start");
         const RemoteProbe probe = probe_remote(url, item->size, cancel);
         if (cancel_requested(cancel)) {
             cancel_attempt(item, attempt);
@@ -1472,6 +1473,7 @@ void Queue::process(Item* item, std::atomic<bool>* cancel, RunStats* stats,
                             sha = item->sha256;
                         }
                         if (sha.empty()) meta_sha256_file(abs, &sha, nullptr);
+                        engine_debug_phase(data_dir_.c_str(), "upload", "verify_start");
                         if (!dav_->verify_uploaded(url, item->size, sha, cancel)) {
                             if (!handle_failure(item, attempt, "integrity_fail", 0)) {
                                 ++*failed;
@@ -1492,6 +1494,7 @@ void Queue::process(Item* item, std::atomic<bool>* cancel, RunStats* stats,
                     }
                     // An existing object of the same size can still contain different bytes.
                     std::string local_sha;
+                    engine_debug_phase(data_dir_.c_str(), "upload", "verify_start");
                     if (!meta_sha256_file(abs, &local_sha, nullptr) ||
                         !dav_->verify_uploaded(url, item->size, local_sha, cancel)) {
                         if (cancel_requested(cancel)) {
@@ -1571,6 +1574,7 @@ void Queue::process(Item* item, std::atomic<bool>* cancel, RunStats* stats,
                 ++*failed;
                 return;
             }
+            engine_debug_phase(data_dir_.c_str(), "upload", "put_start");
             put = dav_->put_begin(url, abs, item->size, cancel, &handle);
             release_put_slot();
             {
@@ -1684,6 +1688,7 @@ void Queue::process(Item* item, std::atomic<bool>* cancel, RunStats* stats,
                 return;
             }
             if (verify.status == 207 && verify.content_length > 0 && verify.content_length == item->size) {
+                engine_debug_phase(data_dir_.c_str(), "upload", "verify_start");
                 if (!dav_->verify_uploaded(url, item->size, put.sha256_hex, cancel)) {
                     if (!handle_failure(item, attempt, "integrity_fail", 0)) {
                         ++*failed;
@@ -1864,6 +1869,7 @@ void Queue::skip_item(Item* item, const char* reason) {
 }
 
 void Queue::ok_item(Item* item, const std::string& sha256) {
+    engine_debug_phase(data_dir_.c_str(), "upload", "verify_done");
     std::lock_guard<std::mutex> lock(mu_);
     item->state = ItemState::Ok;
     item->sha256 = sha256;
@@ -1908,6 +1914,7 @@ std::string Queue::meta_url(const std::string& rel_path) const {
 
 void Queue::write_upload_sidecar(const std::string& rel_path, int64_t size, int64_t mtime,
                                  const std::string& sha256) {
+    engine_debug_phase(data_dir_.c_str(), "upload", "sidecar_check");
     using namespace mgs::meta_v2;
     if (!config_.meta_enabled) {
         engine_log(data_dir_.c_str(), "event=meta_write_skipped rel_hash=%s reason=meta_disabled",
@@ -2247,6 +2254,7 @@ void Queue::post_fail(Item* item, PostJob* job, const std::string& code,
 
 
 void Queue::run_post(PostJob* job) {
+    engine_debug_phase(data_dir_.c_str(), "upload", "put_response_wait");
     DavResult fin = job->result;
     if (job->handle) fin = dav_->put_finish(std::move(job->handle), job->cancel);
     Item* item = nullptr;
@@ -2264,6 +2272,7 @@ void Queue::run_post(PostJob* job) {
         sha = item->sha256;
     }
     auto finish_ok = [&]() {
+        engine_debug_phase(data_dir_.c_str(), "upload", "verify_start");
         if (!dav_->verify_uploaded(job->url, job->size, sha, job->cancel)) {
             post_fail(item, job, "integrity_fail");
             return;

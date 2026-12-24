@@ -1,6 +1,8 @@
 #include "guard.h"
 
 #include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -494,6 +496,41 @@ bool guard_allow_media_write(const GuardState& state, const char* path,
         if (path_under(path, allowed_roots[i])) return true;
     }
     return false;
+}
+
+void engine_debug_phase(const char* data_dir, const char* operation, const char* phase) {
+    if (!data_dir || !*data_dir) return;
+    using namespace std::chrono;
+    constexpr int64_t window_ms = 30 * 60 * 1000;
+    // Read just the diagnostic permission without reinitializing the active engine.
+    // The app atomically replaces config.json. Bound polling to once per second.
+    static std::mutex mutex;
+    static std::string directory;
+    static steady_clock::time_point refresh;
+    static int64_t until = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto tick = steady_clock::now();
+        const int64_t now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+        if (directory != data_dir || tick >= refresh) {
+            directory = data_dir;
+            refresh = tick + seconds(1);
+            until = 0;
+            json::Value root;
+            char error[128] = {};
+            if (json::parse_file((directory + "/config.json").c_str(), kMaxConfigBytes,
+                                 &root, error, sizeof(error)) && root.is_object()) {
+                const auto* debug = root.find("debug");
+                const auto* expiry = debug && debug->is_object() ? debug->find("verbose_until_ms") : nullptr;
+                if (expiry && expiry->is_number() && expiry->number > now &&
+                    expiry->number <= now + window_ms && std::floor(expiry->number) == expiry->number) {
+                    until = static_cast<int64_t>(expiry->number);
+                }
+            }
+        }
+        if (now >= until || until > now + window_ms) return;
+    }
+    engine_log(data_dir, "event=%s_phase level=DEBUG name=%s", operation, phase);
 }
 
 void engine_log(const char* data_dir, const char* fmt, ...) {

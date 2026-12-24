@@ -8,6 +8,23 @@ class IssueLogTest {
     private fun build(raw: String) = IssueLog.build(snapshot, 37, "1.3.0", "5.4.2.26-1008-cn",
         mapOf(IssueLog.Source.ENGINE to raw))
 
+    @Test fun knownDebugStagesSurviveWithoutFreeTextOrMediaKeys() {
+        val report = IssueLog.build(snapshot, 37, null, null, mapOf(
+            IssueLog.Source.ENGINE to """
+                t=1798032031 pid=42 event=upload_phase level=DEBUG name=verify_start path=/private
+                t=1798032032 pid=42 event=download_phase level=DEBUG name=get_start token=secret
+                t=1798032033 pid=42 event=upload_phase level=DEBUG name=secret
+            """.trimIndent(),
+            IssueLog.Source.MODULE to "1798032034.123  123  456 D MiGallerySync: event=upload_phase name=probe_done key=private ms=324"
+        ))
+        assertEquals(4, report.events)
+        assertEquals(4, report.text.lines().count { "DEBUG" in it })
+        for (value in listOf("name=verify_start", "name=get_start", "name=probe_done", "ms=324")) {
+            assertTrue(value, value in report.text)
+        }
+        assertFalse("secret" in report.text || "private" in report.text || "token" in report.text)
+    }
+
     @Test fun neverCopiesPathsSecretsOrFreeText() {
         val raw = """
             t=1798032031 pid=24296 event=upload_self_drive_skip reason=no_wifi token=secret

@@ -3,6 +3,7 @@ package com.tongluosao.gallerysync.ui
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.tongluosao.gallerysync.core.Config
 import com.tongluosao.gallerysync.core.NativeConfigStore
 import com.tongluosao.gallerysync.core.SuRootShell
 import kotlinx.coroutines.CoroutineScope
@@ -75,6 +76,18 @@ class NativeMirrorModel(
     fun saveServer(snapshot: SettingsMirror.Snapshot) = mutate { SettingsMirror.serverEdit(it, snapshot) }
 
     fun recheck() = mutate { SettingsMirror.recheck(it) }
+
+    val verboseUntil: Long
+        get() = ((document?.get("debug") as? Map<*, *>)?.get(
+            Config.KEY_VERBOSE_LOG) as? Number)?.toLong() ?: 0L
+
+    fun setVerboseUntil(until: Long) = mutate { base ->
+        if (base == null && until == 0L) return@mutate null
+        val doc = base ?: mapOf("version" to 1L, "mode" to SettingsMirror.MODE_READ_ONLY)
+        val debug = (doc["debug"] as? Map<*, *>).orEmpty().entries
+            .associate { it.key.toString() to it.value }
+        doc + ("debug" to (debug + (Config.KEY_VERBOSE_LOG to until)))
+    }
 
     /** User-triggered only. A running gallery reads the config only at startup. */
     fun restartGallery() {

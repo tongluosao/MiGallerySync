@@ -213,5 +213,7 @@ bool guard_allow_media_write(const GuardState& state, const char* path,
 
 // Appends one line to <data_dir>/engine.log (0600), rotating at 2 MiB.
 void engine_log(const char* data_dir, const char* fmt, ...);
+// Debug phases use fixed labels only, never media paths, credentials or URLs.
+void engine_debug_phase(const char* data_dir, const char* operation, const char* phase);
 
 }  // namespace mgs

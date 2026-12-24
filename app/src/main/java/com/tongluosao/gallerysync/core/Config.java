@@ -17,7 +17,9 @@ public final class Config {
     public static final String KEY_REMOTE_ROOT = "remote_root";
     public static final String KEY_WIFI_ONLY = "wifi_only";
     public static final String KEY_MAX_RETRY = "max_retry";
-    public static final String KEY_VERBOSE_LOG = "verbose_log";
+    // Do not honor a legacy unbounded verbose_log=true after an upgrade.
+    public static final String KEY_VERBOSE_LOG = "verbose_until_ms";
+    public static final long VERBOSE_WINDOW_MS = 30 * 60 * 1000L;
     public static final String KEY_UI_MASK = "ui_mask";
     /**
      * 远端目录的分法。见 {@link #LAYOUT_ALBUM} 等三个取值。
@@ -142,7 +144,6 @@ public final class Config {
     public static final String FLAG_MODE_PER_TARGET = "per_target";
 
     public static final String DEFAULT_REPLACE_MODE = MODE_OFF;
-    public static final boolean DEFAULT_VERBOSE_LOG = false;
     public static final String DEFAULT_REMOTE_ROOT = "MiGallerySync";
     /**
      * 默认按相册分。
@@ -262,7 +263,7 @@ public final class Config {
     /** 单文件体积上限（字节），0 = 不限，见 {@link #KEY_MAX_UPLOAD_BYTES} */
     private final long maxUploadBytes;
     private final boolean uiMask;
-    private final boolean verboseLog;
+    private final long verboseUntil;
     private final String remoteLayout;
     private final int uploadConcurrency;
     private final boolean verifyAsync;
@@ -299,7 +300,7 @@ public final class Config {
             maxRetry = DEFAULT_MAX_RETRY;
             maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES;
             uiMask = false;
-            verboseLog = DEFAULT_VERBOSE_LOG;
+            verboseUntil = 0L;
             remoteLayout = DEFAULT_REMOTE_LAYOUT;
             uploadConcurrency = DEFAULT_UPLOAD_CONCURRENCY;
             verifyAsync = DEFAULT_VERIFY_ASYNC;
@@ -330,7 +331,7 @@ public final class Config {
             maxRetry = prefs.getInt(KEY_MAX_RETRY, DEFAULT_MAX_RETRY);
             maxUploadBytes = readMaxUploadBytes(prefs);
             uiMask = prefs.getBoolean(KEY_UI_MASK, false);
-            verboseLog = prefs.getBoolean(KEY_VERBOSE_LOG, DEFAULT_VERBOSE_LOG);
+            verboseUntil = readVerboseUntil(prefs);
             remoteLayout = readLayout(prefs);
             uploadConcurrency = clampConcurrency(
                     prefs.getInt(KEY_UPLOAD_CONCURRENCY, DEFAULT_UPLOAD_CONCURRENCY));
@@ -564,8 +565,20 @@ public final class Config {
         return uiMask;
     }
 
+    public static long readVerboseUntil(SharedPreferences prefs) {
+        return prefs == null ? 0L : readLong(prefs, KEY_VERBOSE_LOG, 0L);
+    }
+
+    public static boolean verboseActive(long until, long now) {
+        return now > 0 && until > now && until - now <= VERBOSE_WINDOW_MS;
+    }
+
+    public long getVerboseUntil() {
+        return verboseUntil;
+    }
+
     public boolean isVerboseLog() {
-        return verboseLog;
+        return verboseActive(verboseUntil, System.currentTimeMillis());
     }
 
     public String getRemoteLayout() {

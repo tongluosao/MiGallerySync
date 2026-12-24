@@ -31,6 +31,32 @@ public class ConfigModuleSwitchesTest {
         assertFalse(AutoDownloadPolicy.moduleAllowsAutoDownload(config));
     }
 
+    @Test public void verboseLoggingExpiresEvenWithoutAnOpenSettingsScreen() {
+        long start = 1800000000000L;
+        long end = start + Config.VERBOSE_WINDOW_MS;
+        assertTrue(Config.VERBOSE_WINDOW_MS == 1800000L);
+        assertFalse(Config.verboseActive(0L, start));
+        assertFalse(Config.verboseActive(end, start - 1L));
+        assertTrue(Config.verboseActive(end, start));
+        assertTrue(Config.verboseActive(end, end - 1L));
+        assertFalse(Config.verboseActive(end, end));
+        assertFalse(Config.verboseActive(end, end + 1L));
+        assertFalse(Config.verboseActive(Long.MAX_VALUE, start));
+        assertFalse(Config.from(ready().put("verbose_log", true)).isVerboseLog());
+        long until = System.currentTimeMillis() + Config.VERBOSE_WINDOW_MS;
+        Config loaded = Config.from(ready().put(Config.KEY_VERBOSE_LOG, until));
+        assertTrue(loaded.isVerboseLog());
+        assertTrue(loaded.getVerboseUntil() == until);
+        try {
+            Logger.setVerboseUntil(until);
+            assertTrue(Logger.isVerbose());
+            Logger.setVerboseUntil(System.currentTimeMillis() - 1L);
+            assertFalse(Logger.isVerbose());
+        } finally {
+            Logger.setVerboseUntil(0L);
+        }
+    }
+
     @Test public void freshInstallAndMissingFrameworkDoNotTakeOverGallery() {
         assertUnconfigured(Config.from(null));
         assertUnconfigured(Config.from(new FakeSharedPreferences()));

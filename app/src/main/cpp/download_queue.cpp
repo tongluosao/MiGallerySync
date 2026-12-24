@@ -2063,6 +2063,7 @@ bool DownloadQueue::remote_raw_sha_for_restore(const std::string& rel, int64_t s
 void DownloadQueue::finalize_landed_done(const std::string& rel, const std::string& local,
                                          int64_t raw_size, int64_t written, std::string raw_sha,
                                          const std::string& landing, bool conflict, bool meta_applied) {
+    engine_debug_phase(data_dir_.c_str(), "download", "finalize_start");
     const std::string hash = restore_path_hash(rel);
     int64_t final_size = raw_size;
     int64_t final_mtime = 0;
@@ -2081,6 +2082,7 @@ void DownloadQueue::finalize_landed_done(const std::string& rel, const std::stri
     }
     // Downloaded/restored bytes belong to this module, not to the user's new
     // media: record them so the upload scanner skips them. Fail-open.
+    engine_debug_phase(data_dir_.c_str(), "download", "finalize_done");
     origin::append_downloaded(data_dir_, local, final_size);
     const std::string landing_name = landing.empty() ? std::string("mirror") : landing;
     commit(rel, DlState::Done, conflict ? "size_mismatch" : "", final_size, written, final_sha, local,
@@ -2455,6 +2457,7 @@ void DownloadQueue::process(const std::string& rel, std::atomic<bool>* cancel,
         std::string code;
         int status = 0;
         int64_t probed = -1;
+        engine_debug_phase(data_dir_.c_str(), "download", "probe_start");
         if (!probe_size(rel, &probed, &code, &status)) {
             const DlFailure failure = classify_download_failure(code, status);
             if (failure == DlFailure::Terminal) {
@@ -2644,6 +2647,7 @@ void DownloadQueue::process(const std::string& rel, std::atomic<bool>* cancel,
         int64_t chunk = 0;
         std::string code;
         total = -1;
+        engine_debug_phase(data_dir_.c_str(), "download", "get_start");
         const bool ok = dav_->get(url, fd, resume, item_max_bytes, &chunk, &total, &code);
         resume += chunk;
         written += chunk;
